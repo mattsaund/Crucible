@@ -136,8 +136,16 @@ struct Turn {
     /// Which version of this turn this is: set from one counter every time
     /// any of it changes, so two copies with the same number are the same
     /// turn, word for word. What lets a frame send the page only the turns
-    /// that moved (see api::PageSnapshots).
+    /// that moved (see api::PageTurns).
     std::uint64_t          revision = 0;
+
+    /// The revision that everything this turn has said, thought and done
+    /// since was added to the end of: the one it was begun at, or the one
+    /// its reply was last written over at. A copy with the same base and a
+    /// later revision is the same turn gone further, which is how a frame
+    /// sends the page only what a reply still arriving adds (see
+    /// api::PageTurns). Zero for a turn made by hand, which goes whole.
+    std::uint64_t          base = 0;
 };
 
 /// The transcript as a frame holds it.
@@ -485,7 +493,9 @@ private:
     std::optional<std::size_t> seat_index(const ExpertId& id) const;
 
     /// Turn `index`, ready to be changed: copied first when a frame still
-    /// holds it, and given the next revision. Called with the lock held.
+    /// holds it, and given the next revision. Called with the lock held. A
+    /// change that is not an addition to the end of what it said, thought or
+    /// did sets its base to that revision (see Turn::base).
     Turn& writable(std::size_t index);
 
     /// Add a turn at the end with its first revision. Called with the lock held.

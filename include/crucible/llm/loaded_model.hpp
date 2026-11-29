@@ -320,6 +320,12 @@ private:
     /// positions before it are gone.
     bool holds_window_before(std::size_t position) const;
 
+    /// Whether the next token read goes at `position`, with what it looks
+    /// back at there: the newest position the cache holds is the one before
+    /// it, which llama_batch_get_one numbers the next token from, and the
+    /// window before it is held. What going on from the end of cached_ takes.
+    bool reads_on_from(std::size_t position) const;
+
     /// Take checkpoint_ where the cache stands now, when it is one a cut
     /// cannot rewind: a window cache, or a recurrent model's state.
     void keep_checkpoint();
@@ -348,6 +354,8 @@ private:
     /// reasons: the cache still holds what cached_ says it does, everything
     /// read before it, and the next round reads on from there rather than from
     /// the start. A long conversation was read again whole after every cut.
+    /// Where the cache cannot be cut back to that, it goes back to
+    /// checkpoint_, or starts over.
     void keep_what_was_read();
 
     llama_model*   model_ = nullptr;
@@ -450,9 +458,9 @@ private:
     Checkpoint checkpoint_;
 
     /// What the memory holds past checkpoint_ is not to be trusted: a decode
-    /// that did not finish may have half changed a recurrent state. cached_
-    /// ends at the checkpoint, and the next prompt is read on from it once
-    /// it is put back. See keep_what_was_read.
+    /// that did not finish may have half changed a recurrent state, or
+    /// written over a window. cached_ ends at the checkpoint, and the next
+    /// prompt is read on from it once it is put back. See keep_what_was_read.
     bool rewind_ = false;
 };
 

@@ -3107,6 +3107,29 @@ TEST(a_reply_sent_as_what_it_adds_is_put_back_together) {
     CHECK_EQ(got, std::string("p|Here it is|Plan, done|4|1|false|Here it is|wrote a+ran b|false|false|"));
 }
 
+TEST(a_turn_of_hundreds_of_actions_is_made_once_and_drawn_from_then_on) {
+    // More actions than the page keeps the markup of, drawn again for every
+    // push: what a draw asked for stays made, and what it did not goes once
+    // there is too much. Emptied whole instead, nearly every action was made
+    // again for every push.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var acts = [];
+      for (var i = 0; i < 450; i += 1) acts.push({ summary: 'ran step ' + i, body: 'printed ' + i });
+      var draw = function (list) { list.forEach(function (a) { actionView(a); }); keepActionsAsked(); };
+      actionsMade.clear();
+      draw(acts);
+      var made = actionSerial;
+      draw(acts);
+      var again = actionSerial - made;
+      // A draw of another view lets none go; one that asks for one lets the rest go.
+      keepActionsAsked();
+      var kept = actionsMade.size;
+      draw([acts[7]]);
+      var left = actionsMade.size;
+      actionsMade.clear();
+      return [again, kept, left].join(','); })())JS"), std::string("0,450,1"));
+}
+
 TEST(the_terminal_plays_what_a_program_prints_as_a_terminal_would) {
     // A screen `cols` by `rows`, fed each of `pieces` in turn: what is on it.
     const auto played = [](int cols, int rows, const std::string& pieces) {
@@ -4932,17 +4955,44 @@ TEST(the_page_puts_back_the_turns_it_was_sent_as_stubs) {
       return out; })())JS"), std::string("a,c"));
 
     // A stub for a turn the page never had: the transcript stays as it was,
-    // and the whole snapshot is asked for.
+    // and the window is asked to send every turn whole, once while it has
+    // not answered, a reply's next piece missed beside it. No snapshot is
+    // fetched: the pushes after it were sent from what it did not have. The
+    // push that follows the asking, every turn whole, is put together.
     CHECK_EQ(page().eval(R"JS((function () {
       var was = state.snapshot, keepRender = render, keepCall = call, asked = [];
       render = function () {};
       call = function (method) { asked.push(method); return new Promise(function () {}); };
       window.crucibleSnapshot(Object.assign({}, was, { turns: [{ prompt: 'x', reply: 'y', rev: 40 }] }));
       window.crucibleSnapshot(Object.assign({}, was, { turns: [{ rev: 99, stub: true }] }));
+      window.crucibleSnapshot(Object.assign({}, was, { turns: [{ rev: 100, from: 99, reply_add: 'z' }] }));
       var out = state.snapshot.turns.map(function (t) { return t.prompt; }).join(',') + '|'
-              + (asked.indexOf('snapshot') >= 0);
+              + asked.filter(function (m) { return m === 'page.resend' || m === 'snapshot'; }).join(',');
+      window.crucibleSnapshot(Object.assign({}, was, { turns: [{ prompt: 'w', reply: 'v', rev: 101 }] }));
+      out += '|' + state.snapshot.turns.map(function (t) { return t.prompt; }).join(',');
+      resending = false;
       state.snapshot = was; render = keepRender; call = keepCall;
-      return out; })())JS"), std::string("x|true"));
+      return out; })())JS"), std::string("x|page.resend|w"));
+
+    // The snapshot the page starts from keeps its turns as it comes, so the
+    // first push, naming them, is put together rather than missed.
+    page().eval(R"JS((function () {
+      window.__kept = { call: call, render: render, snapshot: state.snapshot };
+      render = function () {};
+      call = function () { return Promise.resolve({ turns: [{ prompt: 'p', reply: 'q', rev: 61 }] }); };
+      turnsByRev.clear();
+      firstSnapshot();
+    })())JS");
+    // Read in an evaluation of its own, once the snapshot has come.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var k = window.__kept, asked = [];
+      call = function (method) { asked.push(method); return new Promise(function () {}); };
+      window.crucibleSnapshot(Object.assign({}, k.snapshot, { turns: [{ rev: 61, stub: true }] }));
+      var out = state.snapshot.turns.map(function (t) { return t.prompt; }).join(',') + '|'
+              + (asked.indexOf('page.resend') >= 0);
+      resending = false;
+      state.snapshot = k.snapshot; render = k.render; call = k.call;
+      return out; })())JS"), std::string("p|false"));
 
     // A finished turn already on screen is drawn as an empty stub with its
     // signature; one that is not, whole.
