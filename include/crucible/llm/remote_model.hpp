@@ -60,7 +60,8 @@ struct ModelFacts {
     bool thinking_budget   = false;  ///< takes thinking: {type: "enabled", budget_tokens}
 
     /// The levels it takes and its thinking, from the same answer. Its
-    /// `source` is "provider" when the Models API said so.
+    /// `source` is "provider" when the Models API said so, and "template"
+    /// for a model served on this machine whose own template was read.
     reasoning::Profile reasoning;
 
     /// Set when the answer came from Anthropic's Models API, rather than
@@ -135,7 +136,9 @@ public:
     /// mlx_server.hpp. Text only, with the context `context_tokens` it was
     /// given rather than the 128k assumed of a provider that will not say,
     /// and asked one request at a time: it is one model in one memory.
-    ChatModel* local_server(const std::string& base_url, int context_tokens);
+    /// `model` is the folder it serves, whose template says what effort and
+    /// thinking it takes (reasoning::of_local_model).
+    ChatModel* local_server(const std::string& base_url, int context_tokens, const std::filesystem::path& model);
 
     /// Take the provider list from `config`. What was learned about their
     /// models is kept unless the providers themselves changed.
@@ -164,11 +167,14 @@ private:
 std::vector<std::string> list_models(const Provider& provider, std::string& error);
 
 /// What the box can offer for `model` at `provider`: its effort levels and
-/// whether its thinking can be switched. Anthropic's Models API is asked once
-/// for each model and the answer kept for the session; every other provider's
-/// model is known by its name (reasoning::from_name). Any thread; blocks for
-/// the one request at most.
-reasoning::Profile provider_profile(const Provider& provider, std::string_view model);
+/// whether its thinking can be switched. Anthropic's Models API is asked for
+/// each model and an answer kept for the session, by the key it was asked
+/// with. Every other provider's model is known by its name
+/// (reasoning::from_name). `settled` is false when there was no answer to
+/// keep (no key yet, a key refused, a rate limit, a provider having trouble,
+/// the network), and the question is worth asking again. Any thread, and it
+/// blocks for the one request at most.
+reasoning::Profile provider_profile(const Provider& provider, std::string_view model, bool& settled);
 
 // --- exposed for the tests -------------------------------------------------
 //

@@ -581,6 +581,9 @@ struct Config {
     /// system message, where gpt-oss expects it. A provider's is sent it as a
     /// field of the request. Measured on gpt-oss-20b: high produces more
     /// working than low on every prompt that produced any.
+    ///
+    /// "none" in a file is read as `thinking` off and this left empty, which
+    /// is what it meant to 1.6.0.
     std::string reasoning_effort = "medium";
 
     /// Whether a model that can think or not should: "on", "off", or empty

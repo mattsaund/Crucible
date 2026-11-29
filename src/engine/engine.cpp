@@ -1843,7 +1843,7 @@ ChatModel* Engine::serve_mlx(const ExpertId& id, const ModelParams& params, cons
     if (wake_) {
         wake_();
     }
-    return hub_.local_server(mlx_.base_url(), params.n_ctx);
+    return hub_.local_server(mlx_.base_url(), params.n_ctx, params.path);
 }
 
 ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, const std::string& name,

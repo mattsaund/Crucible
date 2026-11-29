@@ -838,6 +838,31 @@ TEST(a_config_whose_experts_are_all_gone_loads_as_an_empty_list) {
     CHECK(config.configured_experts().empty());
 }
 
+TEST(an_effort_of_none_written_by_hand_is_thinking_off_as_it_was) {
+    // As 1.6.0 read it: no thinking at all, and the effort left to the model.
+    std::vector<std::string> warnings;
+    const Config box = config_from_json_text(R"({"reasoning_effort": "none"})", warnings);
+    CHECK(warnings.empty());
+    CHECK_EQ(box.thinking, std::string("off"));
+    CHECK(box.reasoning_effort.empty());
+    // Saved as it is said now.
+    const nlohmann::json saved = nlohmann::json::parse(config_to_json_text(box), nullptr, false);
+    CHECK_EQ(saved.value("thinking", ""), std::string("off"));
+    CHECK_EQ(saved.value("reasoning_effort", "unset"), std::string());
+    // A switch set beside it is the one that counts.
+    CHECK_EQ(config_from_json_text(R"({"reasoning_effort": "none", "thinking": "on"})", warnings).thinking,
+             std::string("on"));
+    // The same for a seat of its own.
+    const Config seat = config_from_json_text(
+        R"({"experts": [{"id": "physics", "name": "Physics", "blurb": "forces", "effort": "none"}]})", warnings);
+    CHECK_EQ(seat.expert("physics").thinking, std::string("off"));
+    CHECK(seat.expert("physics").effort.empty());
+    CHECK(warnings.empty());
+    // A word that is no effort at all is still said, and left out.
+    CHECK_EQ(config_from_json_text(R"({"reasoning_effort": "extreme"})", warnings).reasoning_effort, std::string());
+    CHECK_EQ(warnings.size(), std::size_t{1});
+}
+
 TEST(a_hand_written_expert_needs_only_an_id_and_a_blurb) {
     TempDir dir;
     const auto file = dir.path() / "config.json";

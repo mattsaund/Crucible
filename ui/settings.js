@@ -490,6 +490,8 @@ actions['pv-save'] = () => guard(async () => {
   if (reply.warning) state.error = reply.warning;
   state.providers = await call('providers');
   await reloadConfig();
+  // What its models take may be different with another key or address.
+  forgetProfiles();
 });
 actions['provider-remove'] = async (e) => {
   const sure = await confirmIt({ title: `Remove ${e.dataset.name}?`,
@@ -498,6 +500,7 @@ actions['provider-remove'] = async (e) => {
     await call('provider.remove', { id: e.dataset.id });
     state.providers = await call('providers');
     await reloadConfig();
+    forgetProfiles();
   });
 };
 

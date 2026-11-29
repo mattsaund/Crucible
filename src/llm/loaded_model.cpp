@@ -163,8 +163,8 @@ ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
         return chat_with_pictures(request, sink);
     }
     ChatResult result;
-    result.stats = generate(format_chat(request.messages, /*add_assistant_prefix=*/true),
-                            request.params, sink.on_text, sink.cancel, {}, sink.on_reading);
+    result.stats = generate(chat_prompt(request, request.messages), request.params, sink.on_text, sink.cancel, {},
+                            sink.on_reading);
     return result;
 }
 
@@ -839,7 +839,7 @@ ChatResult LoadedModel::chat_with_pictures(const ChatRequest& request, const Cha
             marked[m].content = markers[m] + marked[m].content;
             marked[m].images.clear();
         }
-        return format_chat(marked, /*add_assistant_prefix=*/true);
+        return chat_prompt(request, marked);
     };
     const detail::Aborting aborting(ctx_, sink.cancel);
     result.error = read_pictures(blobs, owners, render, request.params, sink.cancel, result.stats);

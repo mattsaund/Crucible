@@ -34,7 +34,9 @@ back before is answered.
 
 A request past the end of the script is answered "(out of script)". A GET of a
 model's own entry, .../models/<id>, is answered with the script's models[id]
-when it has one, and any other GET with a listing that lists nothing.
+when it has one, and any other GET with a listing that lists nothing. An entry
+that is a list is answered a piece at a time, its last piece from then on, and
+one with a "status" other than 200 refuses the GET with it.
 
 It prints the port it took on a line of its own, and serves until its input
 closes: the test ends it by closing that.
@@ -89,6 +91,12 @@ def main():
                 # model's context is the one Crucible assumes.
                 record({"get": asked.path, "headers": self.logged_headers()})
                 entry = models.get(asked.path.rstrip("/").rsplit("/", 1)[-1])
+                if isinstance(entry, list):
+                    with lock:
+                        entry = (entry.pop(0) if len(entry) > 1 else entry[0]) if entry else None
+                if isinstance(entry, dict) and int(entry.get("status", 200)) != 200:
+                    self.send_json(int(entry["status"]), {"error": {"message": entry.get("error", "refused")}})
+                    return
                 self.send_json(200, entry if entry is not None else {"data": []})
                 return
             query = urllib.parse.parse_qs(asked.query).get("q", [""])[0]

@@ -2083,6 +2083,59 @@ TEST(the_box_has_who_answers_how_hard_it_thinks_auto_and_an_arrow) {
     page().eval("(state.snapshot.auto_edits = false)");
 }
 
+TEST(what_a_model_takes_is_asked_again_when_it_was_not_settled_or_its_provider_changed) {
+    const std::string first = page().eval(R"JS(
+      (function () {
+        window.__keptCall = call; window.__keptRender = render; window.__keptConfig = state.config;
+        state.config = { experts: [{ id: 'claude', model: 'claude-opus-5-5', provider: 'anthropic' }],
+                         providers: [{ id: 'anthropic', kind: 'anthropic', has_key: true }] };
+        window.__asked = []; window.__answers = [];
+        render = function () {};
+        call = function (method, params) {
+          if (method !== 'reasoning.profile') return Promise.resolve({});
+          window.__asked.push(params.expert);
+          return new Promise(function (ok, fail) { window.__answers.push({ ok: ok, fail: fail }); });
+        };
+        forgetProfiles();
+        return String(profileOf('claude'));
+      })())JS");
+    // Nothing to draw while it is first asked, and asked once.
+    CHECK_EQ(first, "null");
+    page().eval("profileOf('claude')");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "1");
+    // An answer that is not settled is drawn, and asked for again only a
+    // while later.
+    page().eval("window.__answers[0].ok({ levels: [], thinking: 'none', standard: '', settled: false })");
+    CHECK_EQ(page().eval("String(profileOf('claude').settled)"), "false");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "1");
+    page().eval("profileAsked[profileKey('claude')] = Date.now() - 60000");
+    CHECK_EQ(page().eval("String(profileOf('claude').settled)"), "false");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "2");
+    // A settled one is kept.
+    page().eval("window.__answers[1].ok({ levels: ['low', 'medium', 'high'], thinking: 'optional', standard: 'high',"
+                " settled: true })");
+    page().eval("profileAsked[profileKey('claude')] = Date.now() - 60000");
+    CHECK_EQ(page().eval("profileOf('claude').levels.join(',')"), "low,medium,high");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "2");
+    // A provider at another address is asked about anew, and a failure to
+    // answer is drawn as nothing and asked again later.
+    page().eval("state.config.providers[0].base_url = 'https://gateway.example/anthropic'");
+    CHECK_EQ(page().eval("String(profileOf('claude'))"), "null");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "3");
+    page().eval("window.__answers[2].fail(new Error('Scripted could not be reached'))");
+    CHECK_EQ(page().eval("String(profileOf('claude').settled)"), "false");
+    // A key typed again looks the same from here: saving a provider forgets
+    // them all, and an answer to a question asked before that is not kept.
+    page().eval("forgetProfiles()");
+    CHECK_EQ(page().eval("String(profileOf('claude'))"), "null");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "4");
+    page().eval("forgetProfiles(); window.__answers[3].ok({ levels: ['max'], thinking: 'always', standard: '',"
+                " settled: true })");
+    CHECK_EQ(page().eval("String(profiles[profileKey('claude')])"), "undefined");
+    page().eval("(state.config = window.__keptConfig, forgetProfiles(), call = window.__keptCall,"
+                " render = window.__keptRender)");
+}
+
 TEST(a_turn_still_arriving_says_what_it_is_doing_and_shows_what_it_writes) {
     // With its expert seated: a seat still loading says that instead.
     const char* const with =
