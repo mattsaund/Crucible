@@ -6,6 +6,68 @@ macOS, Windows and Linux that its commit's checks built. Running Crucible checks
 for a newer release once a day and says so in **Settings, About**, where Update
 now installs it and keeps your config, models and history.
 
+## 1.7.1 (2026-11-29)
+
+What a reply is doing, beside the expert's name from the moment it is sent,
+and a round of fixes from a review of 1.7.0.
+
+- **What a reply is doing is said beside the expert's name**, with its ring:
+  choosing an expert, loading, reading the prompt and how far through,
+  thinking, the file it is writing, a command. It starts the moment the
+  prompt is sent rather than after the expert has loaded, and stays in view
+  at the top of a long reply. It goes when each step is over, so a command
+  that failed no longer leaves "Running" there until the reply ends. The
+  file's last lines or a command's output arrive under the reply.
+- **A model loading says so in orange** in the top bar, with its ring, for a
+  load chosen from the box as well as one for a reply.
+- **The thinking fold is its arrow**, without the word beside it.
+- **The name over a reply is just the name.** How sure the delegator was, and
+  a prompt sent to one expert, are in its tooltip.
+- **An expert picked in the box loads once.** Its first prompt loaded it
+  again, with no ring and no word about it, because the box asked for less
+  room than a prompt does. A pick made as Crucible starts can no longer crash
+  it, and a newer pick stops the delegator coming back after a prompt to take
+  the expert's room. The model the API server answers with stays loaded
+  unless the expert needs its room, and an expert whose file is gone says so
+  and unloads nothing.
+- **Effort offers what each model really takes.** Levels a template writes
+  alike are one, and its own default is Medium, so DeepSeek V4 Flash offers
+  Medium, High and Max. A model that thinks only when asked, like gpt-5.1, is
+  sent an effort only with Thinking on. MLX models are told the effort and the
+  switch through their template, and a model that always thinks at its
+  provider, like Qwen 3 at Together, says so instead of offering a switch that
+  does nothing. Thinking off now holds for every local model that can switch
+  it, with tools or without.
+- **A provider that did not answer is asked again.** What a provider says its
+  models take is kept only from a real answer, so a rate limit or a missing
+  key no longer leaves a model without its levels, or a Claude without its
+  thinking settings, for the rest of the session. A new key asks again.
+- **Stop no longer spoils the next answer.** A model with a sliding window
+  cache, like Gemma 3, stopped partway through a long prompt could read the
+  next one onto a cache with a hole in it. It reads on only from a whole cache
+  now, and otherwise from its checkpoint or from the start. A Stop between two
+  steps of reading keeps what was read.
+- **A model that attends both ways reads a long prompt.** One whose file says
+  its attention is not causal ended Crucible on any prompt past 512 tokens.
+- **The window holds less.** It keeps a few numbers for each turn it sent
+  instead of a copy, a page that lost a turn is sent every turn whole, a turn
+  of hundreds of actions is not drawn again on every push, and a long file
+  being written costs only its last lines.
+- **The terminal is safer.** A paste types only its text, line breaks and
+  tabs, so it can no longer end a bracketed paste early and run the rest as
+  typed. Nothing a program prints can hold the page up or grow it without
+  end. A page loaded again plays what was printed without answering its old
+  questions into the shell. Ctrl and a letter work on any keyboard, Russian
+  and Greek included, vim takes the mouse past column 95, and a shell opened
+  as the window closes is ended too.
+- **Saving a build no longer holds it in memory.** It goes into the .zip a
+  piece at a time, with its empty folders and its files' times to the second.
+  A save that fails says so and leaves nothing half written, and Save as over
+  a file replaces it only once the copy is whole.
+- **The shelf shows only what is in the project**, a link in it included, and
+  a PDF whose words could not be read can be tried again.
+- **An effort of "none"** in a config written by hand reads as Thinking off.
+
 ## 1.7.0 (2026-11-25)
 
 A real terminal on the shelf, what is on it viewed in place, replies that say
