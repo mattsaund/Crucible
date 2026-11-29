@@ -371,11 +371,14 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
     // Asked again, the prompt is read from where the cut left it: all of
     // it, or on a model with a recurrent state, from the checkpoint near its
     // end.
+    std::string      after_cut;
     ChatSink         whole;
+    whole.on_text = [&after_cut](std::string_view text) { after_cut += text; };
     const ChatResult second = model->chat(ChatRequest{messages, params, ""}, whole);
     CHECK(!second.stats.canceled);
     CHECK(second.stats.prompt_reused + 40 >= second.stats.prompt_tokens);
-    // And what it says then is what it says read from cold.
+    // And what it says then, and the time after, is what it says read from
+    // cold.
     ChatSink         cold;
     std::string      fresh;
     std::string      kept;
@@ -387,7 +390,195 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
     if (again != nullptr) {
         cold.on_text = [&fresh](std::string_view text) { fresh += text; };
         again->chat(ChatRequest{messages, params, ""}, cold);
+        CHECK_EQ(after_cut, fresh);
         CHECK_EQ(kept, fresh);
     }
+    llama_log_set(nullptr, nullptr);
+}
+
+namespace {
+
+/// A question about a list of fruit long enough to be at least `tokens`
+/// tokens of prompt for `model`, whatever its tokenizer makes of it.
+std::vector<ChatMessage> fruit_question(const LoadedModel& model, int tokens) {
+    std::string list = "Here is a list of fruit:";
+    std::vector<ChatMessage> messages{{"user", list + " Which fruit comes first?"}};
+    while (model.prompt_tokens(messages) < tokens) {
+        for (int i = 0; i < 20; ++i) {
+            list += " apple, pear, plum, fig,";
+        }
+        messages[0].content = list + " Which fruit comes first?";
+    }
+    return messages;
+}
+
+/// A copy of the GGUF at `from`, at `to`, whose file says the model attends
+/// both ways, `<arch>.attention.causal` false, as a bidirectional
+/// checkpoint's does: every other key and every tensor as they were. Made as
+/// test_server.cpp's with_template makes one.
+bool attending_both_ways(const std::filesystem::path& from, const std::filesystem::path& to, std::string& error) {
+    ggml_context*    data = nullptr;
+    gguf_init_params params{};
+    params.no_alloc = false;
+    params.ctx      = &data;
+    gguf_context* read = gguf_init_from_file(from.string().c_str(), params);
+    if (read == nullptr) {
+        error = "could not read " + from.string();
+        return false;
+    }
+    const std::int64_t arch = gguf_find_key(read, "general.architecture");
+    bool               written = false;
+    if (arch < 0) {
+        error = from.string() + " names no architecture";
+    } else {
+        gguf_context* made = gguf_init_empty();
+        gguf_set_kv(made, read);
+        gguf_set_val_bool(made, (std::string(gguf_get_val_str(read, arch)) + ".attention.causal").c_str(), false);
+        for (std::int64_t i = 0; i < gguf_get_n_tensors(read); ++i) {
+            gguf_add_tensor(made, ggml_get_tensor(data, gguf_get_tensor_name(read, i)));
+        }
+        written = gguf_write_to_file(made, to.string().c_str(), /*only_meta=*/false);
+        gguf_free(made);
+        if (!written) {
+            error = "could not write " + to.string();
+        }
+    }
+    gguf_free(read);
+    ggml_free(data);
+    return written;
+}
+
+}  // namespace
+
+TEST(a_long_prompt_stopped_partway_is_read_again_as_it_is_read_from_cold) {
+    // Only where a model is named, as above, with the window cache on: a
+    // model with sliding-window layers keeps the window only, as gpt-oss and
+    // Gemma 3 can be told to. A prompt of more than two decodes of four
+    // micro-batches, stopped between two of its decodes and then inside one,
+    // and asked again each time.
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    if (named == nullptr || *named == '\0') {
+        return;
+    }
+    TempDir dir;
+    ModelHost host(dir.path() / "llama.log");
+    ModelParams params;
+    params.model        = named;
+    params.path         = named;
+    params.n_ctx        = 8192;
+    params.window_cache = true;
+    params.temperature  = 0.0F;
+    params.max_tokens   = 24;
+    std::string  error;
+    LoadedModel* model = host.acquire_expert("long", params, {}, {}, error);
+    CHECK(model != nullptr);
+    if (model == nullptr) {
+        std::printf("      %s\n", error.c_str());
+        return;
+    }
+    const std::vector<ChatMessage> messages = fruit_question(*model, 4400);
+    const auto said = [](std::string& into) {
+        ChatSink sink;
+        sink.on_text = [&into](std::string_view text) { into += text; };
+        return sink;
+    };
+
+    // Stopped between two decodes, once the second is read. Nothing was
+    // being decoded, so everything read stays read, recurrent state and
+    // all, and the prompt asked again is read on from there. Every time
+    // Stop is asked is counted, for where the next stop goes.
+    long              asked = 0;
+    std::vector<long> read_by;   // how many times it had been asked as each decode ended
+    ChatSink          counted;
+    counted.cancel     = [&] { ++asked; return read_by.size() >= 2; };
+    counted.on_reading = [&](float) { read_by.push_back(asked); };
+    CHECK(model->chat(ChatRequest{messages, params, ""}, counted).stats.canceled);
+    CHECK_EQ(read_by.size(), std::size_t{2});
+    if (read_by.size() != 2) {
+        return;
+    }
+    std::string      read_on;
+    const ChatResult again = model->chat(ChatRequest{messages, params, ""}, said(read_on));
+    CHECK(!again.stats.canceled);
+    CHECK(again.stats.prompt_reused * 2 > again.stats.prompt_tokens);
+
+    // Stopped inside the second decode, five eighths of the way through
+    // the times Stop was asked during it, which is in its third micro-batch.
+    // llama.cpp puts each micro-batch in the cache before it works it out,
+    // and takes back only the one it was in when it stopped, so a window
+    // cache had lost the window before where the cut went back to, or
+    // everything: the next prompt was read from position 0.
+    host.release_experts();
+    model = host.acquire_expert("long", params, {}, {}, error);
+    CHECK(model != nullptr);
+    if (model == nullptr) {
+        return;
+    }
+    const long stop_at = read_by[0] + 1 + (read_by[1] - read_by[0] - 1) * 5 / 8;
+    long       asked_now = 0;
+    int        decodes   = 0;
+    ChatSink   cut;
+    cut.cancel     = [&] { return ++asked_now >= stop_at; };
+    cut.on_reading = [&](float) { ++decodes; };
+    CHECK(model->chat(ChatRequest{messages, params, ""}, cut).stats.canceled);
+    CHECK_EQ(decodes, 1);
+    std::string after_cut;
+    CHECK(!model->chat(ChatRequest{messages, params, ""}, said(after_cut)).stats.canceled);
+
+    // What it says each time is what it says read from cold: read on from
+    // the same places, word for word.
+    host.release_experts();
+    model = host.acquire_expert("long", params, {}, {}, error);
+    CHECK(model != nullptr);
+    if (model != nullptr) {
+        std::string fresh;
+        model->chat(ChatRequest{messages, params, ""}, said(fresh));
+        CHECK_EQ(read_on, fresh);
+        CHECK_EQ(after_cut, fresh);
+    }
+    llama_log_set(nullptr, nullptr);
+}
+
+TEST(a_model_that_attends_both_ways_reads_a_prompt_longer_than_a_micro_batch) {
+    // Only where a model is named, as above: a copy of it whose file says it
+    // attends both ways. llama.cpp reads each decode of such a model in one
+    // micro-batch and asserts that none is larger, and a decode of four ended
+    // the program on any prompt of more than 512 tokens.
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    if (named == nullptr || *named == '\0') {
+        return;
+    }
+    std::error_code ec;
+    if (std::filesystem::file_size(named, ec) > (std::uintmax_t{2} << 30) || ec) {
+        std::printf("      skipped: %s is %s to copy\n", named, ec ? "not there" : "too large");
+        return;
+    }
+    TempDir                     dir;
+    const std::filesystem::path both = dir.path() / "both-ways.gguf";
+    std::string                 error;
+    CHECK(attending_both_ways(named, both, error));
+    if (!error.empty()) {
+        std::printf("      %s\n", error.c_str());
+        return;
+    }
+    ModelHost host(dir.path() / "llama.log");
+    ModelParams params;
+    params.model       = both.string();
+    params.path        = both.string();
+    params.n_ctx       = 4096;
+    params.temperature = 0.0F;
+    params.max_tokens  = 8;
+    LoadedModel* model = host.acquire_expert("both", params, {}, {}, error);
+    CHECK(model != nullptr);
+    if (model == nullptr) {
+        std::printf("      %s\n", error.c_str());
+        return;
+    }
+    const std::vector<ChatMessage> messages = fruit_question(*model, 1200);
+    const ChatResult               first    = model->chat(ChatRequest{messages, params, ""}, ChatSink{});
+    CHECK(first.stats.prompt_tokens >= 1200);
+    // Read whole: asked again, all of it but the end is kept.
+    const ChatResult second = model->chat(ChatRequest{messages, params, ""}, ChatSink{});
+    CHECK(second.stats.prompt_reused * 2 > second.stats.prompt_tokens);
     llama_log_set(nullptr, nullptr);
 }

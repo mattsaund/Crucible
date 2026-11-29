@@ -17,6 +17,7 @@
 // into what a model takes where the two differ.
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -79,10 +80,22 @@ struct Profile {
 std::string nearest(const std::vector<std::string>& levels, std::string_view wanted);
 
 /// What a chat template takes, found by rendering it: with each level of the
-/// scale as `reasoning_effort` (a level it refuses, or writes the same as a
-/// higher one, is not its), and with thinking switched off. Empty for a
-/// template that cannot be read. See reasoning.cpp for the rules.
-Profile from_template(const std::string& source);
+/// scale as `reasoning_effort` (a level it refuses is not its, and levels it
+/// writes alike are one), with a word it cannot know, and with thinking
+/// switched off. Empty for a template that cannot be read. See reasoning.cpp
+/// for the rules.
+///
+/// `shut_here` is whether the prompt is written here, where a thinking block
+/// the template opens whatever it is told can be shut (LoadedModel::open_chat).
+/// A server that renders the template itself shuts nothing, and a model only
+/// that would switch off always thinks there.
+Profile from_template(const std::string& source, bool shut_here = true);
+
+/// What a model on this machine takes, from its chat template: a GGUF's own,
+/// or an MLX folder's (chat_template.jinja, or tokenizer_config.json's), which
+/// MLX's server renders rather than Crucible. Read once for as long as the
+/// file is the same. Empty for a model with no template to read.
+Profile of_local_model(const std::filesystem::path& path);
 
 /// What Anthropic's Models API says about a model: the levels its
 /// `capabilities.effort` marks as supported, and whether its thinking can be

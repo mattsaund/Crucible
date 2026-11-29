@@ -10,15 +10,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
-#include <fstream>
-#include <map>
-#include <mutex>
 
 #include "crucible/llm/reasoning.hpp"
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/routing/expert.hpp"
 #include "crucible/util/format.hpp"
-#include "crucible/util/gguf.hpp"
 
 namespace crucible::api {
 namespace {
@@ -100,66 +96,12 @@ Reply expert_set(const json& params, Host& host) {
 // How hard each expert thinks
 // ---------------------------------------------------------------------------
 
-/// The chat template a model on this machine was made with: a GGUF's own,
-/// or an MLX folder's, which is in chat_template.jinja or in
-/// tokenizer_config.json. Empty when it has none to read.
-std::string template_of(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec)) {
-        if (std::ifstream jinja(path / "chat_template.jinja", std::ios::binary); jinja) {
-            return std::string(std::istreambuf_iterator<char>(jinja), std::istreambuf_iterator<char>());
-        }
-        std::ifstream config(path / "tokenizer_config.json", std::ios::binary);
-        const json    doc = json::parse(config, nullptr, /*allow_exceptions=*/false);
-        const auto    found = doc.is_object() ? doc.find("chat_template") : doc.end();
-        if (!doc.is_object() || found == doc.end()) {
-            return {};
-        }
-        if (found->is_string()) {
-            return found->get<std::string>();
-        }
-        // A list of named templates, of which "default" is the chat's.
-        if (found->is_array()) {
-            for (const json& one : *found) {
-                if (one.is_object() && one.value("name", std::string()) == "default") {
-                    return one.value("template", std::string());
-                }
-            }
-        }
-        return {};
-    }
-    const std::optional<gguf::File> header = gguf::File::read(path);
-    return header ? header->text("tokenizer.chat_template") : std::string();
-}
-
-/// What a model on this machine takes, read from its template and kept for
-/// as long as the file is the same: rendering a template a dozen times is a
-/// moment, and the box asks every time an expert is chosen in it.
-reasoning::Profile local_profile(const std::filesystem::path& path) {
-    static std::mutex mutex;
-    static std::map<std::string, std::pair<std::filesystem::file_time_type, reasoning::Profile>> known;
-    std::error_code ec;
-    const std::filesystem::file_time_type stamp = std::filesystem::last_write_time(path, ec);
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (const auto found = known.find(path.string()); found != known.end() && found->second.first == stamp) {
-            return found->second.second;
-        }
-    }
-    reasoning::Profile profile = reasoning::from_template(template_of(path));
-    const std::lock_guard<std::mutex> lock(mutex);
-    if (known.size() > 64) {
-        known.clear();
-    }
-    known[path.string()] = {stamp, profile};
-    return profile;
-}
-
 /// What the box can offer for one expert's model: the effort levels it
 /// takes and whether its thinking can be switched, with what the seat has
 /// set of its own. With no expert, the box's own setting, for whichever one
 /// the delegator chooses. A lookup: a template is read, or a Claude's Models
-/// API is asked, the first time.
+/// API is asked, the first time. `settled` is false for an answer worth
+/// asking for again, when the provider could not be asked or did not answer.
 Reply reasoning_profile(const json& params, const Scene& scene) {
     const std::string id = params.value("expert", std::string{});
     if (id.empty()) {
@@ -177,18 +119,20 @@ Reply reasoning_profile(const json& params, const Scene& scene) {
     }
     const ModelParams& seat = scene.config.expert(id);
     reasoning::Profile profile;
+    bool               settled = true;
     if (seat.remote()) {
         if (const Provider* provider = scene.config.provider(seat.provider)) {
-            profile = remote::provider_profile(*provider, seat.model);
+            profile = remote::provider_profile(*provider, seat.model, settled);
         }
     } else if (!seat.path.empty()) {
-        profile = local_profile(seat.path);
+        profile = reasoning::of_local_model(seat.path);
     }
     json out            = reasoning::to_json(profile);
     out["expert"]       = id;
     out["model"]        = seat.model;
     out["effort"]       = seat.effort;
     out["thinking_set"] = seat.thinking;
+    out["settled"]      = settled;
     return good(std::move(out));
 }
 

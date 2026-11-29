@@ -295,13 +295,17 @@ private:
     /// Any thread.
     ///
     /// With an expert chosen in the box the delegator is not brought back
-    /// at all, and one still here is let go: see choose(). `cancel` stops a
-    /// delegator load this starts, as a newer choice in the box does.
+    /// at all, and one still here is let go (see choose()), unless the API
+    /// server answers with it. `cancel` is a newer choice in the box. It
+    /// stops a delegator load this starts, and what this would do for the
+    /// choice it read is left to that one's.
     void tidy_models(const CancelCallback& cancel = {});
 
     /// What choose() does on the prepare thread when an expert is chosen:
     /// the delegator goes, between routes, and so does every expert and MLX
-    /// model nobody is using that is not the one `params` names. Takes
+    /// model nobody is using that is not the one `params` names. The API
+    /// server's model stays, and so does the delegator when the server
+    /// answers with it, unless `params` needs the delegator's room. Takes
     /// host_mutex_; call without it.
     void clear_for(const ModelParams& params);
 
@@ -330,8 +334,9 @@ private:
 
     /// release_router() for where the delegator is freed on its own -- an
     /// expert about to load -- which must not do it in the middle of somebody
-    /// else's route. Takes host_mutex_; call without it.
-    void release_router_between_routes();
+    /// else's route. Takes host_mutex_; call without it. Nothing is freed
+    /// when `stale` says, under that lock, that the reason to has gone.
+    void release_router_between_routes(const CancelCallback& stale = {});
 
     /// With the delegator on demand, release_router_between_routes() when
     /// `expert` is about to be loaded and needs the room the delegator holds
@@ -360,6 +365,11 @@ private:
     /// joins it before the models go.
     void prepare_loop();
     void do_prepare(const std::optional<ExpertId>& seat, std::uint64_t choice, bool load);
+
+    /// The Stop for what was started for the choice numbered `choice` (see
+    /// choices_), which stops once the box has changed since or Crucible is
+    /// closing.
+    CancelCallback superseded(std::uint64_t choice) const;
     std::thread                prepare_thread_;
     std::mutex                 prepare_mutex_;
     std::condition_variable    prepare_wanted_;
@@ -487,6 +497,24 @@ private:
     HeldModel hold_model(const ExpertId& id, const ModelParams& params, const std::string& name,
                          const CancelCallback& cancel, long& load_ms, std::string& error,
                          const std::function<void()>& waiting = {});
+
+    /// How a chat turn asks for `seat`'s model. It is as `config` has it, with
+    /// the room a turn with the tools is given when it has them (see
+    /// kWorkContext in engine_chat.cpp). The box's load asks the same way,
+    /// since a copy loaded with less room than the turn asks for is loaded
+    /// again by the turn. A 30 GB expert picked in the box was read from the
+    /// disk twice.
+    static ModelParams turn_params(const Config& config, const ExpertId& seat, bool tools);
+
+    /// Whether `params`, a seat's, has a model that can answer, which is a
+    /// file that is there or a provider Settings has. A seat drawn as
+    /// Missing, or with no model at all, has none.
+    static bool can_answer(const Config& config, const ModelParams& params);
+
+    /// Put `id`'s seat back to resting once its model is not in memory, as
+    /// Dormant, or as Missing when its file has gone from the disk. A load
+    /// that failed for want of the file left it drawn as there.
+    void rest_seat(const ExpertId& id, const ModelParams& params);
 
     /// hold_model's two halves, with host_mutex_ held: an MLX model brought
     /// up in its server, or a GGUF loaded onto the cards. Null with
@@ -681,6 +709,18 @@ private:
     /// delegator's, or the model it names. Empty when there is none, and for
     /// a provider's model, which has no file here.
     static std::string served_file(const Config& config);
+
+    /// Whether the server, while it is on, answers with the delegator
+    /// itself, the GGUF the chat routes with.
+    static bool serves_delegator(const Config& config);
+
+    /// The file of the model from the folder the server answers with while
+    /// it is on, which stays when the models nobody is using go for anything
+    /// but room, since the next request is for it. Empty while the server is
+    /// off,
+    /// and when it answers with a provider's model or with the delegator
+    /// (see serves_delegator).
+    static std::string kept_for_server(const Config& config);
 
     /// What the server calls it: that file's name, or a provider's model's
     /// own name.

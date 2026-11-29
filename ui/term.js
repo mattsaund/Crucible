@@ -106,6 +106,10 @@ function termCss(look) {
 /// and the joiners and selectors between characters.
 const T_ZERO = /[\p{Mn}\p{Me}\p{Cf}]/u;
 
+/// The most a cell holds, in UTF-16 units: a character and the marks on it.
+/// A program writing marks without end makes the cell no longer.
+const T_CELL = 32;
+
 /// How many cells `ch` (code point `cp`) takes: 0, 1, or 2 for the wide ones
 /// of East Asian scripts and the emoji drawn as pictures.
 function termWidth(cp, ch) {
@@ -168,6 +172,7 @@ function termScreen(width, height, reply) {
   let whole = true;
   let backed = [];       // lines gone off the top since the last look
   let cleared = false;   // the lines above were wiped
+  let skipping = false;  // some of what was printed was lost: what comes may start partway into a sequence
 
   let parsing = T_GROUND;
   let prefix = '';
@@ -199,6 +204,14 @@ function termScreen(width, height, reply) {
     wrapNext = false;
   }
 
+  /// No more lines wait for the next look than are kept above the screen:
+  /// a page not drawing, its window hidden or this not the terminal shown,
+  /// looks only when it next draws. Cut back by half as much again at a
+  /// time, so a program printing fast is not moving them all for each line.
+  function trimBacked() {
+    if (backed.length > TERM_BACK * 1.5) backed.splice(0, backed.length - TERM_BACK);
+  }
+
   function scrollUp(n) {
     for (let k = 0; k < Math.min(n, rows); k++) {
       const gone = lines.splice(top, 1)[0];
@@ -206,7 +219,10 @@ function termScreen(width, height, reply) {
       // Off the top of the whole screen, the line goes above it to be
       // scrolled back to. Not from the other screen, which is a program's
       // own, and not from a part of the screen a program set to scroll.
-      if (lines === main && top === 0 && bottom === rows - 1) backed.push(gone);
+      if (lines === main && top === 0 && bottom === rows - 1) {
+        backed.push(gone);
+        trimBacked();
+      }
     }
     for (let r = top; r <= bottom; r++) touch(r);
   }
@@ -246,7 +262,7 @@ function termScreen(width, height, reply) {
       if (px < 0) return;
       const line = lines[y];
       if (line.ch[px] === '' && px > 0) px--;
-      line.ch[px] += ch;
+      if (line.ch[px].length < T_CELL) line.ch[px] += ch;
       touch(y);
       return;
     }
@@ -372,6 +388,7 @@ function termScreen(width, height, reply) {
     wrapNext = false;
     title = '';
     setTabs();
+    backed = [];
     cleared = true;
     touchAll();
   }
@@ -393,6 +410,8 @@ function termScreen(width, height, reply) {
 
   function eraseDisplay(mode) {
     if (mode === 3) {
+      // The lines kept above, and with them those gone up since the last look.
+      backed = [];
       cleared = true;
       return;
     }
@@ -564,7 +583,10 @@ function termScreen(width, height, reply) {
       return;
     }
     if (prefix === '>') {
-      if (final === 'c') reply('\x1b[>0;276;0c');
+      // An xterm of patch 277: vim takes one from 277 on to read the mouse
+      // in the form of mode 1006, which this has, and the older form has no
+      // room past column 95.
+      if (final === 'c') reply('\x1b[>0;277;0c');
       return;
     }
     if (prefix) return;
@@ -583,8 +605,10 @@ function termScreen(width, height, reply) {
       case 'F': x = 0; y = Math.max(y >= top ? top : 0, y - count(0)); wrapNext = false; break;
       case 'G': case '`': x = Math.min(cols - 1, count(0) - 1); wrapNext = false; break;
       case 'H': case 'f': moveTo(count(1) - 1, count(0) - 1); break;
-      case 'I': for (let k = count(0); k > 0; k--) tabForward(); break;
-      case 'Z': for (let k = count(0); k > 0; k--) tabBack(); break;
+      // No more tab stops than columns. A count too large to count down
+      // from would never end.
+      case 'I': for (let k = Math.min(count(0), cols); k > 0; k--) tabForward(); break;
+      case 'Z': for (let k = Math.min(count(0), cols); k > 0; k--) tabBack(); break;
       case 'J': eraseDisplay(value(0, 0)); break;
       case 'K': eraseLine(value(0, 0)); break;
       case 'L': insertLines(count(0)); break;
@@ -660,9 +684,24 @@ function termScreen(width, height, reply) {
     else if ((code === '10' || code === '11') && text === '?') reply(`\x1b]${code};${code === '10' ? TERM_FG : TERM_BG}\x1b\\`);
   }
 
+  /// What comes next does not follow on from what came before, some of it
+  /// lost between: the sequence being read is given up, and what comes is
+  /// passed over to where a line or a sequence starts, since it may begin
+  /// partway into one whose rest is not text.
+  function resync() {
+    parsing = T_GROUND;
+    skipping = true;
+  }
+
   /// Play `text`, as a program printed it, onto the screen.
   function feed(text) {
-    for (let i = 0; i < text.length; i++) {
+    let i = 0;
+    if (skipping) {
+      i = text.search(/[\x07\x1b\r\n]/);
+      if (i < 0) return;
+      skipping = false;
+    }
+    for (; i < text.length; i++) {
       let code = text.charCodeAt(i);
       if (parsing === T_GROUND) {
         if (code < 0x20 || code === 0x7f) {
@@ -703,7 +742,8 @@ function termScreen(width, height, reply) {
           } else {
             parsing = T_GROUND;
           }
-          if (params.length > 256) parsing = T_GROUND;
+          // Too long to be one: given up on, rather than kept growing.
+          if (params.length > 256 || inter.length > 4) parsing = T_GROUND;
           break;
         case T_OSC:
           if (code === 7) {
@@ -767,6 +807,7 @@ function termScreen(width, height, reply) {
       if (keep && y >= h) {
         const off = y - h + 1;
         backed.push(...screen.splice(0, off));
+        trimBacked();
       }
       while (screen.length > h) screen.pop();
       for (const line of screen) {
@@ -798,6 +839,7 @@ function termScreen(width, height, reply) {
 
   return {
     feed,
+    resync,
     resize,
     reset: fullReset,
     modes,
@@ -813,10 +855,10 @@ function termScreen(width, height, reply) {
       dirty.clear();
       return out;
     },
-    /// The lines gone off the top since the last look, and whether the
-    /// lines kept above were wiped.
+    /// The lines gone off the top since the last look, the latest TERM_BACK
+    /// of them, and whether the lines kept above were wiped.
     gone() {
-      const out = { lines: backed, cleared };
+      const out = { lines: backed.length > TERM_BACK ? backed.slice(-TERM_BACK) : backed, cleared };
       backed = [];
       cleared = false;
       return out;
@@ -860,6 +902,17 @@ function termLineHtml(line, cursor) {
 }
 
 // --- the keyboard ---------------------------------------------------------------------
+
+/// The character a key held with Ctrl or Alt is taken as: the one it types,
+/// in lower case, or, when that is not ASCII and the key is a letter's on an
+/// American keyboard, that letter. On a Russian or a Greek keyboard, Ctrl+C
+/// is the interrupt, as it is in any terminal there.
+function termLetter(event) {
+  const { key } = event;
+  if (key.length === 1 && key.charCodeAt(0) < 0x80) return key.toLowerCase();
+  const place = /^Key([A-Z])$/.exec(event.code || '');
+  return place ? place[1].toLowerCase() : key.toLowerCase();
+}
 
 /// What a key pressed sends, as a terminal sends it, or null when it is text
 /// the input event brings instead. `mac` keeps Option for the characters it
@@ -907,8 +960,8 @@ function termKey(event, modes, mac) {
     default: break;
   }
   if (key.length !== 1) return null;
+  const c = termLetter(event);
   if (ctrl && !alt) {
-    const c = key.toLowerCase();
     if (c >= 'a' && c <= 'z') return String.fromCharCode(c.charCodeAt(0) - 96);
     // Not the digits: Ctrl and a number are the window's, for its tabs.
     const named = { '@': '\x00', ' ': '\x00', '[': '\x1b', '\\': '\x1c', ']': '\x1d', '^': '\x1e', _: '\x1f',
@@ -916,11 +969,21 @@ function termKey(event, modes, mac) {
     return named[c] !== undefined ? named[c] : null;
   }
   if (ctrl && alt) {
-    const c = key.toLowerCase();
     if (c >= 'a' && c <= 'z') return `\x1b${String.fromCharCode(c.charCodeAt(0) - 96)}`;
   }
   if (alt && !ctrl && !mac) return `\x1b${key}`;
   return null;
+}
+
+/// A mouse report: `button`, and `mods` for the keys held, at cell `cx`, `cy`
+/// counted from 0. In the form a program asks for with mode 1006, or else in
+/// the first form, a byte each. What is typed goes to the shell as UTF-8, in
+/// which a byte past 127 would arrive as two, so in that form a cell past
+/// column or row 95 is not reported at all.
+function termMouse(button, mods, cx, cy, release, sgr) {
+  if (sgr) return `\x1b[<${button + mods};${cx + 1};${cy + 1}${release ? 'm' : 'M'}`;
+  const bytes = [32 + (release ? 3 : button) + mods, 33 + cx, 33 + cy];
+  return bytes.every((b) => b < 0x80) ? `\x1b[M${String.fromCharCode(...bytes)}` : '';
 }
 
 // --- the terminals --------------------------------------------------------------------
@@ -947,9 +1010,14 @@ async function termOpen() {
 }
 
 /// Keep `info`, a terminal the core has, and start reading it from `since`.
-function termAdopt(info, size, since) {
-  const t = { id: info.id, next: since, out: '', writing: false, wait: 16, timer: 0, poke: null, view: null };
-  t.screen = termScreen(size.cols, size.rows, (data) => termSend(t, data));
+/// What it printed before `answered`, a count of bytes, a page before this
+/// one read and answered: it is played again with nothing said back, or each
+/// question a program asked in it would be answered again, and typed into
+/// whatever runs now.
+function termAdopt(info, size, since, answered = 0) {
+  const t = { id: info.id, next: since, answered, replaying: false, out: '', writing: false, wait: 16, timer: 0,
+              poke: null, view: null };
+  t.screen = termScreen(size.cols, size.rows, (data) => { if (!t.replaying) termSend(t, data); });
   terms.set(t.id, t);
   state.term.list.push({ id: info.id, shell: info.shell || '', cwd: info.cwd || '', title: '', running: info.running !== false });
   termPump(t);
@@ -959,23 +1027,39 @@ function termAdopt(info, size, since) {
 const termInfo = (id) => state.term.list.find((one) => one.id === id);
 
 /// Read what it prints, for as long as it is open: quickly while it prints,
-/// and less often the longer it has said nothing.
+/// and less often the longer it has said nothing. What a page before this
+/// one answered is read first, up to where that ends and no further, with no
+/// pause between reads.
 async function termPump(t) {
   while (terms.get(t.id) === t) {
+    const replaying = t.next < t.answered;
+    const asked = { id: t.id, since: t.next };
+    if (replaying) asked.until = t.answered;
     let got;
     try {
-      got = await call('term.read', { id: t.id, since: t.next });
+      got = await call('term.read', asked);
     } catch (error) {
       termEnded(t, null);
       return;
     }
     if (terms.get(t.id) !== t) return;
+    // Some of it is no longer kept: what comes does not follow on from what
+    // was played, and may start partway into a sequence.
+    if (got.lost) t.screen.resync();
     if (got.data) {
+      t.replaying = replaying;
       t.screen.feed(got.data);
+      t.replaying = false;
       termDraw(t);
       termSettle();
     }
     t.next = got.next;
+    if (replaying) {
+      // Read to its end, or as near as whole characters go, or no longer
+      // kept: what comes from here was asked of this page.
+      if (!got.data || t.next >= t.answered) t.answered = 0;
+      continue;
+    }
     if (!got.running && !got.data) {
       termEnded(t, got.status);
       return;
@@ -1036,11 +1120,26 @@ async function termFlush(t) {
   t.writing = false;
 }
 
-/// A paste: its line breaks as Enter presses, and fenced when the program
-/// asked to be told a paste from typing.
+/// What a paste types: its line breaks as Enter presses, its tabs, and none
+/// of the other controls, which would make keys of it (an escape in it could
+/// end the fence early, and what came after would run as if typed). Fenced
+/// when the program asked to be told a paste from typing.
+function termPasted(text, fenced) {
+  const typed = text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').replace(/\n/g, '\r');
+  return fenced ? `\x1b[200~${typed}\x1b[201~` : typed;
+}
+
+/// Paste `text` into it.
 function termPaste(t, text) {
-  const typed = text.replace(/\r\n?/g, '\n').replace(/\n/g, '\r');
-  termSend(t, t.screen.modes.paste ? `\x1b[200~${typed}\x1b[201~` : typed);
+  termSend(t, termPasted(text, t.screen.modes.paste));
+}
+
+/// What the keyboard's box was given, `how` as its input event says: text
+/// pasted or dropped into it is a paste, however it came, and the rest is
+/// keys pressed.
+function termTyped(t, text, how) {
+  if (how === 'insertFromPaste' || how === 'insertFromDrop') termPaste(t, text);
+  else termSend(t, text.replace(/\r?\n/g, '\r'));
 }
 
 function termEnded(t, status) {
@@ -1065,14 +1164,14 @@ async function termClose(id) {
 }
 
 /// What a page loaded again finds: the terminals the core still has, read
-/// again from the oldest of what each printed.
+/// again from the oldest of what each printed, all of it answered already.
 async function termSync() {
   if (state.term.synced) return;
   state.term.synced = true;
   try {
     const got = await call('term.list');
     for (const one of got.terminals || []) {
-      if (!terms.has(one.id)) termAdopt(one, termSize || { cols: 100, rows: 30 }, 0);
+      if (!terms.has(one.id)) termAdopt(one, termSize || { cols: 100, rows: 30 }, 0, one.printed || 0);
     }
     if (!state.term.active && state.term.list.length) state.term.active = state.term.list[0].id;
   } catch (error) { /* none to find */ }
@@ -1203,7 +1302,7 @@ function termElement(t) {
   };
   input.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return;
-    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    const key = event.key.length === 1 ? termLetter(event) : event.key;
     const command = mac ? event.metaKey : event.ctrlKey;
     // Copying: Ctrl+Shift+C, or Ctrl+C with something chosen (Cmd+C on a
     // Mac). Ctrl+C with nothing chosen is the interrupt, as ever.
@@ -1243,7 +1342,10 @@ function termElement(t) {
     if (event.isComposing) return;
     const text = input.value;
     input.value = '';
-    if (text) send(text.replace(/\r?\n/g, '\r'));
+    if (text) {
+      termTyped(t, text, event.inputType);
+      toBottom();
+    }
   });
   input.addEventListener('compositionend', (event) => {
     input.value = '';
@@ -1283,9 +1385,7 @@ function termElement(t) {
   const report = (button, event, release) => {
     const { cx, cy } = cellAt(event);
     const mods = (event.shiftKey ? 4 : 0) + (event.altKey ? 8 : 0) + (event.ctrlKey ? 16 : 0);
-    if (screen.modes.sgrMouse) return `\x1b[<${button + mods};${cx + 1};${cy + 1}${release ? 'm' : 'M'}`;
-    if (cx > 222 || cy > 222) return '';
-    return `\x1b[M${String.fromCharCode(32 + (release ? 3 : button) + mods, 33 + cx, 33 + cy)}`;
+    return termMouse(button, mods, cx, cy, release, screen.modes.sgrMouse);
   };
   let held = -1;
   rowsEl.addEventListener('mousedown', (event) => {

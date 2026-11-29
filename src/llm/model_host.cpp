@@ -809,6 +809,25 @@ llama_context_params context_params_for(const ModelParams& params) {
     return context_params;
 }
 
+/// A context on `model` as context_params_for has it, unless the model
+/// attends both ways: one whose file says `<arch>.attention.causal` is
+/// false, or whose architecture is made so. llama.cpp reads every decode of
+/// such a model in one micro-batch and asserts that none is larger
+/// (llama-context.cpp, decode), so a decode of four micro-batches, any
+/// prompt of more than 512 tokens, ended the program. Only a context can say
+/// which it is, so one that attends both ways is made again with a decode of
+/// one micro-batch.
+llama_context* context_for(llama_model* model, const ModelParams& params) {
+    llama_context_params context_params = context_params_for(params);
+    llama_context*       ctx            = llama_init_from_model(model, context_params);
+    if (ctx != nullptr && !llama_get_causal_attn(ctx) && llama_n_batch(ctx) > llama_n_ubatch(ctx)) {
+        context_params.n_batch = llama_n_ubatch(ctx);
+        llama_free(ctx);
+        ctx = llama_init_from_model(model, context_params);
+    }
+    return ctx;
+}
+
 /// How many labels the delegator scores side by side, each on a sequence of
 /// its own: see LoadedModel::score_labels. Sixteen covers most rosters in a
 /// single decode. A model with a recurrent state keeps a copy of it for every
@@ -898,7 +917,7 @@ std::vector<CardNeed> measured_need(const ModelParams& params,
     if (model == nullptr) {
         return {};
     }
-    llama_context* ctx = llama_init_from_model(model, context_params_for(params));
+    llama_context* ctx = context_for(model, params);
     if (ctx == nullptr) {
         llama_model_free(model);
         return {};
@@ -1773,7 +1792,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     }
 
     const auto weighed = std::chrono::steady_clock::now();
-    llama_context* ctx = llama_init_from_model(model, context_params_for(params));
+    llama_context* ctx = context_for(model, params);
     // A context grown past the seat's own for a turn's work is a ceiling, not
     // a demand (see with_room): when the cards do not hold it after all, the
     // seat's own is tried on the weights already loaded before giving up.
@@ -1783,7 +1802,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
              + std::to_string(requested.n_ctx) + " as the seat asks");
         params.n_ctx        = requested.n_ctx;
         params.window_cache = requested.window_cache;
-        ctx = llama_init_from_model(model, context_params_for(params));
+        ctx = context_for(model, params);
     }
     if (ctx == nullptr) {
         llama_model_free(model);
@@ -2031,7 +2050,7 @@ LoadedModel* ModelHost::router_for_serving(int n_ctx) {
     params.n_ctx       = chosen;
     params.sequences   = 1;
     params.own_caches  = false;
-    llama_context* ctx = llama_init_from_model(router.model_, context_params_for(params));
+    llama_context* ctx = context_for(router.model_, params);
     if (ctx == nullptr) {
         return &router;
     }
@@ -2289,6 +2308,33 @@ bool same_load(const ModelParams& a, const ModelParams& b) {
         && a.own_caches   == b.own_caches;
 }
 
+std::optional<std::size_t> ModelHost::reusable(const ExpertId& id, const ModelParams& params,
+                                               const Keep& keep) const {
+    // Already resident, under this seat or another. The same weights loaded
+    // the same way are one model whichever seat names them: the seats are
+    // Crucible's idea, not llama.cpp's, and reloading a file already in memory
+    // cost half a minute on every route change for anyone who had not yet
+    // found nine different models to fill the table with.
+    for (std::size_t at = 0; at < experts_.size(); ++at) {
+        const Resident& resident = experts_[at];
+        // Except when it was loaded with less room than this load may take
+        // and nobody is using it: a model loaded for a plain chat, wanted now
+        // by a turn with the tools, is loaded again with the context the
+        // cards hold for it.
+        const bool roomier = params.n_ctx_most > resident.params.n_ctx_most
+                          && !(keep && keep(resident.params.path));
+        if (resident.params.path == params.path && (resident.id == id || same_load(resident.params, params))
+            && !roomier) {
+            return at;
+        }
+    }
+    return std::nullopt;
+}
+
+bool ModelHost::resident_for(const ExpertId& id, const ModelParams& params, const Keep& keep) const {
+    return reusable(id, params, keep).has_value();
+}
+
 LoadedModel* ModelHost::acquire_expert(const ExpertId& id,
                                        const ModelParams& params,
                                        const ProgressCallback& progress,
@@ -2300,25 +2346,14 @@ LoadedModel* ModelHost::acquire_expert(const ExpertId& id,
     if (crowded != nullptr) {
         *crowded = false;
     }
-    // Already resident, under this seat or another. The same weights loaded
-    // the same way are one model whichever seat names them: the seats are
-    // Crucible's idea, not llama.cpp's, and reloading a file already in memory
-    // cost half a minute on every route change for anyone who had not yet
-    // found nine different models to fill the table with. Moved to the back,
-    // as the one most recently asked for.
-    for (auto it = experts_.begin(); it != experts_.end(); ++it) {
-        // Except when it was loaded with less room than this load may take
-        // and nobody is using it: a model loaded for a plain chat, wanted now
-        // by a turn with the tools, is loaded again with the context the
-        // cards hold for it.
-        const bool roomier = params.n_ctx_most > it->params.n_ctx_most && !(keep && keep(it->params.path));
-        if (it->params.path == params.path && (it->id == id || same_load(it->params, params)) && !roomier) {
-            Resident resident = std::move(*it);
-            experts_.erase(it);
-            resident.id = id;
-            experts_.push_back(std::move(resident));
-            return experts_.back().model.get();
-        }
+    // Already resident, and moved to the back, as the one most recently
+    // asked for. See reusable.
+    if (const std::optional<std::size_t> at = reusable(id, params, keep)) {
+        Resident resident = std::move(experts_[*at]);
+        experts_.erase(experts_.begin() + static_cast<std::ptrdiff_t>(*at));
+        resident.id = id;
+        experts_.push_back(std::move(resident));
+        return experts_.back().model.get();
     }
 
     // Free first, then load, and only as much as the new one needs: the

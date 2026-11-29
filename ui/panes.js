@@ -243,16 +243,23 @@ function fromBase64(text) {
   return out;
 }
 
-/// A document's words, read out of it once.
+/// A document's words, read out of it once. A read that failed says so, and
+/// is asked again the next time Text is chosen.
 async function viewerWords(v) {
   v.mode = 'text';
   if (v.words !== undefined) return;
   v.words = null;
+  v.wordsError = '';
   render();
-  const got = await call('shelf.view', { path: v.path, text: true });
-  v.words = got.text || '';
-  v.wordsNote = got.note || '';
-  v.wordsCut = !!got.cut;
+  try {
+    const got = await call('shelf.view', { path: v.path, text: true });
+    v.words = got.text || '';
+    v.wordsNote = got.note || '';
+    v.wordsCut = !!got.cut;
+  } catch (error) {
+    v.words = undefined;
+    v.wordsError = error.message;
+  }
 }
 
 function closeViewer() {
@@ -278,7 +285,8 @@ function viewerBody(v) {
   if (v.error) return note(escape(v.error));
   if (v.loading) return note(v.got && v.bytes ? `Reading... ${Math.min(100, Math.round((v.got / v.bytes) * 100))}%` : 'Reading...');
   if (v.show === 'pdf' && v.mode === 'text') {
-    return v.words === null ? note('Reading the words...') : wordsView(v.words, v.wordsNote, v.wordsCut);
+    return v.wordsError ? note(escape(v.wordsError))
+      : v.words == null ? note('Reading the words...') : wordsView(v.words, v.wordsNote, v.wordsCut);
   }
   const url = escape(v.url || '');
   const name = escape(v.name || '');

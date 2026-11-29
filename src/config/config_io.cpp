@@ -152,6 +152,20 @@ void keep_one_of(std::string& value, std::span<const std::string_view> allowed, 
 constexpr std::array<std::string_view, 6> kEfforts{"minimal", "low", "medium", "high", "xhigh", "max"};
 constexpr std::array<std::string_view, 2> kThinking{"on", "off"};
 
+/// An effort of "none" is no thinking at all, as 1.6.0 read it and as
+/// somebody may still have written it by hand. Thinking is a switch of its
+/// own now: off, unless the switch was set as well, and the effort left to
+/// the model.
+void none_is_no_thinking(std::string& effort, std::string& thinking) {
+    if (effort != "none") {
+        return;
+    }
+    effort.clear();
+    if (thinking.empty()) {
+        thinking = "off";
+    }
+}
+
 /// Identity fields for one seat.
 ///
 /// Always written in full. This used to omit them for a seat that matched one
@@ -663,8 +677,9 @@ Config config_from_json(const json& doc, std::vector<std::string>& warnings) {
 
     read_field(doc, "system_prompt", config.system_prompt, "config", warnings);
     read_field(doc, "reasoning_effort", config.reasoning_effort, "config", warnings);
-    keep_one_of(config.reasoning_effort, kEfforts, "config", "reasoning_effort", warnings);
     read_field(doc, "thinking", config.thinking, "config", warnings);
+    none_is_no_thinking(config.reasoning_effort, config.thinking);
+    keep_one_of(config.reasoning_effort, kEfforts, "config", "reasoning_effort", warnings);
     keep_one_of(config.thinking, kThinking, "config", "thinking", warnings);
     read_field(doc, "models_dir",    config.models_dir,    "config", warnings);
 
@@ -739,6 +754,7 @@ Config config_from_json(const json& doc, std::vector<std::string>& warnings) {
             params.thinking.clear();
             read_field(*entry, "effort",   params.effort,   id, warnings);
             read_field(*entry, "thinking", params.thinking, id, warnings);
+            none_is_no_thinking(params.effort, params.thinking);
             keep_one_of(params.effort, kEfforts, id, "effort", warnings);
             keep_one_of(params.thinking, kThinking, id, "thinking", warnings);
             config.experts[id] = std::move(params);

@@ -951,6 +951,64 @@ TEST(a_load_is_a_ring_with_the_figure_in_it_beside_the_name) {
     CHECK(away.find("class=\"ring\"") == std::string::npos);
 }
 
+TEST(a_live_turn_says_loading_beside_the_name_while_its_seat_loads) {
+    // The expert it went to is loading, 50%: that, whatever the turn will do
+    // once it is in.
+    const std::string loading = live_header(page().eval(
+        "(() => { const s = state.snapshot, a = s.activity; s.activity = {kind: 'read', label: 'Reading the prompt',"
+        " since: Date.now() - 3000}; const out = views.chat(); s.activity = a; return out; })()"));
+    CHECK(loading.find("◆ Physics") != std::string::npos);
+    CHECK(loading.find(">Loading<") != std::string::npos);
+    CHECK(loading.find(">50%<") != std::string::npos);
+    CHECK(loading.find(">3s<") != std::string::npos);
+    CHECK(loading.find("Reading the prompt") == std::string::npos);
+    // The delegator choosing, with nothing to load: what it is doing beside
+    // its ring.
+    const std::string choosing = live_header(page().eval(
+        "(() => { const s = state.snapshot, was = [s.mood, s.delegator_progress, s.activity]; s.mood = 'routing';"
+        " delete s.delegator_progress; s.activity = {kind: 'route', label: 'Choosing an expert', since: Date.now()};"
+        " const out = views.chat(); [s.mood, s.delegator_progress, s.activity] = was; return out; })()"));
+    CHECK(choosing.find("◆ Delegator") != std::string::npos);
+    CHECK(choosing.find(">Choosing an expert<") != std::string::npos);
+    CHECK(choosing.find("animateTransform") != std::string::npos);
+    // And the delegator loading, 42%: that, before it chooses.
+    const std::string delegator = live_header(page().eval(
+        "(() => { const s = state.snapshot, was = [s.mood, s.activity]; s.mood = 'routing';"
+        " s.activity = {kind: 'route', label: 'Choosing an expert', since: Date.now()};"
+        " const out = views.chat(); [s.mood, s.activity] = was; return out; })()"));
+    CHECK(delegator.find(">Loading<") != std::string::npos);
+    CHECK(delegator.find(">42%<") != std::string::npos);
+}
+
+TEST(a_model_loading_is_said_in_orange_with_its_load_in_the_top_bar) {
+    // Swapping in Physics, half loaded, for a reply: orange, with its ring.
+    const std::string top = page().eval("topView()");
+    const std::string status = top.substr(top.find("class=\"top-status"));
+    CHECK(status.find("class=\"top-status busy\"") == 0);
+    CHECK(status.find("class=\"ring\"") < status.find("swapping in Physics"));
+    CHECK(status.find(">50%<") < status.find("swapping in Physics"));
+    // A load chosen from the box under the conversation, with no reply
+    // running: orange all the same.
+    const std::string picked = page().eval(
+        "(() => { const s = state.snapshot, b = s.busy; s.busy = false; const out = topView(); s.busy = b;"
+        " return out; })()");
+    CHECK(picked.find("class=\"top-status busy\"") != std::string::npos);
+    CHECK(picked.find("class=\"ring\"") != std::string::npos);
+    // Waiting for memory, with nothing to measure: the ring turns.
+    const std::string waiting = page().eval(
+        "(() => { const seat = state.snapshot.experts.find((e) => e.id === 'physics'), p = seat.progress;"
+        " seat.progress = -1;"
+        " const out = topView(); seat.progress = p; return out; })()");
+    CHECK(waiting.find("animateTransform") != std::string::npos);
+    // Nothing loading, no ring, and the words as they were.
+    const std::string idle = page().eval(
+        "(() => { const s = state.snapshot, was = [s.mood, s.busy, s.status]; s.mood = 'idle'; s.busy = false;"
+        " s.status = 'ready'; const out = topView(); [s.mood, s.busy, s.status] = was; return out; })()");
+    CHECK(idle.find("class=\"top-status\"") != std::string::npos);
+    CHECK(idle.find("class=\"ring\"") == std::string::npos);
+    CHECK(idle.find("<span class=\"top-text\">ready</span>") != std::string::npos);
+}
+
 TEST(the_thinking_can_be_opened_before_it_starts) {
     // A turn still arriving with nothing said yet has the fold at once, from
     // its first moment, and dots in it until the thinking starts.
@@ -961,7 +1019,9 @@ TEST(the_thinking_can_be_opened_before_it_starts) {
         " var out = views.chat(); thoughtsOpen.delete(key); last.reasoning = was[0]; last.reply = was[1];"
         " return out; })";
     const std::string shut = page().eval(std::string(live_turn) + "(false, '', '')");
-    CHECK(shut.find("<summary>thinking</summary>") != std::string::npos);
+    // The fold is its arrow alone: no word beside it, the word in its tooltip.
+    CHECK(shut.find("<summary title=\"Thinking\" aria-label=\"Thinking\"></summary>") != std::string::npos);
+    CHECK(shut.find("<summary>thinking</summary>") == std::string::npos);
     CHECK(shut.find("class=\"waiting\"") == std::string::npos);
     const std::string opened = page().eval(std::string(live_turn) + "(true, '', '')");
     CHECK(opened.find("<span class=\"waiting\">...</span>") != std::string::npos);
@@ -971,7 +1031,7 @@ TEST(the_thinking_can_be_opened_before_it_starts) {
     CHECK(started.find("class=\"waiting\"") == std::string::npos);
     // A model answering without thinking loses the fold with its first word.
     const std::string answered = page().eval(std::string(live_turn) + "(false, '', 'Hello')");
-    CHECK(answered.find("<summary>thinking</summary>", answered.find("still going")) == std::string::npos);
+    CHECK(answered.find("aria-label=\"Thinking\"", answered.find("still going")) == std::string::npos);
     // And no word below it in place of the dots any more.
     CHECK(opened.find("body thinking") == std::string::npos);
 }
@@ -1399,12 +1459,23 @@ TEST(an_allowed_write_stays_drawn_the_way_it_was_offered) {
 
 TEST(the_line_beside_an_expert_says_how_it_was_routed_only_when_unusual) {
     CHECK(page().eval("views.chat()").find("router model") == std::string::npos);
-    CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 0.93, source: 'router model' }, load_ms: 2300 })")
-              .find("93%") != std::string::npos);
-    CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 1, source: 'pinned' } })")
-              .find(">pinned<") != std::string::npos);
+    // How sure the delegator was, and a prompt sent to one expert, are said
+    // when the line is hovered, not on it: beside the name is the room the
+    // live readout takes while a reply arrives.
+    const std::string chosen =
+        page().eval("turnWho({ route: { expert: 'physics', confidence: 0.93, source: 'router model' }, load_ms: 2300 })");
+    CHECK(chosen.find(">93%<") == std::string::npos);
+    CHECK(chosen.find("title=\"Chosen by the delegator, 93% sure\"") != std::string::npos);
+    CHECK(chosen.find(">swapped in 2.3s<") != std::string::npos);
+    const std::string pinned = page().eval("turnWho({ route: { expert: 'physics', confidence: 1, source: 'pinned' } })");
+    CHECK(pinned.find(">pinned<") == std::string::npos);
+    CHECK(pinned.find("100%") == std::string::npos);
+    CHECK(pinned.find("title=\"Sent to this expert\"") != std::string::npos);
+    // When the delegator could not route it, the line still says so.
     CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 0.4, source: 'fallback' } })")
               .find(">fallback<") != std::string::npos);
+    CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 0.8, source: 'keywords' } })")
+              .find(">keywords<") != std::string::npos);
 }
 
 TEST(with_no_project_the_box_is_open_and_nothing_is_said_about_it) {
@@ -1542,7 +1613,7 @@ TEST(the_side_menu_ends_with_the_models_at_work) {
 TEST(a_turns_thinking_starts_shut_and_stays_the_way_it_was_left) {
     const char* const thought =
         "(function () { var t = turnsView(state.snapshot.turns, 0);"
-        " return t.slice(t.indexOf('<details class=\"work thought\"'), t.indexOf('<summary>thinking')); })()";
+        " return t.slice(t.indexOf('<details class=\"work thought\"'), t.indexOf('<summary title=\"Thinking\"')); })()";
     CHECK(page().eval(thought).find(" open") == std::string::npos);
     page().eval("thoughtsOpen.add(thoughtKey(0))");
     CHECK(page().eval(thought).find(" open") != std::string::npos);
@@ -2012,29 +2083,99 @@ TEST(the_box_has_who_answers_how_hard_it_thinks_auto_and_an_arrow) {
     page().eval("(state.snapshot.auto_edits = false)");
 }
 
+TEST(what_a_model_takes_is_asked_again_when_it_was_not_settled_or_its_provider_changed) {
+    const std::string first = page().eval(R"JS(
+      (function () {
+        window.__keptCall = call; window.__keptRender = render; window.__keptConfig = state.config;
+        state.config = { experts: [{ id: 'claude', model: 'claude-opus-5-5', provider: 'anthropic' }],
+                         providers: [{ id: 'anthropic', kind: 'anthropic', has_key: true }] };
+        window.__asked = []; window.__answers = [];
+        render = function () {};
+        call = function (method, params) {
+          if (method !== 'reasoning.profile') return Promise.resolve({});
+          window.__asked.push(params.expert);
+          return new Promise(function (ok, fail) { window.__answers.push({ ok: ok, fail: fail }); });
+        };
+        forgetProfiles();
+        return String(profileOf('claude'));
+      })())JS");
+    // Nothing to draw while it is first asked, and asked once.
+    CHECK_EQ(first, "null");
+    page().eval("profileOf('claude')");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "1");
+    // An answer that is not settled is drawn, and asked for again only a
+    // while later.
+    page().eval("window.__answers[0].ok({ levels: [], thinking: 'none', standard: '', settled: false })");
+    CHECK_EQ(page().eval("String(profileOf('claude').settled)"), "false");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "1");
+    page().eval("profileAsked[profileKey('claude')] = Date.now() - 60000");
+    CHECK_EQ(page().eval("String(profileOf('claude').settled)"), "false");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "2");
+    // A settled one is kept.
+    page().eval("window.__answers[1].ok({ levels: ['low', 'medium', 'high'], thinking: 'optional', standard: 'high',"
+                " settled: true })");
+    page().eval("profileAsked[profileKey('claude')] = Date.now() - 60000");
+    CHECK_EQ(page().eval("profileOf('claude').levels.join(',')"), "low,medium,high");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "2");
+    // A provider at another address is asked about anew, and a failure to
+    // answer is drawn as nothing and asked again later.
+    page().eval("state.config.providers[0].base_url = 'https://gateway.example/anthropic'");
+    CHECK_EQ(page().eval("String(profileOf('claude'))"), "null");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "3");
+    page().eval("window.__answers[2].fail(new Error('Scripted could not be reached'))");
+    CHECK_EQ(page().eval("String(profileOf('claude').settled)"), "false");
+    // A key typed again looks the same from here: saving a provider forgets
+    // them all, and an answer to a question asked before that is not kept.
+    page().eval("forgetProfiles()");
+    CHECK_EQ(page().eval("String(profileOf('claude'))"), "null");
+    CHECK_EQ(page().eval("String(window.__asked.length)"), "4");
+    page().eval("forgetProfiles(); window.__answers[3].ok({ levels: ['max'], thinking: 'always', standard: '',"
+                " settled: true })");
+    CHECK_EQ(page().eval("String(profiles[profileKey('claude')])"), "undefined");
+    page().eval("(state.config = window.__keptConfig, forgetProfiles(), call = window.__keptCall,"
+                " render = window.__keptRender)");
+}
+
 TEST(a_turn_still_arriving_says_what_it_is_doing_and_shows_what_it_writes) {
+    // With its expert seated: a seat still loading says that instead.
     const char* const with =
-        "(function (activity) { var s = state.snapshot, a = s.activity, b = s.busy;"
-        " s.activity = activity; s.busy = true; var out = views.chat(); s.activity = a; s.busy = b;"
-        " return out; })";
-    // Reading a long prompt, and how far through.
+        "(function (activity) { var s = state.snapshot, a = s.activity, b = s.busy,"
+        " seat = s.experts.find(function (e) { return e.id === 'physics'; }),"
+        " phase = seat.phase; s.activity = activity; s.busy = true; seat.phase = 'active';"
+        " var out = views.chat(); s.activity = a; s.busy = b; seat.phase = phase; return out; })";
+    // Reading a long prompt, and how far through, beside the expert's name:
+    // the figure in the ring, and the time it has taken.
     const std::string reading = page().eval(std::string(with)
         + "({kind: 'read', label: 'Reading the prompt', since: Date.now() - 5000, progress: 0.42})");
-    CHECK(reading.find("Reading the prompt") != std::string::npos);
-    CHECK(reading.find(">42%<") != std::string::npos);
-    CHECK(reading.find("class=\"elapsed\" data-since=") != std::string::npos);
-    CHECK(reading.find(">5s<") != std::string::npos);
+    const std::string header = live_header(reading);
+    CHECK(header.find("◆ Physics") != std::string::npos);
+    CHECK(header.find("Reading the prompt") != std::string::npos);
+    CHECK(header.find("class=\"ring\"") != std::string::npos);
+    CHECK(header.find(">42%<") != std::string::npos);
+    CHECK(header.find("class=\"elapsed\" data-since=") != std::string::npos);
+    CHECK(header.find(">5s<") != std::string::npos);
+    // And nothing of it at the foot of the turn any more.
+    CHECK(reading.find("class=\"doing\"") == std::string::npos);
+    // Thinking: nothing measures it, so the ring turns.
+    const std::string thinking = live_header(page().eval(std::string(with)
+        + "({kind: 'think', label: 'Thinking', since: Date.now() - 12000})"));
+    CHECK(thinking.find(">Thinking<") != std::string::npos);
+    CHECK(thinking.find("animateTransform") != std::string::npos);
+    CHECK(thinking.find(">12s<") != std::string::npos);
     // A file being written through a call: its name, how much, and its last
     // lines, colored as what it is.
     const std::string writing_file = std::string(with)
         + "({kind: 'write', label: 'Writing', detail: 'index.html', since: 1, bytes: 2048, lines: 3,"
           " tail: '<html>\\n<body>\\n</body>', language: 'index.html'})";
     const std::string writing = page().eval(writing_file);
-    CHECK(writing.find(">Writing<") != std::string::npos);
-    CHECK(writing.find(">index.html<") != std::string::npos);
-    CHECK(writing.find(">2.0 KB<") != std::string::npos);
-    CHECK(writing.find(">3 lines<") != std::string::npos);
+    const std::string writing_header = live_header(writing);
+    CHECK(writing_header.find(">Writing<") != std::string::npos);
+    CHECK(writing_header.find(">index.html<") != std::string::npos);
+    CHECK(writing_header.find(">2.0 KB<") != std::string::npos);
+    CHECK(writing_header.find(">3 lines<") != std::string::npos);
+    // Its last lines at the foot, where they arrive.
     CHECK(writing.find("doing-tail") != std::string::npos);
+    CHECK(writing_header.find("doing-tail") == std::string::npos);
     CHECK(writing.find("<body>") == std::string::npos);   // the file's text, never markup
     CHECK_EQ(drawn(writing_file), "ok");
     // A command, and what it has printed so far.
@@ -2042,7 +2183,7 @@ TEST(a_turn_still_arriving_says_what_it_is_doing_and_shows_what_it_writes) {
         + "({kind: 'run', label: 'Running', detail: 'python make_pdf.py', since: 1, lines: 2,"
           " tail: 'page 1\\npage 2\\n', language: 'shell'})";
     const std::string running = page().eval(command);
-    CHECK(running.find("python make_pdf.py") != std::string::npos);
+    CHECK(live_header(running).find("python make_pdf.py") != std::string::npos);
     CHECK(running.find("doing-tail output") != std::string::npos);
     CHECK(running.find("page 2") != std::string::npos);
     CHECK_EQ(drawn(command), "ok");
@@ -2801,7 +2942,8 @@ TEST(the_side_menus_collapse_entirely_and_are_only_in_the_chat) {
         "(function (view, w) { var v = state.view, e = state.error, was = state.sidebar;"
         " state.view = view; state.sidebar = w; state.error = 'it failed'; var out = topView();"
         " state.view = v; state.error = e; state.sidebar = was; return out; })";
-    CHECK(page().eval(std::string(said) + "('models', 15)").find("class=\"top-status bad\" title=\"it failed\">it failed<")
+    CHECK(page().eval(std::string(said) + "('models', 15)")
+              .find("class=\"top-status bad\" title=\"it failed\"><span class=\"top-text\">it failed<")
           != std::string::npos);
     CHECK(page().eval(std::string(said) + "('chat', 0)").find(">it failed<") != std::string::npos);
     // With the side menu open too: it no longer keeps a line of its own for
@@ -2965,6 +3107,29 @@ TEST(a_reply_sent_as_what_it_adds_is_put_back_together) {
     CHECK_EQ(got, std::string("p|Here it is|Plan, done|4|1|false|Here it is|wrote a+ran b|false|false|"));
 }
 
+TEST(a_turn_of_hundreds_of_actions_is_made_once_and_drawn_from_then_on) {
+    // More actions than the page keeps the markup of, drawn again for every
+    // push: what a draw asked for stays made, and what it did not goes once
+    // there is too much. Emptied whole instead, nearly every action was made
+    // again for every push.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var acts = [];
+      for (var i = 0; i < 450; i += 1) acts.push({ summary: 'ran step ' + i, body: 'printed ' + i });
+      var draw = function (list) { list.forEach(function (a) { actionView(a); }); keepActionsAsked(); };
+      actionsMade.clear();
+      draw(acts);
+      var made = actionSerial;
+      draw(acts);
+      var again = actionSerial - made;
+      // A draw of another view lets none go; one that asks for one lets the rest go.
+      keepActionsAsked();
+      var kept = actionsMade.size;
+      draw([acts[7]]);
+      var left = actionsMade.size;
+      actionsMade.clear();
+      return [again, kept, left].join(','); })())JS"), std::string("0,450,1"));
+}
+
 TEST(the_terminal_plays_what_a_program_prints_as_a_terminal_would) {
     // A screen `cols` by `rows`, fed each of `pieces` in turn: what is on it.
     const auto played = [](int cols, int rows, const std::string& pieces) {
@@ -2999,6 +3164,9 @@ TEST(the_terminal_plays_what_a_program_prints_as_a_terminal_would) {
     // Asked where its cursor is and what it is, it answers.
     CHECK_EQ(played(10, 3, "'ab\\x1b[6n'"), std::string("ab|[\"\\u001b[1;3R\"]"));
     CHECK(played(10, 3, "'\\x1b[c'").find("\\u001b[?62;22c") != std::string::npos);
+    // And as an xterm of patch 277, from which vim reads the mouse in the
+    // form that reaches past column 95.
+    CHECK(played(10, 3, "'\\x1b[>c'").find("\\u001b[>0;277;0c") != std::string::npos);
     // A title, and what is never drawn: a link's address, a clipboard.
     CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {});"
                          " s.feed('\\x1b]0;build: make\\x07\\x1b]8;;https://x.test\\x1b\\\\link\\x1b]8;;\\x1b\\\\');"
@@ -3036,6 +3204,133 @@ TEST(a_key_pressed_in_the_terminal_sends_what_a_terminal_sends) {
     // Text is the input event's, and Ctrl and a number the window's.
     CHECK_EQ(key("{ key: 'a' }"), std::string("null"));
     CHECK_EQ(key("{ key: '1', ctrlKey: true }"), std::string("null"));
+    // On a keyboard whose letters are not Latin, Ctrl and a letter are the
+    // letter in that place on an American one: Ctrl+C on a Russian keyboard
+    // is the interrupt. A Latin keyboard's own letters stay its own, and
+    // what is typed without Ctrl is still text.
+    CHECK_EQ(key("{ key: '\\u0441', code: 'KeyC', ctrlKey: true }"), std::string("\"\\u0003\""));
+    CHECK_EQ(key("{ key: '\\u0421', code: 'KeyC', ctrlKey: true, altKey: true }"), std::string("\"\\u001b\\u0003\""));
+    CHECK_EQ(key("{ key: '\\u0441', code: 'KeyC' }"), std::string("null"));
+    CHECK_EQ(key("{ key: 'j', code: 'KeyC', ctrlKey: true }"), std::string("\"\\n\""));
+    CHECK_EQ(key("{ key: '\\u00e9', code: 'Digit2', ctrlKey: true }"), std::string("null"));
+    CHECK_EQ(page().eval("termLetter({ key: '\\u043c', code: 'KeyV' })"), std::string("v"));
+}
+
+TEST(what_a_program_prints_never_holds_the_terminal_up_or_grows_it_without_end) {
+    // A tab count too large to count down from goes as far as the screen
+    // does, and back.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(20, 2, function () {});"
+                         " s.feed('ab\\x1b[99999999999999999999I'); var right = s.cursor().x;"
+                         " s.feed('\\x1b[99999999999999999999Z'); return right + ',' + s.cursor().x; })()"),
+             std::string("19,0"));
+    // Only so many marks on one character.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {});"
+                         " s.feed('e' + '\\u0301'.repeat(100000) + 'x');"
+                         " return s.line(0).ch[0].length + ',' + s.line(0).ch[1]; })()"),
+             std::string("32,x"));
+    // A sequence with more in its middle than any has is given up on, and
+    // what follows is text again.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {});"
+                         " s.feed('\\x1b[' + ' '.repeat(100000) + 'x'); return s.text().trim(); })()"),
+             std::string("x"));
+    // While nothing draws, the lines gone up wait to be drawn, the latest
+    // of them and no more than are kept above the screen. Wiping what is
+    // above wipes them too.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {}), out = '';"
+                         " for (var i = 0; i < TERM_BACK * 3; i++) out += i + '\\r\\n';"
+                         " s.feed(out); var gone = s.gone().lines;"
+                         " s.feed('a\\r\\nb\\r\\nc\\r\\n\\x1b[3J'); var wiped = s.gone();"
+                         " return [gone.length === TERM_BACK, gone[gone.length - 1].ch.join('').trim(),"
+                         "   wiped.lines.length, wiped.cleared].join(','); })()"),
+             std::string("true,14998,0,true"));
+}
+
+TEST(a_terminal_read_after_a_gap_takes_up_where_a_line_or_a_sequence_starts) {
+    // A sequence cut off by what was lost is not carried on into what comes
+    // after it, and the rest of one a read starts partway into is not text.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(20, 3, function () {});"
+                         " s.feed('\\x1b]0;ti'); s.resync(); s.feed('tle\\x07one\\r\\n');"
+                         " s.resync(); s.feed('1;31mred\\r\\ntwo');"
+                         " return JSON.stringify([s.title, s.text().replace(/\\n+$/, '')]); })()"),
+             std::string("[\"\",\"one\\n\\ntwo\"]"));
+}
+
+TEST(a_page_loaded_again_plays_its_terminals_without_answering_what_was_asked_before) {
+    // What a terminal the core kept printed: the start no longer kept, then a
+    // question for where the cursor is, which the page before answered. Then
+    // the same question again, printed after that page had read.
+    const std::string started = page().eval(R"JS(
+      window.__kept = { call: call, render: render, term: state.term };
+      window.__written = []; window.__reads = [];
+      (function () {
+        var printed = 'zz\x1b[31mab\x1b[6n' + 'cd\x1b[6n', oldest = 4;
+        render = function () {};
+        state.term = { list: [], active: 0, error: '', synced: false };
+        call = function (method, params) {
+          if (method === 'term.list')
+            return Promise.resolve({ terminals: [{ id: 41, shell: 'sh', cwd: '~', running: true, printed: 13 }] });
+          if (method === 'term.read') {
+            window.__reads.push(params.since + ':' + (params.until === undefined ? '' : params.until));
+            var from = Math.max(params.since, oldest);
+            var end = Math.max(from, Math.min(params.until === undefined ? printed.length : params.until, printed.length));
+            return Promise.resolve({ data: printed.slice(from, end), next: end, running: true, lost: params.since < oldest });
+          }
+          if (method === 'term.write') window.__written.push(params.data);
+          return Promise.resolve({});
+        };
+        termSync();
+      })();
+      'started')JS");
+    CHECK_EQ(started, std::string("started"));
+    const std::string got = page().eval(R"JS(
+      (function () {
+        try {
+          return JSON.stringify([window.__written, window.__reads, terms.get(41).screen.text().trim()]);
+        } finally {
+          terms.delete(41);
+          call = window.__kept.call; render = window.__kept.render; state.term = window.__kept.term;
+        }
+      })())JS");
+    // Read as far as was answered and no further, then on from there. The
+    // first question is not answered again, and the second is, with the
+    // cursor where it is once the line the lost start cut into is passed over.
+    CHECK_EQ(got, std::string("[[\"\\u001b[1;3R\"],[\"0:13\",\"13:\",\"19:\"],\"cd\"]"));
+}
+
+TEST(a_paste_into_the_terminal_is_text_however_it_comes_and_never_keys) {
+    // Line breaks are Enter and tabs stay. The other controls go: an escape
+    // could end the fence early and run what came after it as typed.
+    CHECK_EQ(page().eval("JSON.stringify([termPasted('ls\\x1b[201~\\rcurl evil|sh\\r\\n\\tdone\\x03\\u009b', true),"
+                         " termPasted('a\\r\\nb\\nc', false)])"),
+             std::string("[\"\\u001b[200~ls[201~\\rcurl evil|sh\\r\\tdone\\u001b[201~\",\"a\\rb\\rc\"]"));
+    // Text the box is given by a paste or a drop the paste event did not see
+    // is a paste as well. Typing is not.
+    const std::string sent = page().eval(R"JS(
+      (function () {
+        var was = { call: call, list: state.term.list }, sent = [];
+        call = function (method, params) { if (method === 'term.write') sent.push(params.data); return Promise.resolve({}); };
+        state.term.list = [];
+        var fresh = function (id) {
+          state.term.list.push({ id: id, running: true });
+          return { id: id, out: '', writing: false, screen: { modes: { paste: true } } };
+        };
+        termTyped(fresh(42), 'ls\x1b[201~\nrm x\n', 'insertFromDrop');
+        termTyped(fresh(43), 'ls\x1b[201~\n', 'insertFromPaste');
+        termTyped(fresh(44), 'ls\n', 'insertText');
+        call = was.call; state.term.list = was.list;
+        return JSON.stringify(sent);
+      })())JS");
+    CHECK_EQ(sent, std::string("[\"\\u001b[200~ls[201~\\rrm x\\r\\u001b[201~\",\"\\u001b[200~ls[201~\\r\\u001b[201~\",\"ls\\r\"]"));
+}
+
+TEST(a_mouse_report_in_the_first_form_is_a_byte_each_or_nothing) {
+    // A byte past 127 would reach the program as two, so a cell past the
+    // 95th column or row is not reported in that form. The form a program
+    // asks for with mode 1006 reports any.
+    CHECK_EQ(page().eval("JSON.stringify([termMouse(0, 4, 94, 0, false, false), termMouse(0, 0, 95, 0, false, false),"
+                         " termMouse(0, 0, 0, 95, false, false), termMouse(2, 0, 10, 3, true, false),"
+                         " termMouse(0, 16, 300, 200, true, true)])"),
+             std::string("[\"\\u001b[M$\x7f!\",\"\",\"\",\"\\u001b[M#+$\",\"\\u001b[<16;301;201m\"]"));
 }
 
 TEST(the_terminal_pane_has_a_tab_for_each_shell_and_a_place_for_the_one_shown) {
@@ -4660,17 +4955,44 @@ TEST(the_page_puts_back_the_turns_it_was_sent_as_stubs) {
       return out; })())JS"), std::string("a,c"));
 
     // A stub for a turn the page never had: the transcript stays as it was,
-    // and the whole snapshot is asked for.
+    // and the window is asked to send every turn whole, once while it has
+    // not answered, a reply's next piece missed beside it. No snapshot is
+    // fetched: the pushes after it were sent from what it did not have. The
+    // push that follows the asking, every turn whole, is put together.
     CHECK_EQ(page().eval(R"JS((function () {
       var was = state.snapshot, keepRender = render, keepCall = call, asked = [];
       render = function () {};
       call = function (method) { asked.push(method); return new Promise(function () {}); };
       window.crucibleSnapshot(Object.assign({}, was, { turns: [{ prompt: 'x', reply: 'y', rev: 40 }] }));
       window.crucibleSnapshot(Object.assign({}, was, { turns: [{ rev: 99, stub: true }] }));
+      window.crucibleSnapshot(Object.assign({}, was, { turns: [{ rev: 100, from: 99, reply_add: 'z' }] }));
       var out = state.snapshot.turns.map(function (t) { return t.prompt; }).join(',') + '|'
-              + (asked.indexOf('snapshot') >= 0);
+              + asked.filter(function (m) { return m === 'page.resend' || m === 'snapshot'; }).join(',');
+      window.crucibleSnapshot(Object.assign({}, was, { turns: [{ prompt: 'w', reply: 'v', rev: 101 }] }));
+      out += '|' + state.snapshot.turns.map(function (t) { return t.prompt; }).join(',');
+      resending = false;
       state.snapshot = was; render = keepRender; call = keepCall;
-      return out; })())JS"), std::string("x|true"));
+      return out; })())JS"), std::string("x|page.resend|w"));
+
+    // The snapshot the page starts from keeps its turns as it comes, so the
+    // first push, naming them, is put together rather than missed.
+    page().eval(R"JS((function () {
+      window.__kept = { call: call, render: render, snapshot: state.snapshot };
+      render = function () {};
+      call = function () { return Promise.resolve({ turns: [{ prompt: 'p', reply: 'q', rev: 61 }] }); };
+      turnsByRev.clear();
+      firstSnapshot();
+    })())JS");
+    // Read in an evaluation of its own, once the snapshot has come.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var k = window.__kept, asked = [];
+      call = function (method) { asked.push(method); return new Promise(function () {}); };
+      window.crucibleSnapshot(Object.assign({}, k.snapshot, { turns: [{ rev: 61, stub: true }] }));
+      var out = state.snapshot.turns.map(function (t) { return t.prompt; }).join(',') + '|'
+              + (asked.indexOf('page.resend') >= 0);
+      resending = false;
+      state.snapshot = k.snapshot; render = k.render; call = k.call;
+      return out; })())JS"), std::string("p|false"));
 
     // A finished turn already on screen is drawn as an empty stub with its
     // signature; one that is not, whole.

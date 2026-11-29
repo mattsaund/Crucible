@@ -12,6 +12,7 @@
 #include "crucible/session/shelf.hpp"
 #include "crucible/session/store.hpp"
 #include "crucible/tools/attachments.hpp"
+#include "crucible/tools/workshop.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/text.hpp"
 
@@ -170,7 +171,8 @@ constexpr std::size_t kBytesPiece = std::size_t{4} << 20;
 /// zip underneath.
 bool zip_family(const std::filesystem::path& file) {
     const std::string ext = format::to_lower(file.extension().string());
-    for (const char* one : {".zip", ".jar", ".whl", ".apk", ".xpi", ".epub", ".nupkg", ".vsix"}) {
+    // Not an EPUB, which is a zip too but a book to read: its words.
+    for (const char* one : {".zip", ".jar", ".whl", ".apk", ".xpi", ".nupkg", ".vsix"}) {
         if (ext == one) {
             return true;
         }
@@ -178,14 +180,19 @@ bool zip_family(const std::filesystem::path& file) {
     return false;
 }
 
-/// The file `path` names inside the project, or why there is none.
+/// The file `path` names inside the project, or why there is none. Resolved
+/// as project.read resolves a path, links followed before it is checked: a
+/// link in a cloned project can point anywhere, and what is on the shelf is
+/// shown and saved only from inside it.
 bool shelf_file(const json& params, const Scene& scene, std::filesystem::path& file, Reply& refusal) {
     const auto path = params.value("path", std::string{});
     if (path.empty()) {
         refusal = bad("it needs a path");
         return false;
     }
-    file = shelf::inside(scene.project, path);
+    const std::optional<std::filesystem::path> resolved =
+        scene.project.empty() ? std::nullopt : tools::resolve_in_root(scene.project, path);
+    file = resolved ? *resolved : std::filesystem::path();
     std::error_code ec;
     if (scene.project.empty() || file.empty() || !std::filesystem::is_regular_file(file, ec)) {
         refusal = bad(path + " is not there any more");

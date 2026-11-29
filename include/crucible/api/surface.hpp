@@ -280,8 +280,8 @@ std::string add_expert(Host& host, const std::string& name, const std::string& b
 /// the page puts back the one it kept (ui/shell.js); a turn that is new or
 /// has changed goes whole. A long conversation was sent entire up to thirty
 /// times a second while one reply streamed at its end. When the page cannot
-/// put a stub back, after it was reloaded, it asks for the whole snapshot
-/// once, the way any other caller does.
+/// put a stub back, after it was reloaded, it asks for every turn whole in
+/// the next push ("page.resend").
 class PageTurns {
 public:
     /// The turns as a JSON array, as text. With `grown`, a turn that has
@@ -294,12 +294,31 @@ public:
     /// (ui/shell.js, resolveTurns).
     std::string turns_json(const TurnList& turns, bool grown = false);
 
+    /// The page has lost what it was sent: it was reloaded, or a push named
+    /// a turn it did not have. Every turn of the next push goes whole, since
+    /// one sent as what it adds to a turn the page let go of would be lost
+    /// again, and the next after it, for as long as a reply streamed.
+    void resend();
+
+    /// A turn as the page was last sent it, as much as the next push needs
+    /// to send it as what it adds: numbers, not the turn. Holding the turn
+    /// kept a second owner on the one still arriving until the next push,
+    /// and the state copied it whole for the next token (AppState::writable).
+    struct Sent {
+        std::uint64_t revision  = 0;
+        std::uint64_t base      = 0;   ///< see Turn::base
+        std::size_t   reply     = 0;   ///< bytes of it
+        std::size_t   reasoning = 0;   ///< bytes of it
+        std::size_t   actions   = 0;
+    };
+
 private:
     std::mutex                        mutex_;
     std::unordered_set<std::uint64_t> sent_;
 
-    /// The turns as last sent, by place: what a turn is sent as growing from.
-    std::vector<TurnList::Shared> last_;
+    /// The turns as last sent, by place, for a page that puts back what a
+    /// turn adds (`grown`); empty for one that does not.
+    std::vector<Sent> last_;
 };
 
 /// The large parts of the snapshot as the page was last sent them: an edit

@@ -113,8 +113,7 @@ bool Subprocess::start(const std::vector<std::string>& argv,
     // holds this pipe open and the end of it never comes. The flags are set
     // apart from pipe() where there is no pipe2, so pipes and forks take
     // turns: a fork between the two would copy an end without its flag.
-    static std::mutex      spawning;
-    std::unique_lock<std::mutex> turn(spawning);
+    std::unique_lock<std::mutex> turn(spawn_lock());
     const auto private_pipe = [](int ends[2]) {
 #if defined(__linux__)
         return ::pipe2(ends, O_CLOEXEC) == 0;
@@ -918,6 +917,13 @@ bool start_detached(const std::vector<std::string>& argv, std::string& error) {
 namespace {
 std::atomic<bool> g_runs_stopped{false};
 }  // namespace
+
+std::mutex& spawn_lock() {
+    // Never destroyed: a static's destructor runs as the program exits, and
+    // a thread could be starting a program then.
+    static std::mutex* const one = new std::mutex;
+    return *one;
+}
 
 void stop_runs() {
     g_runs_stopped.store(true);

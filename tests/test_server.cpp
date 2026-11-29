@@ -1824,25 +1824,6 @@ std::filesystem::path test_model() {
     return std::filesystem::absolute(named);
 }
 
-/// `runtimes`, the runtimes of whoever runs this, brought into the data
-/// folder a case has made its own: linked, or copied where this user cannot
-/// make a link, as on a Windows without developer mode. False, and said, when
-/// neither can be done.
-bool bring_runtimes(const std::filesystem::path& runtimes) {
-    std::error_code ec;
-    std::filesystem::create_directories(paths::data_dir(), ec);
-    std::filesystem::create_directory_symlink(runtimes, paths::runtimes_dir(), ec);
-    if (ec) {
-        ec.clear();
-        std::filesystem::copy(runtimes, paths::runtimes_dir(), std::filesystem::copy_options::recursive, ec);
-    }
-    if (ec) {
-        std::printf("      skipped: the runtimes could not be brought in (%s)\n", ec.message().c_str());
-        return false;
-    }
-    return true;
-}
-
 /// What a request to a real model came to: its status, and its body as an
 /// object, empty when it was not one. A request that failed is a failed
 /// check where one is expected to work, said with what came back, and the
@@ -2113,6 +2094,84 @@ TEST(an_answer_asked_the_chats_way_starts_at_its_first_word_after_its_thinking) 
     engine.stop();
     provider.close_input();
     provider.wait();
+}
+
+TEST(a_level_asked_of_the_server_reaches_a_model_that_thinks_only_when_asked) {
+    // gpt-5.1 does not reason unless it is told how hard to. A level a client
+    // names is that, as the box's level on its own is not.
+    if (!curl_here()) {
+        return;
+    }
+    std::string python;
+    if (const char* chosen = std::getenv("CRUCIBLE_PYTHON"); chosen != nullptr && *chosen != '\0') {
+        python = chosen;
+    }
+    for (const char* name : {"python3", "python"}) {
+        if (python.empty() && util::on_path(name)) {
+            python = name;
+        }
+    }
+    if (python.empty()) {
+        std::printf("      skipped: no Python for the scripted provider\n");
+        return;
+    }
+    TempDir              dir;
+    const ScopedDataHome scoped(dir.path() / "data");
+    const json           reply{{"content", "Paris"}};
+    write_text(dir.path() / "script.json", json{{"replies", json::array({reply, reply})}}.dump());
+    util::Subprocess          provider;
+    util::Subprocess::Streams streams;
+    streams.input  = true;
+    streams.errors = dir.path() / "provider.log";
+    std::string error;
+    std::string port;
+    const std::filesystem::path source = std::filesystem::path(CRUCIBLE_SOURCE_DIR) / "tests" / "scripted_provider.py";
+    CHECK(provider.start({python, "-u", source.string(), (dir.path() / "script.json").string(),
+                          (dir.path() / "requests.jsonl").string()},
+                         {}, {}, error, streams));
+    CHECK(provider.read_line(port));
+    port = format::trim(port);
+    CHECK(!port.empty());
+    if (port.empty()) {
+        return;
+    }
+
+    Config   config;
+    Provider scripted;
+    scripted.id       = "scripted";
+    scripted.name     = "Scripted";
+    scripted.kind     = "openai";
+    scripted.base_url = "http://127.0.0.1:" + port + "/v1";
+    config.providers.push_back(scripted);
+    config.server.enabled  = true;
+    config.server.port     = 0;
+    config.server.provider = "scripted";
+    config.server.model    = "gpt-5.1";
+    AppState state;
+    Engine   engine(config, state, {});
+    engine.start();
+    const std::string chats = "http://127.0.0.1:" + std::to_string(engine.server_status().port) + "/v1/chat/completions";
+    json asked{{"messages", json::array({json{{"role", "user"}, {"content", "The capital of France?"}}})},
+               {"reasoning_effort", "high"}};
+    CHECK_EQ(message_of(answered(chats, asked)).value("content", ""), "Paris");
+    asked.erase("reasoning_effort");
+    CHECK_EQ(message_of(answered(chats, asked)).value("content", ""), "Paris");
+    engine.stop();
+    provider.close_input();
+    provider.wait();
+
+    std::vector<json> bodies;
+    std::ifstream     log(dir.path() / "requests.jsonl");
+    for (std::string line; std::getline(log, line);) {
+        if (const json entry = json::parse(line, nullptr, false); entry.is_object() && entry.contains("body")) {
+            bodies.push_back(entry["body"]);
+        }
+    }
+    CHECK_EQ(bodies.size(), std::size_t{2});
+    if (bodies.size() == 2) {
+        CHECK_EQ(bodies[0].value("reasoning_effort", ""), "high");
+        CHECK(!bodies[1].contains("reasoning_effort"));
+    }
 }
 
 TEST(a_chat_template_that_will_not_write_a_conversation_still_answers_it_and_refuses_tools_in_its_words) {

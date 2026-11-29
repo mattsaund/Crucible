@@ -74,6 +74,20 @@ std::string Engine::served_file(const Config& config) {
     return resolve_model_ref(config.resolved_models_dir(), config.server.model).string();
 }
 
+bool Engine::serves_delegator(const Config& config) {
+    // An MLX delegator is answered with as any MLX model from the folder is,
+    // by MLX's own server (see serve_request), and so it is kept_for_server's.
+    return config.server.enabled && config.server.provider.empty() && config.server.model.empty()
+        && !config.router.model.empty() && !mlx::is_model_dir(config.router.path);
+}
+
+std::string Engine::kept_for_server(const Config& config) {
+    if (!config.server.enabled || serves_delegator(config)) {
+        return {};
+    }
+    return served_file(config);
+}
+
 std::string Engine::served_id(const Config& config) {
     if (!config.server.provider.empty()) {
         return config.server.model;
@@ -501,10 +515,13 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
             chat_sink.on_text = [&](std::string_view chunk) { answer(chunk); };
         }
         chat_sink.on_reasoning = [&](std::string_view chunk) { reason(chunk); };
-        // "none" is no thinking, where the model can be told so.
-        const bool             none   = ask.effort == "none";
-        const std::string_view effort = none ? std::string_view() : std::string_view(ask.effort);
-        const ChatResult result = model.chat(ChatRequest{messages, params, effort, none ? "off" : ""}, chat_sink);
+        // "none" is no thinking, where the model can be told so, and any
+        // other level is thinking at that level: a model that does not think
+        // unless asked (gpt-5.1) is told an effort only with thinking on.
+        const bool             none     = ask.effort == "none";
+        const std::string_view effort   = none ? std::string_view() : std::string_view(ask.effort);
+        const std::string_view thinking = none ? "off" : effort.empty() ? "" : "on";
+        const ChatResult result = model.chat(ChatRequest{messages, params, effort, thinking}, chat_sink);
         sort(filter.flush());
         if (!result.error.empty()) {
             out.status = 502;

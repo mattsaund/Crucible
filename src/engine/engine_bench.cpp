@@ -441,8 +441,9 @@ std::string Engine::start_bench(json request) {
         if (wake_) {
             wake_();
         }
+        // Stopped by a newer choice in the box, as settle's is.
         if (!busy_.load(std::memory_order_relaxed)) {
-            tidy_models();
+            tidy_models(superseded(choices_.load()));
         }
     });
     return {};
