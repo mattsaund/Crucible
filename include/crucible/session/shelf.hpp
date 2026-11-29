@@ -59,10 +59,13 @@ std::filesystem::path inside(const std::filesystem::path& root, const std::strin
 
 /// The files of a build as an archive holds them: everything under `root`
 /// but version control, dependencies and caches (the folders made_since
-/// passes over) and links, named from `root` with forward slashes, sorted.
+/// passes over) and links, named from `root` with forward slashes, sorted,
+/// with an entry of its own for each folder that has nothing else under it.
 /// It stops at one more than `limit`, which is how a caller knows there
-/// were too many.
-std::vector<util::zip::Entry> archive_of(const std::filesystem::path& root, std::size_t limit = 20000);
+/// were too many. A folder the walk could not go on through gives nothing,
+/// and says so in `error`.
+std::vector<util::zip::Entry> archive_of(const std::filesystem::path& root, std::size_t limit = 20000,
+                                         std::string* error = nullptr);
 
 /// What a build downloaded as one file is called: `name`, made safe for a
 /// file name, with ".zip".
