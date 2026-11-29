@@ -185,6 +185,13 @@ function topView() {
   // is the part that differs between two of them.
   const project = s.project || {};
   const folder = project.open ? project.display || project.root : project.scratch_display;
+  // A model loading says so in orange, with its load as a ring before the
+  // words: the seat's, the delegator's, or turning where nothing measures it,
+  // as when it waits for memory. A load chosen from the box under the
+  // conversation as much as one for a reply.
+  const loading = !state.error && s.mood === 'loading';
+  const seat = loading ? (s.experts || []).find((e) => e.phase === 'loading') : null;
+  const figure = seat ? seat.progress : loading && s.delegator_progress !== undefined ? s.delegator_progress : -1;
   return `
     <button class="icon${unseen}" data-act="fold" aria-expanded="${sideShown()}"${away}
             title="Show or hide the side menu" aria-label="Show or hide the side menu">${ICONS.fold}</button>
@@ -192,7 +199,8 @@ function topView() {
     <span class="mark">CRUCIBLE</span>
     ${folder ? `<button type="button" class="project-path" data-act="show-folder"
         title="${escape(project.root || folder)}"><bdi>${escape(folder)}</bdi></button>` : ''}
-    <span class="top-status${state.error ? ' bad' : s.busy ? ' busy' : ''}" title="${escape(lately)}">${escape(saying)}</span>
+    <span class="top-status${state.error ? ' bad' : s.busy || loading ? ' busy' : ''}" title="${escape(lately)}">${
+      loading ? ring(figure) : ''}<span class="top-text">${escape(saying)}</span></span>
     <nav>${s.update ? `<button class="update-link" data-act="settings-page" data-page="about"
         title="Crucible ${escape(s.update.latest)} is available">Update</button>` : ''}${tabs}
       <button class="icon" data-act="gear" aria-current="${state.view === 'settings'}"

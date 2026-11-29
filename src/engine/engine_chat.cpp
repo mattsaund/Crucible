@@ -386,12 +386,22 @@ void Engine::handle(const Request& request) {
     // A prompt sent to one expert is that expert's from the start: nothing
     // routes it, and the delegator is not loaded for it. Said so above the
     // reply at once, rather than "Delegator" turning while nothing chooses.
+    // And beside the name, what it is doing, from the moment it is sent: the
+    // expert it was sent to reading it, or the delegator choosing who will.
+    // Said again as each step starts (turn.route, turn.load, turn.round), and
+    // the time beside it runs on while the step is the same.
+    Activity first;
     if (request.pinned && chat->config.roster.find(*request.pinned)) {
         state_.set_linked(*request.pinned);
         state_.set_mood(Mood::Thinking, expert_label(chat->config.roster, *request.pinned) + " is reading the prompt");
+        first.kind  = "read";
+        first.label = chat->config.expert(*request.pinned).remote() ? "Waiting" : "Reading the prompt";
     } else {
         state_.set_mood(Mood::Routing, "Crucible is reading the prompt");
+        first.kind  = "route";
+        first.label = "Choosing an expert";
     }
+    state_.set_activity(std::move(first));
     if (wake_) {
         wake_();
     }
@@ -498,6 +508,17 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         state_.set_route(turn, decision);
         // From here the side menu draws a line from the delegator to this seat.
         state_.set_linked(decision.expert);
+        // Its expert's from here: loading it, while it loads (the seat's ring
+        // says so), and reading the prompt after. With no expert to have it,
+        // nothing reads it.
+        if (chat->config.has_expert(decision.expert)) {
+            Activity reading;
+            reading.kind  = "read";
+            reading.label = chat->config.expert(decision.expert).remote() ? "Waiting" : "Reading the prompt";
+            state_.set_activity(std::move(reading));
+        } else {
+            state_.clear_activity();
+        }
         if (wake_) {
             wake_();
         }
@@ -527,6 +548,20 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         chat->held = hold_model(chat->expert, chat->params, chat->name, cancel, chat->load_ms, error);
         if (chat->held.model == nullptr) {
             return json{{"ok", false}, {"error", error}};
+        }
+        // A model loaded for it: reading the prompt starts now, and its time
+        // with it, not when the load did.
+        if (chat->load_ms > 0) {
+            Activity reading;
+            reading.kind  = "read";
+            reading.label = chat->params.remote() ? "Waiting" : "Reading the prompt";
+            reading.since = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+            state_.set_activity(std::move(reading));
+            if (wake_) {
+                wake_();
+            }
         }
         const ChatModel& model       = *chat->held.model;
         chat->workshop.sees_pictures = model.sees_images();

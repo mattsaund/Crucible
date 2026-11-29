@@ -951,6 +951,64 @@ TEST(a_load_is_a_ring_with_the_figure_in_it_beside_the_name) {
     CHECK(away.find("class=\"ring\"") == std::string::npos);
 }
 
+TEST(a_live_turn_says_loading_beside_the_name_while_its_seat_loads) {
+    // The expert it went to is loading, 50%: that, whatever the turn will do
+    // once it is in.
+    const std::string loading = live_header(page().eval(
+        "(() => { const s = state.snapshot, a = s.activity; s.activity = {kind: 'read', label: 'Reading the prompt',"
+        " since: Date.now() - 3000}; const out = views.chat(); s.activity = a; return out; })()"));
+    CHECK(loading.find("◆ Physics") != std::string::npos);
+    CHECK(loading.find(">Loading<") != std::string::npos);
+    CHECK(loading.find(">50%<") != std::string::npos);
+    CHECK(loading.find(">3s<") != std::string::npos);
+    CHECK(loading.find("Reading the prompt") == std::string::npos);
+    // The delegator choosing, with nothing to load: what it is doing beside
+    // its ring.
+    const std::string choosing = live_header(page().eval(
+        "(() => { const s = state.snapshot, was = [s.mood, s.delegator_progress, s.activity]; s.mood = 'routing';"
+        " delete s.delegator_progress; s.activity = {kind: 'route', label: 'Choosing an expert', since: Date.now()};"
+        " const out = views.chat(); [s.mood, s.delegator_progress, s.activity] = was; return out; })()"));
+    CHECK(choosing.find("◆ Delegator") != std::string::npos);
+    CHECK(choosing.find(">Choosing an expert<") != std::string::npos);
+    CHECK(choosing.find("animateTransform") != std::string::npos);
+    // And the delegator loading, 42%: that, before it chooses.
+    const std::string delegator = live_header(page().eval(
+        "(() => { const s = state.snapshot, was = [s.mood, s.activity]; s.mood = 'routing';"
+        " s.activity = {kind: 'route', label: 'Choosing an expert', since: Date.now()};"
+        " const out = views.chat(); [s.mood, s.activity] = was; return out; })()"));
+    CHECK(delegator.find(">Loading<") != std::string::npos);
+    CHECK(delegator.find(">42%<") != std::string::npos);
+}
+
+TEST(a_model_loading_is_said_in_orange_with_its_load_in_the_top_bar) {
+    // Swapping in Physics, half loaded, for a reply: orange, with its ring.
+    const std::string top = page().eval("topView()");
+    const std::string status = top.substr(top.find("class=\"top-status"));
+    CHECK(status.find("class=\"top-status busy\"") == 0);
+    CHECK(status.find("class=\"ring\"") < status.find("swapping in Physics"));
+    CHECK(status.find(">50%<") < status.find("swapping in Physics"));
+    // A load chosen from the box under the conversation, with no reply
+    // running: orange all the same.
+    const std::string picked = page().eval(
+        "(() => { const s = state.snapshot, b = s.busy; s.busy = false; const out = topView(); s.busy = b;"
+        " return out; })()");
+    CHECK(picked.find("class=\"top-status busy\"") != std::string::npos);
+    CHECK(picked.find("class=\"ring\"") != std::string::npos);
+    // Waiting for memory, with nothing to measure: the ring turns.
+    const std::string waiting = page().eval(
+        "(() => { const seat = state.snapshot.experts.find((e) => e.id === 'physics'), p = seat.progress;"
+        " seat.progress = -1;"
+        " const out = topView(); seat.progress = p; return out; })()");
+    CHECK(waiting.find("animateTransform") != std::string::npos);
+    // Nothing loading, no ring, and the words as they were.
+    const std::string idle = page().eval(
+        "(() => { const s = state.snapshot, was = [s.mood, s.busy, s.status]; s.mood = 'idle'; s.busy = false;"
+        " s.status = 'ready'; const out = topView(); [s.mood, s.busy, s.status] = was; return out; })()");
+    CHECK(idle.find("class=\"top-status\"") != std::string::npos);
+    CHECK(idle.find("class=\"ring\"") == std::string::npos);
+    CHECK(idle.find("<span class=\"top-text\">ready</span>") != std::string::npos);
+}
+
 TEST(the_thinking_can_be_opened_before_it_starts) {
     // A turn still arriving with nothing said yet has the fold at once, from
     // its first moment, and dots in it until the thinking starts.
@@ -961,7 +1019,9 @@ TEST(the_thinking_can_be_opened_before_it_starts) {
         " var out = views.chat(); thoughtsOpen.delete(key); last.reasoning = was[0]; last.reply = was[1];"
         " return out; })";
     const std::string shut = page().eval(std::string(live_turn) + "(false, '', '')");
-    CHECK(shut.find("<summary>thinking</summary>") != std::string::npos);
+    // The fold is its arrow alone: no word beside it, the word in its tooltip.
+    CHECK(shut.find("<summary title=\"Thinking\" aria-label=\"Thinking\"></summary>") != std::string::npos);
+    CHECK(shut.find("<summary>thinking</summary>") == std::string::npos);
     CHECK(shut.find("class=\"waiting\"") == std::string::npos);
     const std::string opened = page().eval(std::string(live_turn) + "(true, '', '')");
     CHECK(opened.find("<span class=\"waiting\">...</span>") != std::string::npos);
@@ -971,7 +1031,7 @@ TEST(the_thinking_can_be_opened_before_it_starts) {
     CHECK(started.find("class=\"waiting\"") == std::string::npos);
     // A model answering without thinking loses the fold with its first word.
     const std::string answered = page().eval(std::string(live_turn) + "(false, '', 'Hello')");
-    CHECK(answered.find("<summary>thinking</summary>", answered.find("still going")) == std::string::npos);
+    CHECK(answered.find("aria-label=\"Thinking\"", answered.find("still going")) == std::string::npos);
     // And no word below it in place of the dots any more.
     CHECK(opened.find("body thinking") == std::string::npos);
 }
@@ -1399,12 +1459,23 @@ TEST(an_allowed_write_stays_drawn_the_way_it_was_offered) {
 
 TEST(the_line_beside_an_expert_says_how_it_was_routed_only_when_unusual) {
     CHECK(page().eval("views.chat()").find("router model") == std::string::npos);
-    CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 0.93, source: 'router model' }, load_ms: 2300 })")
-              .find("93%") != std::string::npos);
-    CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 1, source: 'pinned' } })")
-              .find(">pinned<") != std::string::npos);
+    // How sure the delegator was, and a prompt sent to one expert, are said
+    // when the line is hovered, not on it: beside the name is the room the
+    // live readout takes while a reply arrives.
+    const std::string chosen =
+        page().eval("turnWho({ route: { expert: 'physics', confidence: 0.93, source: 'router model' }, load_ms: 2300 })");
+    CHECK(chosen.find(">93%<") == std::string::npos);
+    CHECK(chosen.find("title=\"Chosen by the delegator, 93% sure\"") != std::string::npos);
+    CHECK(chosen.find(">swapped in 2.3s<") != std::string::npos);
+    const std::string pinned = page().eval("turnWho({ route: { expert: 'physics', confidence: 1, source: 'pinned' } })");
+    CHECK(pinned.find(">pinned<") == std::string::npos);
+    CHECK(pinned.find("100%") == std::string::npos);
+    CHECK(pinned.find("title=\"Sent to this expert\"") != std::string::npos);
+    // When the delegator could not route it, the line still says so.
     CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 0.4, source: 'fallback' } })")
               .find(">fallback<") != std::string::npos);
+    CHECK(page().eval("turnWho({ route: { expert: 'physics', confidence: 0.8, source: 'keywords' } })")
+              .find(">keywords<") != std::string::npos);
 }
 
 TEST(with_no_project_the_box_is_open_and_nothing_is_said_about_it) {
@@ -1542,7 +1613,7 @@ TEST(the_side_menu_ends_with_the_models_at_work) {
 TEST(a_turns_thinking_starts_shut_and_stays_the_way_it_was_left) {
     const char* const thought =
         "(function () { var t = turnsView(state.snapshot.turns, 0);"
-        " return t.slice(t.indexOf('<details class=\"work thought\"'), t.indexOf('<summary>thinking')); })()";
+        " return t.slice(t.indexOf('<details class=\"work thought\"'), t.indexOf('<summary title=\"Thinking\"')); })()";
     CHECK(page().eval(thought).find(" open") == std::string::npos);
     page().eval("thoughtsOpen.add(thoughtKey(0))");
     CHECK(page().eval(thought).find(" open") != std::string::npos);
@@ -2013,28 +2084,45 @@ TEST(the_box_has_who_answers_how_hard_it_thinks_auto_and_an_arrow) {
 }
 
 TEST(a_turn_still_arriving_says_what_it_is_doing_and_shows_what_it_writes) {
+    // With its expert seated: a seat still loading says that instead.
     const char* const with =
-        "(function (activity) { var s = state.snapshot, a = s.activity, b = s.busy;"
-        " s.activity = activity; s.busy = true; var out = views.chat(); s.activity = a; s.busy = b;"
-        " return out; })";
-    // Reading a long prompt, and how far through.
+        "(function (activity) { var s = state.snapshot, a = s.activity, b = s.busy,"
+        " seat = s.experts.find(function (e) { return e.id === 'physics'; }),"
+        " phase = seat.phase; s.activity = activity; s.busy = true; seat.phase = 'active';"
+        " var out = views.chat(); s.activity = a; s.busy = b; seat.phase = phase; return out; })";
+    // Reading a long prompt, and how far through, beside the expert's name:
+    // the figure in the ring, and the time it has taken.
     const std::string reading = page().eval(std::string(with)
         + "({kind: 'read', label: 'Reading the prompt', since: Date.now() - 5000, progress: 0.42})");
-    CHECK(reading.find("Reading the prompt") != std::string::npos);
-    CHECK(reading.find(">42%<") != std::string::npos);
-    CHECK(reading.find("class=\"elapsed\" data-since=") != std::string::npos);
-    CHECK(reading.find(">5s<") != std::string::npos);
+    const std::string header = live_header(reading);
+    CHECK(header.find("◆ Physics") != std::string::npos);
+    CHECK(header.find("Reading the prompt") != std::string::npos);
+    CHECK(header.find("class=\"ring\"") != std::string::npos);
+    CHECK(header.find(">42%<") != std::string::npos);
+    CHECK(header.find("class=\"elapsed\" data-since=") != std::string::npos);
+    CHECK(header.find(">5s<") != std::string::npos);
+    // And nothing of it at the foot of the turn any more.
+    CHECK(reading.find("class=\"doing\"") == std::string::npos);
+    // Thinking: nothing measures it, so the ring turns.
+    const std::string thinking = live_header(page().eval(std::string(with)
+        + "({kind: 'think', label: 'Thinking', since: Date.now() - 12000})"));
+    CHECK(thinking.find(">Thinking<") != std::string::npos);
+    CHECK(thinking.find("animateTransform") != std::string::npos);
+    CHECK(thinking.find(">12s<") != std::string::npos);
     // A file being written through a call: its name, how much, and its last
     // lines, colored as what it is.
     const std::string writing_file = std::string(with)
         + "({kind: 'write', label: 'Writing', detail: 'index.html', since: 1, bytes: 2048, lines: 3,"
           " tail: '<html>\\n<body>\\n</body>', language: 'index.html'})";
     const std::string writing = page().eval(writing_file);
-    CHECK(writing.find(">Writing<") != std::string::npos);
-    CHECK(writing.find(">index.html<") != std::string::npos);
-    CHECK(writing.find(">2.0 KB<") != std::string::npos);
-    CHECK(writing.find(">3 lines<") != std::string::npos);
+    const std::string writing_header = live_header(writing);
+    CHECK(writing_header.find(">Writing<") != std::string::npos);
+    CHECK(writing_header.find(">index.html<") != std::string::npos);
+    CHECK(writing_header.find(">2.0 KB<") != std::string::npos);
+    CHECK(writing_header.find(">3 lines<") != std::string::npos);
+    // Its last lines at the foot, where they arrive.
     CHECK(writing.find("doing-tail") != std::string::npos);
+    CHECK(writing_header.find("doing-tail") == std::string::npos);
     CHECK(writing.find("<body>") == std::string::npos);   // the file's text, never markup
     CHECK_EQ(drawn(writing_file), "ok");
     // A command, and what it has printed so far.
@@ -2042,7 +2130,7 @@ TEST(a_turn_still_arriving_says_what_it_is_doing_and_shows_what_it_writes) {
         + "({kind: 'run', label: 'Running', detail: 'python make_pdf.py', since: 1, lines: 2,"
           " tail: 'page 1\\npage 2\\n', language: 'shell'})";
     const std::string running = page().eval(command);
-    CHECK(running.find("python make_pdf.py") != std::string::npos);
+    CHECK(live_header(running).find("python make_pdf.py") != std::string::npos);
     CHECK(running.find("doing-tail output") != std::string::npos);
     CHECK(running.find("page 2") != std::string::npos);
     CHECK_EQ(drawn(command), "ok");
@@ -2801,7 +2889,8 @@ TEST(the_side_menus_collapse_entirely_and_are_only_in_the_chat) {
         "(function (view, w) { var v = state.view, e = state.error, was = state.sidebar;"
         " state.view = view; state.sidebar = w; state.error = 'it failed'; var out = topView();"
         " state.view = v; state.error = e; state.sidebar = was; return out; })";
-    CHECK(page().eval(std::string(said) + "('models', 15)").find("class=\"top-status bad\" title=\"it failed\">it failed<")
+    CHECK(page().eval(std::string(said) + "('models', 15)")
+              .find("class=\"top-status bad\" title=\"it failed\"><span class=\"top-text\">it failed<")
           != std::string::npos);
     CHECK(page().eval(std::string(said) + "('chat', 0)").find(">it failed<") != std::string::npos);
     // With the side menu open too: it no longer keeps a line of its own for

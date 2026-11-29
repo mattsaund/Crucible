@@ -15,39 +15,68 @@ function turnWho(turn) {
   // saying so, not a nameless seat.
   const who = route && route.expert ? expertName(route.expert) : 'crucible';
   const bits = [];
-  if (route && route.confidence > 0) bits.push(`${Math.round(route.confidence * 100)}%`);
-  // How it was routed, only when it was not the usual way: the delegator
-  // choosing is what every turn says, so it says nothing. Pinned, a fallback
-  // and keywords are the exceptions, and worth a word.
-  if (route && route.source && route.source !== 'router model') bits.push(route.source);
+  // How it was routed, only when the delegator could not route it: keywords
+  // or the default expert. How sure it was, and a prompt sent to one expert,
+  // are said when the line is hovered: beside the name is room for what a
+  // reply still arriving is doing (liveWho).
+  if (route && (route.source === 'keywords' || route.source === 'fallback')) bits.push(route.source);
   // Only when it actually swapped. A turn answered by the model already
   // resident paid nothing, and a "0.0s" there is noise.
   if (turn.load_ms > 0) bits.push(`swapped in ${(turn.load_ms / 1000).toFixed(1)}s`);
-  const tip = 'How sure the delegator was, and what decided it.'
-            + (route && route.detail ? '\n' + route.detail : '');
-  return `<div class="who" title="${escape(tip)}"><span class="seat">◆ ${escape(who)}</span>${
+  const sure = route && route.confidence > 0 ? `, ${Math.round(route.confidence * 100)}% sure` : '';
+  const how = !route ? ''
+    : route.source === 'pinned' ? 'Sent to this expert'
+    : route.source === 'router model' ? `Chosen by the delegator${sure}`
+    : `Routed by ${route.source || 'fallback'}${sure}`;
+  const tip = [how, route && route.detail].filter(Boolean).join('\n');
+  return `<div class="who"${tip ? ` title="${escape(tip)}"` : ''}><span class="seat">◆ ${escape(who)}</span>${
     bits.map((b) => `<span>${escape(b)}</span>`).join('')}</div>`;
 }
 
-/// Who has the turn still arriving: the delegator while it chooses, then the
-/// expert it chose, in the program's color above where the reply will be,
-/// with a model's load as a ring beside the name while it loads. Read from
-/// the program's state rather than the turn's, since an expert can hand the
-/// turn to another partway through.
+/// Who has the turn still arriving, and what it is doing this moment, on one
+/// line above where the reply will be: the delegator while it chooses, then
+/// the expert it chose, in the program's color, with a ring beside the name
+/// and after it what it is doing and for how long. Loading, reading the
+/// prompt, thinking, writing a file, running a command: from the moment the
+/// prompt is sent, since the engine says so from then (see Activity in
+/// engine/state.hpp). The ring has the figure in it where something measures
+/// how far along, a load or the prompt read, and turns where nothing does.
+/// Read from the program's state rather than the turn's, since an expert can
+/// hand the turn to another partway through.
 function liveWho(turn) {
   const s = state.snapshot;
   const id = s.mood === 'routing' ? '' : s.linked || (turn.route && turn.route.expert) || '';
   const expert = id ? (s.experts || []).find((e) => e.id === id) : null;
+  const doing = s.busy ? s.activity || null : null;
+  // A load comes first: nothing else happens on that seat until it is in.
+  const loadingSince = { label: 'Loading', since: doing && doing.since };
   if (!expert) {
     const problem = s.delegator_problem || '';
     const tip = problem ? `${(s.delegator || {}).model}: ${problem}\nRouting on keywords` : 'Choosing an expert';
     // Its load as a figure while it loads, and turning while it chooses.
+    const loading = s.delegator_progress !== undefined;
     return `<div class="who live" title="${escape(tip)}"><span class="seat">◆ Delegator</span>${
-      ring(s.delegator_progress !== undefined ? s.delegator_progress : -1)}</div>`;
+      ring(loading ? s.delegator_progress : -1)}${readout(loading ? loadingSince : doing)}</div>`;
   }
+  const loading = expert.phase === 'loading';
+  const measured = doing && typeof doing.progress === 'number' && doing.progress >= 0;
   return `<div class="who live" title="${escape(expert.model || '')}"><span class="seat">◆ ${escape(expert.name)}</span>${
-    expert.phase === 'loading' ? ring(expert.progress) : ''}${
-    expert.provider ? `<span>answered by ${escape(expert.provider)}</span>` : ''}</div>`;
+    loading ? ring(expert.progress) : doing ? ring(measured ? doing.progress : -1) : ''}${
+    readout(loading ? loadingSince : doing)}${
+    expert.provider ? `<span class="answered">answered by ${escape(expert.provider)}</span>` : ''}</div>`;
+}
+
+/// What the turn still arriving is doing, as it reads beside the name: what,
+/// to what, how much of it, and for how long. How far along is the ring's.
+function readout(a) {
+  if (!a || !a.label) return '';
+  const numbers = [];
+  if (a.kind === 'write' && a.bytes) numbers.push(bytes(a.bytes), count(a.lines || 0, 'line'));
+  else if (a.kind === 'run' && a.lines) numbers.push(count(a.lines, 'line'));
+  return `<span class="doing-label">${escape(a.label)}</span>${
+    a.detail ? `<span class="doing-detail" title="${escape(a.detail)}"><bdi>${escape(a.detail)}</bdi></span>` : ''}${
+    numbers.map((n) => `<span class="doing-num">${escape(n)}</span>`).join('')}${
+    a.since ? `<span class="elapsed" data-since="${Number(a.since) || 0}">${elapsed(a.since)}</span>` : ''}`;
 }
 
 /// How long since `since` (milliseconds since the epoch), as the line beside
@@ -60,32 +89,19 @@ function elapsed(since) {
 /// activity: its last lines, the ones arriving.
 const DOING_LINES = 14;
 
-/// What the turn still arriving is doing this moment, at its foot, where the
-/// next thing it does will appear: reading the prompt and how far through,
-/// thinking and for how long, a file being written with how much of it
-/// there is and its last lines as they come, a command with what it has
-/// printed. A model writing a page through a tool, or a script making a PDF,
-/// showed nothing at all for minutes before this. From the engine's state, as
-/// liveWho is: see Activity in engine/state.hpp.
-function liveActivity() {
+/// The last lines of a file the turn still arriving is writing, or of what a
+/// command it runs has printed, at its foot, where they arrive. A model
+/// writing a page through a tool, or a script making a PDF, showed nothing at
+/// all for minutes before this. What it is doing is said beside the name
+/// (liveWho); this is what it is making.
+function liveTail() {
   const a = state.snapshot.activity;
-  if (!a || !state.snapshot.busy) return '';
-  const numbers = [];
-  if (typeof a.progress === 'number' && a.progress >= 0) numbers.push(`${Math.round(a.progress * 100)}%`);
-  if (a.kind === 'write' && a.bytes) numbers.push(bytes(a.bytes), count(a.lines || 0, 'line'));
-  else if (a.kind === 'run' && a.lines) numbers.push(count(a.lines, 'line'));
-  const head = `<div class="doing" data-kind="${escape(a.kind || '')}">
-      <span class="spin" aria-hidden="true"></span>
-      <span class="doing-label">${escape(a.label || '')}</span>${
-      a.detail ? `<span class="doing-detail" title="${escape(a.detail)}">${escape(a.detail)}</span>` : ''}${
-      numbers.map((n) => `<span class="doing-num">${escape(n)}</span>`).join('')}
-      <span class="elapsed" data-since="${Number(a.since) || 0}">${elapsed(a.since)}</span></div>`;
-  if (!a.tail) return head;
+  if (!a || !state.snapshot.busy || !a.tail) return '';
   const lines = String(a.tail).split('\n');
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
   const shown = lines.slice(-DOING_LINES).join('\n');
   const lang = a.kind === 'run' ? 'shell' : languageOf(a.language || '') || a.language || '';
-  return `${head}<div class="doing-tail${a.kind === 'run' ? ' output' : ''}"><pre><code>${
+  return `<div class="doing-tail${a.kind === 'run' ? ' output' : ''}" data-kind="${escape(a.kind || '')}"><pre><code>${
     a.kind === 'run' ? escape(shown) : highlight(shown, lang)}</code></pre></div>`;
 }
 
@@ -229,13 +245,14 @@ function turnView(turn, index, busy, where) {
     : live ? streamedMarkdown(turn.reasoning, `${where}-thought`) : markdown(turn.reasoning);
   const thought = turn.reasoning || early
     ? `<details class="work thought" data-toggle="thinking" data-index="${index}"${open ? ' open' : ''}>
-         <summary>thinking</summary><div class="md"${live && open ? ` id="${where}-thought"` : ''}>${
+         <summary title="Thinking" aria-label="Thinking"></summary><div class="md"${
+           live && open ? ` id="${where}-thought"` : ''}>${
            thinking}</div></details>`
     : '';
   return `${turnControls(turn, index, busy)}
       ${attachedChips(turn.attachments)}${turn.prompt ? `<div class="said">${escape(turn.prompt)}</div>` : ''}
       ${turn.streaming ? liveWho(turn) : turnWho(turn)}${thought}${turnActions(turn)}${reply}${
-      live ? liveActivity() : ''}${turnMeta(turn)}`;
+      live ? liveTail() : ''}${turnMeta(turn)}`;
 }
 
 /// The markup for every turn, remembered.
