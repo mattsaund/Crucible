@@ -113,7 +113,9 @@ std::uint32_t lines_in(const std::string& text) {
 }
 
 /// A file being written, as the turn shows it while it is: its name, how
-/// much of it there is so far, and the last of it.
+/// much of it there is so far, and the last of it. Only the last of it,
+/// since the state keeps a few thousand bytes (Activity::kTail), and a page
+/// written through a call was handed over whole every time it was looked at.
 Activity writing(std::string label, std::string path, const std::string& text) {
     Activity doing;
     doing.kind     = "write";
@@ -121,10 +123,41 @@ Activity writing(std::string label, std::string path, const std::string& text) {
     doing.detail   = path;
     doing.bytes    = text.size();
     doing.lines    = lines_in(text);
-    doing.tail     = text;
+    doing.tail     = text.size() > 2 * Activity::kTail ? text.substr(text.size() - 2 * Activity::kTail) : text;
     doing.language = std::move(path);
     return doing;
 }
+
+/// What a step of the turn said it was doing, taken back when the step is
+/// over however it ends. A tool that threw, or a round that returned, left
+/// "Running" or "Thinking" beside the name until the turn was over. `keep`
+/// leaves it said, for what goes on after the step.
+class SaidUntilDone {
+public:
+    SaidUntilDone(AppState& state, const std::function<void()>& wake) : state_(state), wake_(wake) {}
+    ~SaidUntilDone() {
+        if (kept_) {
+            return;
+        }
+        // Never out of a destructor, which may be running for an exception.
+        try {
+            state_.clear_activity();
+            if (wake_) {
+                wake_();
+            }
+        } catch (...) {
+        }
+    }
+    SaidUntilDone(const SaidUntilDone&)            = delete;
+    SaidUntilDone& operator=(const SaidUntilDone&) = delete;
+
+    void keep() { kept_ = true; }
+
+private:
+    AppState&                    state_;
+    const std::function<void()>& wake_;
+    bool                         kept_ = false;
+};
 
 /// What a call the model is in the middle of writing is doing, from its
 /// name and its arguments so far (which are not JSON until it is done).
@@ -199,6 +232,16 @@ Activity running(const tools::ToolCall& call) {
 }
 
 }  // namespace
+
+ModelParams Engine::turn_params(const Config& config, const ExpertId& seat, bool tools) {
+    ModelParams params = config.expert(seat);
+    // A turn that has the tools may work for a while, and is given the room
+    // for it.
+    if (tools) {
+        params.n_ctx_most = std::max(params.n_ctx, kWorkContext);
+    }
+    return params;
+}
 
 tools::ToolCall Engine::call_from(const json& params) {
     tools::ToolCall call;
@@ -408,6 +451,9 @@ void Engine::handle(const Request& request) {
 
     std::string error;
     if (!wait_for_python(error)) {
+        // Nobody is going to answer it, so nobody has it. A seat lit for a
+        // prompt sent to it stayed lit until the next prompt.
+        state_.set_linked(std::nullopt);
         if (error == "stopped") {
             state_.cancel_turn(turn);
             state_.set_mood(Mood::Idle);
@@ -528,15 +574,13 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         // The display name, resolved once: every status line wants it, and a
         // seat ejected mid-turn would otherwise make each of them fall back
         // to the raw id on its own.
-        chat->name   = expert_label(chat->config.roster, chat->expert);
-        chat->params = chat->config.expert(chat->expert);
+        chat->name = expert_label(chat->config.roster, chat->expert);
         // The tools a turn gets, in a folder the person has trusted. An empty
         // root is a workshop with nothing in it to offer. A turn that has them
-        // may work for a while, and is given the room for it.
+        // may work for a while, and is given the room for it, as the box's
+        // load gives it (see turn_params).
         chat->workshop = workshop_for(project_root_);
-        if (chat->workshop.enabled) {
-            chat->params.n_ctx_most = std::max(chat->params.n_ctx, kWorkContext);
-        }
+        chat->params   = turn_params(chat->config, chat->expert, chat->workshop.enabled);
         // A turn changing hands lets go of the model it had first. Held, that
         // model is in use, and the next expert's load waits for the room it
         // takes up until the turn ends, which it never would: flint, on all
@@ -738,6 +782,10 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         if (wake_) {
             wake_();
         }
+        // Over with the round, however it ends, since the reading, the
+        // thinking and the writing were the round's. See the end of it for
+        // what stays.
+        SaidUntilDone step(state_, wake_);
         // What is being written: a call in the model's own format, a piece at
         // a time, or a WRITE in the lines it was told to write. Looked at
         // again no more often than kWatchEvery.
@@ -980,6 +1028,12 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             stats.hit_limit      = pass.hit_limit;
         }
         const Snapshot now = state_.snapshot();
+        // A next step being chosen goes on after the round that asked for it.
+        // The delegator chooses who takes it, and "Choosing the next step" or
+        // "Handing on" is still what the turn is doing until somebody starts.
+        if (now.activity && now.activity->kind == "check") {
+            step.keep();
+        }
         return json{{"answer", answer},
                     {"reasoning", reasoning},
                     {"error", outcome.error},
@@ -1033,10 +1087,12 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         }
         // Said above the reply while it runs, and what a command prints with
         // it as it prints it: a script making a PDF was a minute of nothing.
+        // Taken back once it is over, by a throw as well.
         state_.set_activity(running(call));
         if (wake_) {
             wake_();
         }
+        const SaidUntilDone step(state_, wake_);
         tools::WorkshopSettings watched = chat->workshop;
         watched.on_output = [this](std::string_view line) {
             state_.activity_output(line);
@@ -1045,7 +1101,6 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             }
         };
         const tools::ToolResult result = tools::run_tool(call, watched, search_settings(chat->config), cancel);
-        state_.clear_activity();
         // The pictures it made, kept for the rounds that follow under a name
         // the orchestrator hands back with the message they go with.
         std::string pictures;
@@ -1072,9 +1127,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         if (wake_) {
             wake_();
         }
+        const SaidUntilDone step(state_, wake_);
         std::string error;
         const std::vector<tools::SearchResult> results = tools::search(query, settings, error);
-        state_.clear_activity();
         return json{{"count", results.size()}, {"error", error}, {"provider", settings.provider},
                     {"text", tools::format_for_model(query, results)}};
     }
@@ -1121,10 +1176,12 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         }
         // The work has stopped, so the line goes and the seat goes dark.
         // Whether the weights are still in memory is a separate question, and
-        // the status bar is where it is answered.
+        // the status bar is where it is answered. Nothing the turn was doing
+        // goes on either, and a check kept past its round is over with it.
         if (params.value("unlink", true)) {
             state_.set_linked(std::nullopt);
         }
+        state_.clear_activity();
         state_.set_mood(mood_named(params.value("mood", std::string("idle"))),
                         params.value("status", std::string()));
         chat->ended = true;

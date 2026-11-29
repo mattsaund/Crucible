@@ -443,8 +443,18 @@ TEST(a_roomier_load_of_the_same_file_replaces_the_copy_nobody_is_using) {
     CHECK(host.acquire_expert("chat", params, {}, {}, error) != nullptr);
     ModelParams roomier = params;
     roomier.n_ctx_most  = 4096;
+    // Said beforehand, as the engine asks it before it says a load is under
+    // way. It is in memory for what it was loaded as, and a load for more
+    // room, unless somebody is using the copy there, which is then the one
+    // given.
+    CHECK(host.resident_for("chat", params));
+    CHECK(!host.resident_for("agent", roomier));
+    CHECK(host.resident_for("agent", roomier, [&params](const std::string& path) { return path == params.path; }));
     CHECK(host.acquire_expert("agent", roomier, {}, {}, error) != nullptr);
     CHECK_EQ(host.expert_count(), std::size_t{1});
+    // The roomier copy does for both.
+    CHECK(host.resident_for("agent", roomier));
+    CHECK(host.resident_for("chat", params));
     llama_log_set(nullptr, nullptr);
 }
 

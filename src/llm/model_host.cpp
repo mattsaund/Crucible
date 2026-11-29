@@ -2308,6 +2308,33 @@ bool same_load(const ModelParams& a, const ModelParams& b) {
         && a.own_caches   == b.own_caches;
 }
 
+std::optional<std::size_t> ModelHost::reusable(const ExpertId& id, const ModelParams& params,
+                                               const Keep& keep) const {
+    // Already resident, under this seat or another. The same weights loaded
+    // the same way are one model whichever seat names them: the seats are
+    // Crucible's idea, not llama.cpp's, and reloading a file already in memory
+    // cost half a minute on every route change for anyone who had not yet
+    // found nine different models to fill the table with.
+    for (std::size_t at = 0; at < experts_.size(); ++at) {
+        const Resident& resident = experts_[at];
+        // Except when it was loaded with less room than this load may take
+        // and nobody is using it: a model loaded for a plain chat, wanted now
+        // by a turn with the tools, is loaded again with the context the
+        // cards hold for it.
+        const bool roomier = params.n_ctx_most > resident.params.n_ctx_most
+                          && !(keep && keep(resident.params.path));
+        if (resident.params.path == params.path && (resident.id == id || same_load(resident.params, params))
+            && !roomier) {
+            return at;
+        }
+    }
+    return std::nullopt;
+}
+
+bool ModelHost::resident_for(const ExpertId& id, const ModelParams& params, const Keep& keep) const {
+    return reusable(id, params, keep).has_value();
+}
+
 LoadedModel* ModelHost::acquire_expert(const ExpertId& id,
                                        const ModelParams& params,
                                        const ProgressCallback& progress,
@@ -2319,25 +2346,14 @@ LoadedModel* ModelHost::acquire_expert(const ExpertId& id,
     if (crowded != nullptr) {
         *crowded = false;
     }
-    // Already resident, under this seat or another. The same weights loaded
-    // the same way are one model whichever seat names them: the seats are
-    // Crucible's idea, not llama.cpp's, and reloading a file already in memory
-    // cost half a minute on every route change for anyone who had not yet
-    // found nine different models to fill the table with. Moved to the back,
-    // as the one most recently asked for.
-    for (auto it = experts_.begin(); it != experts_.end(); ++it) {
-        // Except when it was loaded with less room than this load may take
-        // and nobody is using it: a model loaded for a plain chat, wanted now
-        // by a turn with the tools, is loaded again with the context the
-        // cards hold for it.
-        const bool roomier = params.n_ctx_most > it->params.n_ctx_most && !(keep && keep(it->params.path));
-        if (it->params.path == params.path && (it->id == id || same_load(it->params, params)) && !roomier) {
-            Resident resident = std::move(*it);
-            experts_.erase(it);
-            resident.id = id;
-            experts_.push_back(std::move(resident));
-            return experts_.back().model.get();
-        }
+    // Already resident, and moved to the back, as the one most recently
+    // asked for. See reusable.
+    if (const std::optional<std::size_t> at = reusable(id, params, keep)) {
+        Resident resident = std::move(experts_[*at]);
+        experts_.erase(experts_.begin() + static_cast<std::ptrdiff_t>(*at));
+        resident.id = id;
+        experts_.push_back(std::move(resident));
+        return experts_.back().model.get();
     }
 
     // Free first, then load, and only as much as the new one needs: the
