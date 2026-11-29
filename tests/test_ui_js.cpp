@@ -3088,6 +3088,9 @@ TEST(the_terminal_plays_what_a_program_prints_as_a_terminal_would) {
     // Asked where its cursor is and what it is, it answers.
     CHECK_EQ(played(10, 3, "'ab\\x1b[6n'"), std::string("ab|[\"\\u001b[1;3R\"]"));
     CHECK(played(10, 3, "'\\x1b[c'").find("\\u001b[?62;22c") != std::string::npos);
+    // And as an xterm of patch 277, from which vim reads the mouse in the
+    // form that reaches past column 95.
+    CHECK(played(10, 3, "'\\x1b[>c'").find("\\u001b[>0;277;0c") != std::string::npos);
     // A title, and what is never drawn: a link's address, a clipboard.
     CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {});"
                          " s.feed('\\x1b]0;build: make\\x07\\x1b]8;;https://x.test\\x1b\\\\link\\x1b]8;;\\x1b\\\\');"

@@ -583,7 +583,10 @@ function termScreen(width, height, reply) {
       return;
     }
     if (prefix === '>') {
-      if (final === 'c') reply('\x1b[>0;276;0c');
+      // An xterm of patch 277: vim takes one from 277 on to read the mouse
+      // in the form of mode 1006, which this has, and the older form has no
+      // room past column 95.
+      if (final === 'c') reply('\x1b[>0;277;0c');
       return;
     }
     if (prefix) return;
