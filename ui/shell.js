@@ -185,6 +185,13 @@ function topView() {
   // is the part that differs between two of them.
   const project = s.project || {};
   const folder = project.open ? project.display || project.root : project.scratch_display;
+  // A model loading says so in orange, with its load as a ring before the
+  // words: the seat's, the delegator's, or turning where nothing measures it,
+  // as when it waits for memory. A load chosen from the box under the
+  // conversation as much as one for a reply.
+  const loading = !state.error && s.mood === 'loading';
+  const seat = loading ? (s.experts || []).find((e) => e.phase === 'loading') : null;
+  const figure = seat ? seat.progress : loading && s.delegator_progress !== undefined ? s.delegator_progress : -1;
   return `
     <button class="icon${unseen}" data-act="fold" aria-expanded="${sideShown()}"${away}
             title="Show or hide the side menu" aria-label="Show or hide the side menu">${ICONS.fold}</button>
@@ -192,7 +199,8 @@ function topView() {
     <span class="mark">CRUCIBLE</span>
     ${folder ? `<button type="button" class="project-path" data-act="show-folder"
         title="${escape(project.root || folder)}"><bdi>${escape(folder)}</bdi></button>` : ''}
-    <span class="top-status${state.error ? ' bad' : s.busy ? ' busy' : ''}" title="${escape(lately)}">${escape(saying)}</span>
+    <span class="top-status${state.error ? ' bad' : s.busy || loading ? ' busy' : ''}" title="${escape(lately)}">${
+      loading ? ring(figure) : ''}<span class="top-text">${escape(saying)}</span></span>
     <nav>${s.update ? `<button class="update-link" data-act="settings-page" data-page="about"
         title="Crucible ${escape(s.update.latest)} is available">Update</button>` : ''}${tabs}
       <button class="icon" data-act="gear" aria-current="${state.view === 'settings'}"
@@ -619,7 +627,7 @@ actions['ne-train'] = () => { closeModal(); enter('create'); actions['recipe-new
 /// already has as a stub, { rev, stub: true }, and only new or changed ones
 /// whole (api::PageTurns); this is what the stubs are put back from.
 const turnsByRev = new Map();
-let fetchingTurns = false;
+let resending = false;
 
 /// The snapshot's turns with every stub put back, and every turn sent as
 /// what it adds to one the page has put together again (api::PageTurns), or
@@ -670,6 +678,20 @@ function keepTurns(turns) {
   for (const turn of turns) if (turn && turn.rev) turnsByRev.set(turn.rev, turn);
 }
 
+/// The whole snapshot the page starts from, its turns kept the moment it
+/// comes, before the push that follows the call: a page loaded again had
+/// none, and its first push named turns it could not put back. Kept beside
+/// what is kept already, since a push may have come first; the next push
+/// put together keeps only its own.
+function firstSnapshot() {
+  return call('snapshot').then((whole) => {
+    for (const turn of whole && Array.isArray(whole.turns) ? whole.turns : []) {
+      if (turn && turn.rev) turnsByRev.set(turn.rev, turn);
+    }
+    return whole;
+  });
+}
+
 window.crucibleSnapshot = (snapshot) => {
   // The large parts the window left out as the same as last time: an edit
   // waiting, a benchmark run (api::PageParts). The page keeps the ones it has.
@@ -683,17 +705,15 @@ window.crucibleSnapshot = (snapshot) => {
     keepTurns(turns);
   } else {
     // A stub for a turn the page never had: the transcript as it was, until
-    // the whole snapshot, asked for once, brings every turn back.
+    // the window, asked once, sends every turn whole in the push that
+    // follows, and the pushes after it from that one. A snapshot fetched
+    // beside the pushes left the window sending what a reply added to turns
+    // the page no longer had, missed again each time.
     snapshot.turns = (state.snapshot && state.snapshot.turns) || [];
-    if (!fetchingTurns) {
-      fetchingTurns = true;
-      call('snapshot').then((whole) => {
-        if (Array.isArray(whole.turns)) {
-          keepTurns(whole.turns);
-          state.snapshot.turns = whole.turns;
-          render();
-        }
-      }).catch(() => { /* the next push tries again */ }).finally(() => { fetchingTurns = false; });
+    if (!resending) {
+      resending = true;
+      call('page.resend').catch(() => { /* the next push asks again */ })
+        .finally(() => { resending = false; });
     }
   }
   const shelfFrom = shelfInputs(state.snapshot);
@@ -744,7 +764,7 @@ function start() {
     // to say when there is nothing to chat with. The window's remembered
     // shape with them, so the first real draw is already the right one.
     const [snapshot, config, prefs] = await Promise.all([
-      call('snapshot'), call('config'), call('prefs').catch(() => ({}))]);
+      firstSnapshot(), call('config'), call('prefs').catch(() => ({}))]);
     remember.saved = prefs && typeof prefs === 'object' ? prefs : {};
     recall();
     state.snapshot = snapshot;

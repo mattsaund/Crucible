@@ -44,11 +44,12 @@ struct Options {
 
 /// One terminal, as a list of them says it.
 struct Info {
-    int         id = 0;
-    std::string shell;          ///< the program, by name: "bash", "pwsh"
-    std::string cwd;            ///< where it started
-    bool        running = true;
-    int         status  = 0;    ///< how it ended, once it has
+    int           id = 0;
+    std::string   shell;          ///< the program, by name: "bash", "pwsh"
+    std::string   cwd;            ///< where it started
+    bool          running = true;
+    int           status  = 0;    ///< how it ended, once it has
+    std::uint64_t printed = 0;    ///< everything it has printed, counted: where a reader that has caught up is
 };
 
 /// Start a shell. Its id, or 0 with `error` saying why not.
@@ -70,9 +71,13 @@ struct Output {
     int  status  = 0;
 };
 
-/// What terminal `id` has printed from `since`, at most `most` bytes of it.
-/// Nothing when there is no such terminal.
-std::optional<Output> read(int id, std::uint64_t since, std::size_t most = std::size_t{256} << 10);
+/// The most one read brings, unless asked for less.
+constexpr std::size_t kMostRead = std::size_t{256} << 10;
+
+/// What terminal `id` has printed from `since`, at most `most` bytes of it
+/// and nothing from `until` on. Nothing when there is no such terminal.
+std::optional<Output> read(int id, std::uint64_t since, std::size_t most = kMostRead,
+                           std::uint64_t until = UINT64_MAX);
 
 /// Type `data` into it, as the keys pressed send it. False when there is no
 /// such terminal or it has ended.
@@ -88,7 +93,9 @@ bool close(int id);
 /// Every terminal, oldest first: those that have ended too, until closed.
 std::vector<Info> list();
 
-/// End every one: for when the window closes, so no shell outlives it.
+/// End every one, and any opened from now on as soon as it has started: for
+/// when the window closes, so no shell outlives it, not even one a worker was
+/// opening as it did.
 void close_all();
 
 }  // namespace crucible::tools::terminal

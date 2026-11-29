@@ -110,6 +110,12 @@ public:
                                 bool* crowded = nullptr,
                                 bool beside_mlx = false);
 
+    /// Whether acquire_expert, asked now, would hand `id` a model already
+    /// resident for `params` rather than load one. What a caller asks before
+    /// it says a load is under way. A seat in memory with less room than a
+    /// turn asks for is loaded again, and that is a load like any other.
+    bool resident_for(const ExpertId& id, const ModelParams& params, const Keep& keep = {}) const;
+
     /// Free every resident expert `keep` does not hold. The router is
     /// untouched.
     void release_experts(const Keep& keep = {});
@@ -253,6 +259,10 @@ private:
         ModelParams                  params;
         std::unique_ptr<LoadedModel> model;
     };
+
+    /// Where in experts_ the model acquire_expert hands `id` for `params` is,
+    /// or nothing when it would load one.
+    std::optional<std::size_t> reusable(const ExpertId& id, const ModelParams& params, const Keep& keep) const;
 
     /// Free the least recently used expert `keep` does not hold. False when
     /// there is none to free.

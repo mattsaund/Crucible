@@ -443,6 +443,29 @@ bool Engine::seat_chosen() const {
     return chosen_.has_value();
 }
 
+CancelCallback Engine::superseded(std::uint64_t choice) const {
+    return [this, choice] {
+        return choices_.load(std::memory_order_relaxed) != choice || !running_.load(std::memory_order_relaxed);
+    };
+}
+
+bool Engine::can_answer(const Config& config, const ModelParams& params) {
+    if (params.model.empty()) {
+        return false;
+    }
+    if (params.remote()) {
+        return config.provider(params.provider) != nullptr;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(params.path, ec);
+}
+
+void Engine::rest_seat(const ExpertId& id, const ModelParams& params) {
+    std::error_code ec;
+    state_.set_seat(id, params.remote() || std::filesystem::exists(params.path, ec) ? SeatPhase::Dormant
+                                                                                    : SeatPhase::Missing);
+}
+
 void Engine::do_prepare(const std::optional<ExpertId>& seat, std::uint64_t choice, bool load) {
     // Nothing loads for a turn while a benchmark runs, and no turn is
     // answered then either: the choice is kept, and loads with the first
@@ -453,26 +476,47 @@ void Engine::do_prepare(const std::optional<ExpertId>& seat, std::uint64_t choic
     // A newer choice in the box stops whatever this one started, a
     // delegator load among them: the delegator coming back for a choice
     // already taken back would hold the cards the new expert wants.
-    const CancelCallback cancel = [this, choice] {
-        return choices_.load(std::memory_order_relaxed) != choice || !running_.load(std::memory_order_relaxed);
-    };
+    const CancelCallback cancel = superseded(choice);
+    // The worker makes the host as the engine starts, and the box says which
+    // expert it is set to the moment the page opens, which can be before
+    // that. Waited for, as the API server and a benchmark wait for it: a
+    // choice acted on before then read a host that was not there yet.
+    while (!host_ready_.load(std::memory_order_acquire)) {
+        if (cancel()) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     // Back to the delegator: the table as any prompt leaves it.
     if (!seat) {
         tidy_models(cancel);
         return;
     }
     const Config      config = this->config();
-    const ModelParams params = config.expert(*seat);
+    const std::string name   = expert_label(config.roster, *seat);
+    // Asked for as the prompt's turn will ask for it, with the room for the
+    // tools. A prompt opens the Scratchpad when no folder is open, so its
+    // turn always has them. Asked for with less, the copy loaded here was
+    // too small for the turn, which loaded the file again.
+    const ModelParams params = turn_params(config, *seat, true);
+    // A seat with nothing that can answer, its file gone from the disk,
+    // loads nothing now or for the next prompt, so nothing goes for it.
+    // Everything was let go first, and only then did the load find out.
+    if (!can_answer(config, params)) {
+        if (load && !params.model.empty() && !params.remote()) {
+            state_.set_mood(Mood::Error, name + " did not load: model file not found: " + params.path);
+        }
+        return;
+    }
     // An expert chosen: the delegator and every other model nobody is using
     // go now, whether this one is loaded now or by the next prompt, and
     // whether it is a model here or a provider's.
     clear_for(params);
-    if (!load || params.model.empty() || params.remote() || cancel()) {
+    if (!load || params.remote() || cancel()) {
         return;   // a provider's model is a request away, not a load
     }
     long        load_ms = 0;
     std::string error;
-    const std::string name = expert_label(config.roster, *seat);
     // Loaded and let go at once: the lease is for a turn, and this is not one.
     const HeldModel held = hold_model(*seat, params, name, cancel, load_ms, error);
     if (held.model == nullptr && !error.empty() && error != "stopped") {
@@ -1077,7 +1121,10 @@ void Engine::settle() {
     // request. Left set, it would stop this load the moment it began, and the
     // next prompt would be routed on keywords for no reason anybody could see.
     cancel_.store(false, std::memory_order_relaxed);
-    tidy_models();
+    // And a newer choice in the box stops it, as it stops a load for an
+    // earlier choice. The delegator brought back after a prompt held the
+    // cards an expert picked meanwhile wanted, and nothing could stop it.
+    tidy_models(superseded(choices_.load()));
 }
 
 void Engine::tidy_models(const CancelCallback& cancel) {
@@ -1087,18 +1134,26 @@ void Engine::tidy_models(const CancelCallback& cancel) {
     const Snapshot    before = state_.snapshot();
     const Config      config = this->config();
     const bool        demand = !config.routing.keep_delegator_loaded;
-    const std::string chosen = chosen_path();
-    // With an expert chosen in the box nothing is routed: the delegator would
-    // only take the chosen one's room, or with a provider's chosen, be
-    // gigabytes loaded for nothing. So it is not brought back, kept loaded
-    // or not, and one still here goes (see choose()).
-    const bool picked = seat_chosen();
     // The API server's model stays too, when it is serving one: the next
     // request is for it. Both give way when the delegator needs their room.
-    const std::string served = config.server.enabled && !config.server.model.empty() ? served_file(config)
-                                                                                     : std::string();
+    const std::string served = kept_for_server(config);
+    // A newer choice in the box has a say of its own, so what this would
+    // do for the choice it read is left to that one's.
+    const auto overtaken = [&cancel] { return cancel && cancel(); };
+    bool       picked    = false;
     {
         const std::lock_guard<std::mutex> host(host_mutex_);
+        // Which expert is chosen, read under the models' lock. A choice made
+        // before this took it is the one acted on, and one made after is
+        // `cancel`'s. Read before, a choice made meanwhile went unseen, and
+        // the MLX expert just picked in the box was stopped for it.
+        //
+        // With an expert chosen in the box nothing is routed: the delegator
+        // would only take the chosen one's room, or with a provider's chosen,
+        // be gigabytes loaded for nothing. So it is not brought back, kept
+        // loaded or not, and one still here goes (see choose()).
+        picked                   = seat_chosen();
+        const std::string chosen = chosen_path();
         // On demand, the experts stay: the delegator comes back beside them
         // when there is room, and the host frees the ones nobody is using,
         // the least recently used first, only when there is not and it
@@ -1106,7 +1161,7 @@ void Engine::tidy_models(const CancelCallback& cancel) {
         // all went here once, and a follow-up question to the same expert
         // loaded it again from the disk. An MLX model is in a process of its
         // own, which the host cannot see into: one nobody is using still goes.
-        if (demand && !leases_.held(mlx_.served().string()) && mlx_.served().string() != chosen
+        if (demand && !overtaken() && !leases_.held(mlx_.served().string()) && mlx_.served().string() != chosen
             && mlx_.served().string() != served) {
             stop_mlx();
         }
@@ -1120,16 +1175,21 @@ void Engine::tidy_models(const CancelCallback& cancel) {
             show_loaded();
         }
     }
-    if (picked) {
+    // With an expert chosen, a delegator still here goes, between routes.
+    // Not when the API server answers with it, though. The next request is
+    // for it, and it goes only when the expert needs its room (see
+    // make_room_for and clear_for).
+    if (picked && !overtaken() && !serves_delegator(config)) {
         bool here = false;
         {
             const std::lock_guard<std::mutex> host(host_mutex_);
             here = delegator_here();
         }
         // Waited for only when it is here: a route could be using it, and
-        // nothing else needs waiting on.
+        // nothing else needs waiting on. Kept when a newer choice came while
+        // it was waited for, since going back to the delegator brings it back.
         if (here) {
-            release_router_between_routes();
+            release_router_between_routes(cancel);
         }
     }
     // Whatever the last request ended by saying -- "canceled", an error -- is
@@ -1140,10 +1200,10 @@ void Engine::tidy_models(const CancelCallback& cancel) {
     }
 }
 
-void Engine::release_router_between_routes() {
+void Engine::release_router_between_routes(const CancelCallback& stale) {
     // A route is a second or two; one that has said nothing for a minute is
     // one that will not, and is not waited for.
-    const auto stale = [this] {
+    const auto silent = [this] {
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now().time_since_epoch()).count();
         return now - routes_touched_ms_.load() > 60'000;
@@ -1151,10 +1211,16 @@ void Engine::release_router_between_routes() {
     {
         std::unique_lock<std::mutex> lock(routes_mutex_);
         routes_done_.wait_for(lock, std::chrono::seconds(10),
-                              [this, &stale] { return routes_open_.load() == 0 || stale(); });
+                              [this, &silent] { return routes_open_.load() == 0 || silent(); });
     }
     const std::lock_guard<std::mutex> host(host_mutex_);
-    if (stale()) {
+    // Asked under the lock, as whatever a newer reason loads is loaded
+    // under it, so a delegator brought back meanwhile is not freed for an
+    // old one.
+    if (stale && stale()) {
+        return;
+    }
+    if (silent()) {
         routes_open_.store(0);
     }
     if (routes_open_.load() == 0) {
@@ -1165,12 +1231,20 @@ void Engine::release_router_between_routes() {
 }
 
 void Engine::clear_for(const ModelParams& params) {
+    // What the API server answers with stays, since the next request is for
+    // it. Its model from the folder goes only for room, when this one's load
+    // needs it. The delegator, when the server answers with that, goes only
+    // when this one needs its room, as for a prompt to it (see
+    // make_room_for).
+    const Config      config  = this->config();
+    const std::string served  = kept_for_server(config);
+    const bool        serving = serves_delegator(config);
     // The delegator first, between routes: a turn already under way may be
     // in the middle of one, and is let finish it.
     bool delegating = false;
     {
         const std::lock_guard<std::mutex> host(host_mutex_);
-        delegating = delegator_here();
+        delegating = delegator_here() && (!serving || host_->needs_router_room(params, in_use()));
     }
     if (delegating) {
         release_router_between_routes();
@@ -1181,11 +1255,13 @@ void Engine::clear_for(const ModelParams& params) {
     // here to save. A model in use stays until it is let go, as for Eject.
     const std::string     keep = params.remote() ? std::string() : params.path;
     const ModelHost::Keep busy = in_use();
-    host_->release_experts([&busy, &keep](const std::string& path) {
-        return (busy && busy(path)) || (!keep.empty() && path == keep);
+    host_->release_experts([&busy, &keep, &served](const std::string& path) {
+        return (busy && busy(path)) || (!keep.empty() && path == keep) || (!served.empty() && path == served);
     });
-    // And an MLX model's server, unless it is the chosen one's or in use.
-    if (mlx_.running() && mlx_.served().string() != keep && !leases_.held(mlx_.served().string())) {
+    // And an MLX model's server, unless it is the chosen one's, the API
+    // server's, or in use.
+    if (mlx_.running() && mlx_.served().string() != keep && mlx_.served().string() != served
+        && !leases_.held(mlx_.served().string())) {
         stop_mlx();
     }
     // The seats that were let go read as resting again (set_resident lights
@@ -1790,7 +1866,7 @@ Engine::HeldModel Engine::hold_model(const ExpertId& id, const ModelParams& para
             }
         }
         if (!leases_.wait_for_release(cancel, since) && cancel && cancel()) {
-            state_.set_seat(id, SeatPhase::Dormant);
+            rest_seat(id, params);
             error = "stopped";
             return held;
         }
@@ -1831,7 +1907,7 @@ ChatModel* Engine::serve_mlx(const ExpertId& id, const ModelParams& params, cons
         }
         const auto started = Clock::now();
         if (!mlx_.serve(params.path, cancel, error)) {
-            state_.set_seat(id, SeatPhase::Dormant);
+            rest_seat(id, params);
             return nullptr;
         }
         load_ms = ms_since(started);
@@ -1843,7 +1919,7 @@ ChatModel* Engine::serve_mlx(const ExpertId& id, const ModelParams& params, cons
     if (wake_) {
         wake_();
     }
-    return hub_.local_server(mlx_.base_url(), params.n_ctx);
+    return hub_.local_server(mlx_.base_url(), params.n_ctx, params.path);
 }
 
 ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, const std::string& name,
@@ -1858,7 +1934,10 @@ ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, cons
     }
     const bool beside_mlx = mlx_.running();
 
-    const bool already_resident = host_->loaded_expert() == id;
+    // As acquire_expert will find it, not by which seat was asked for last.
+    // A copy with less room than this asks for is loaded again, and that
+    // was a load with no ring, no "swapping in" and no time to it.
+    const bool already_resident = host_->resident_for(id, params, in_use());
     if (!already_resident) {
         state_.set_seat(id, SeatPhase::Loading, 0.0F);
         state_.set_mood(Mood::Loading, "swapping in " + name);
@@ -1881,7 +1960,7 @@ ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, cons
         },
         cancel, error, in_use(), &crowded, beside_mlx);
     if (model == nullptr) {
-        state_.set_seat(id, SeatPhase::Dormant);
+        rest_seat(id, params);
         state_.set_resident(host_->loaded_expert());
         show_loaded();
         return nullptr;

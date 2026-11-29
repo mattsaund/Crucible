@@ -136,8 +136,16 @@ struct Turn {
     /// Which version of this turn this is: set from one counter every time
     /// any of it changes, so two copies with the same number are the same
     /// turn, word for word. What lets a frame send the page only the turns
-    /// that moved (see api::PageSnapshots).
+    /// that moved (see api::PageTurns).
     std::uint64_t          revision = 0;
+
+    /// The revision that everything this turn has said, thought and done
+    /// since was added to the end of: the one it was begun at, or the one
+    /// its reply was last written over at. A copy with the same base and a
+    /// later revision is the same turn gone further, which is how a frame
+    /// sends the page only what a reply still arriving adds (see
+    /// api::PageTurns). Zero for a turn made by hand, which goes whole.
+    std::uint64_t          base = 0;
 };
 
 /// The transcript as a frame holds it.
@@ -221,7 +229,7 @@ struct PendingEdit {
 /// the tool's arguments are not the reply, and a command's output came back
 /// only once it was done. Drawn above the reply while it lasts.
 struct Activity {
-    /// read | think | write | run | search | check
+    /// route | read | think | write | run | search | check
     std::string kind;
 
     /// What it is doing, in a few words: "Reading the prompt", "Writing".
@@ -241,9 +249,13 @@ struct Activity {
     std::uint32_t lines = 0;
 
     /// The last of what is being written or printed: a file's text as the
-    /// model writes it, a command's output as it prints it. A few thousand
-    /// bytes at most, and always whole UTF-8.
+    /// model writes it, a command's output as it prints it. kTail bytes at
+    /// most, and always whole UTF-8.
     std::string tail;
+
+    /// The most of `tail` kept, in bytes, about the last forty lines. It is
+    /// pushed to the page every frame it changes.
+    static constexpr std::size_t kTail = 4096;
 
     /// What `tail` is colored as: a file name, or "shell" for output.
     std::string language;
@@ -485,7 +497,9 @@ private:
     std::optional<std::size_t> seat_index(const ExpertId& id) const;
 
     /// Turn `index`, ready to be changed: copied first when a frame still
-    /// holds it, and given the next revision. Called with the lock held.
+    /// holds it, and given the next revision. Called with the lock held. A
+    /// change that is not an addition to the end of what it said, thought or
+    /// did sets its base to that revision (see Turn::base).
     Turn& writable(std::size_t index);
 
     /// Add a turn at the end with its first revision. Called with the lock held.

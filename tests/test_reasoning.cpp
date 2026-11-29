@@ -6,12 +6,15 @@
 // The templates below are cut down from the real ones they are named after,
 // each to the part that decides: Qwen 3.8's refuses an effort it does not
 // know and reads "high" as "xhigh", Inkling 2 Mini's maps seven words to a
-// number, gpt-oss's writes whatever it is given into its system message, and
-// LFM2.5's opens a thinking block at the start of every reply.
+// number, gpt-oss's writes whatever it is given into its system message,
+// DeepSeek V4 Flash's, Solar Open's and Muse Spark's read a word or a few and
+// write anything else as their default, Cohere's reads only "none", and
+// DeepSeek R1's opens a thinking block at the start of every reply.
 #include "test_helpers.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include "crucible/llm/open_chat.hpp"
 #include "crucible/llm/reasoning.hpp"
 #include "crucible/llm/remote_model.hpp"
 
@@ -65,6 +68,65 @@ constexpr const char* kHarmony = R"({{- '<|start|>system<|message|>Reasoning: ' 
 {{- '<|start|>' + message.role + '<|message|>' + message.content + '<|end|>' -}}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|start|>assistant<|channel|>' -}}{%- endif -%})";
+
+/// DeepSeek V4 Flash's: a line for high and one for max, and nothing for any
+/// other word, which is how it is with no effort said.
+constexpr const char* kDeepSeekFlash = R"({%- if not thinking is defined -%}
+  {%- if enable_thinking is defined -%}{%- set thinking = enable_thinking -%}{%- else -%}{%- set thinking = false -%}{%- endif -%}
+{%- endif -%}
+{%- if thinking and reasoning_effort is defined and reasoning_effort == 'high' -%}{{- 'Reasoning Effort: Absolute maximum.\n\n' -}}
+{%- elif thinking and reasoning_effort is defined and reasoning_effort == 'max' -%}{{- 'Reasoning Effort: Beyond maximum.\n\n' -}}
+{%- endif -%}
+{%- for message in messages -%}{{- '<|' + message.role + '|>' + message.content -}}{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|Assistant|>' -}}{%- if thinking -%}{{- '<think>' -}}{%- else -%}{{- '</think>' -}}{%- endif -%}{%- endif -%})";
+
+/// Solar Open's: "high" unless told otherwise, and low or minimal answered
+/// with its thinking left out.
+constexpr const char* kSolar = R"({%- set reasoning_effort = reasoning_effort if reasoning_effort is defined else "high" -%}
+{%- for message in messages -%}{{- '<|begin|>' + message.role + '<|content|>' + message.content + '<|end|>' -}}{%- endfor -%}
+{%- if add_generation_prompt -%}
+  {%- if reasoning_effort in ["low", "minimal"] -%}{{- '<|begin|>assistant<|think|><|end|>' -}}{%- endif -%}
+  {{- '<|begin|>assistant' -}}
+{%- endif -%})";
+
+/// Muse Spark's: a strength for each of four words, and none said for the rest.
+constexpr const char* kMuse = R"({%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- set strengths = {'minimal': 1, 'low': 16, 'medium': 64, 'high': 256} -%}
+{%- if reasoning_effort in strengths -%}{{- '<|im_start|>system\nReasoning strength: ' ~ strengths[reasoning_effort] ~ '.<|im_end|>\n' -}}{%- endif -%}
+{%- for message in messages -%}
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%})";
+
+/// Cohere's: "none" answers at once, and every other word is its default.
+constexpr const char* kNoneOnly = R"({%- if reasoning_effort is defined and reasoning_effort == 'none' -%}{{- '<|im_start|>system\nAnswer at once.<|im_end|>\n' -}}{%- endif -%}
+{%- for message in messages -%}
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%})";
+
+/// DeepSeek R1's: a thinking block opened at the start of every reply, which
+/// only a prompt written here can shut. An earlier answer's thinking is cut
+/// from it, which is how llama.cpp knows the block's tags.
+constexpr const char* kOpens = R"({%- for message in messages -%}
+{%- if message.role == 'user' -%}{{- '<|User|>' + message.content -}}
+{%- elif message.role == 'assistant' -%}
+{%- set content = message.content -%}
+{%- if '</think>' in content -%}{%- set content = content.split('</think>')[-1] -%}{%- endif -%}
+{{- '<|Assistant|>' + content + '<|end|>' -}}
+{%- else -%}{{- message.content -}}{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|Assistant|><think>\n' -}}{%- endif -%})";
+
+/// A request's body for `model` at `endpoint`, as `request` and what is
+/// known of the model shape it.
+json body_for(std::string_view endpoint, std::string_view model, std::string_view effort, std::string_view thinking,
+              const crucible::remote::ModelFacts& facts = {}, const crucible::remote::Quirks& quirks = {}) {
+    const std::vector<crucible::ChatMessage> messages{{"user", "Hello"}};
+    const crucible::ModelParams              params;
+    const crucible::ChatRequest              request{messages, params, effort, thinking};
+    return json::parse(wire::openai_body(model, request, facts, quirks, endpoint));
+}
 
 }  // namespace
 
@@ -268,4 +330,147 @@ TEST(a_claude_is_switched_off_and_its_effort_kept_to_what_it_takes_without_think
     CHECK(!budget.contains("output_config"));
     const crucible::ChatRequest unasked{messages, params, "high", ""};
     CHECK(!json::parse(wire::anthropic_body("claude-sonnet-4-5", unasked, older, {})).contains("thinking"));
+}
+
+TEST(a_template_that_reads_a_word_or_two_gives_its_own_default_for_medium) {
+    using crucible::reasoning::from_template;
+    using crucible::reasoning::nearest;
+    // DeepSeek V4 Flash's reads high and max. Every other word is its
+    // default, which is no level above "high" but the medium below it.
+    const Profile flash = from_template(kDeepSeekFlash);
+    const std::vector<std::string> three{"medium", "high", "max"};
+    CHECK(flash.levels == three);
+    CHECK_EQ(flash.standard, std::string("medium"));
+    CHECK(flash.thinking == Thinking::Optional);
+    CHECK_EQ(nearest(flash.levels, "low"), std::string("medium"));
+    // Solar Open's reads low, and leaves its thinking out for it: the box's
+    // medium is its own default rather than that.
+    const Profile solar = from_template(kSolar);
+    const std::vector<std::string> two{"low", "medium"};
+    CHECK(solar.levels == two);
+    CHECK_EQ(solar.standard, std::string("medium"));
+    CHECK_EQ(nearest(solar.levels, "medium"), std::string("medium"));
+    CHECK_EQ(nearest(solar.levels, "max"), std::string("medium"));
+    CHECK_EQ(nearest(solar.levels, "minimal"), std::string("low"));
+    // Muse Spark's reads four words, medium among them. The words it does not
+    // know are no level of its, and its default is none of the four.
+    const Profile muse = from_template(kMuse);
+    const std::vector<std::string> four{"minimal", "low", "medium", "high"};
+    CHECK(muse.levels == four);
+    CHECK(muse.standard.empty());
+    CHECK_EQ(nearest(muse.levels, "max"), std::string("high"));
+    // Cohere's reads "none" alone: no effort to offer, and a way not to think.
+    const Profile cohere = from_template(kNoneOnly);
+    CHECK(cohere.levels.empty());
+    CHECK(cohere.thinking == Thinking::Optional);
+    CHECK(cohere.off_is_none);
+}
+
+TEST(a_template_mlx_renders_is_told_only_what_its_variables_can_say) {
+    using crucible::reasoning::from_template;
+    // A block the template opens is shut by a prompt written here, and by
+    // nothing a server rendering the template can be told.
+    CHECK(from_template(kOpens).thinking == Thinking::Optional);
+    CHECK(from_template(kOpens, false).thinking == Thinking::Always);
+    CHECK(from_template(kQwen, false).thinking == Thinking::Optional);
+
+    // An MLX folder's template, from either file it is kept in.
+    TempDir dir;
+    const std::filesystem::path qwen = dir.path() / "Qwen-MLX";
+    std::filesystem::create_directories(qwen);
+    std::ofstream(qwen / "chat_template.jinja", std::ios::binary) << kQwen;
+    const Profile served = crucible::reasoning::of_local_model(qwen);
+    CHECK(served.can_switch());
+    CHECK_EQ(served.levels.size(), std::size_t{3});
+    CHECK_EQ(served.source, std::string("template"));
+    const std::filesystem::path r1 = dir.path() / "R1-MLX";
+    std::filesystem::create_directories(r1);
+    std::ofstream(r1 / "tokenizer_config.json", std::ios::binary)
+        << json{{"chat_template", json::array({json{{"name", "default"}, {"template", kOpens}}})}}.dump();
+    CHECK(crucible::reasoning::of_local_model(r1).thinking == Thinking::Always);
+
+    // Told in the template's own variables, which MLX's server reads from
+    // chat_template_kwargs and nowhere else.
+    crucible::remote::ModelFacts facts;
+    facts.reasoning = served;
+    const json asked = body_for("http://127.0.0.1:8090/v1", "default_model", "high", "", facts);
+    CHECK_EQ(asked["chat_template_kwargs"].value("reasoning_effort", ""), std::string("xhigh"));
+    const json quiet = body_for("http://127.0.0.1:8090/v1", "default_model", "high", "off", facts);
+    CHECK(!quiet["chat_template_kwargs"].value("enable_thinking", true));
+    CHECK(!quiet["chat_template_kwargs"].contains("reasoning_effort"));
+    CHECK(!quiet.contains("reasoning_effort"));
+    crucible::remote::ModelFacts inkling;
+    inkling.reasoning = from_template(kInkling);
+    CHECK_EQ(body_for("http://127.0.0.1:8090/v1", "default_model", "", "off", inkling)["chat_template_kwargs"].value(
+                 "reasoning_effort", ""),
+             std::string("none"));
+}
+
+TEST(a_model_that_thinks_only_when_asked_is_told_no_effort_until_it_is) {
+    // gpt-5.1 does not reason unless it is told how hard to.
+    CHECK(!body_for("https://api.openai.com/v1", "gpt-5.1", "medium", "").contains("reasoning_effort"));
+    CHECK_EQ(body_for("https://api.openai.com/v1", "gpt-5.1", "high", "on")["reasoning_effort"].get<std::string>(),
+             std::string("high"));
+    CHECK_EQ(body_for("https://api.openai.com/v1", "gpt-5.1", "high", "off")["reasoning_effort"].get<std::string>(),
+             std::string("none"));
+    // Nor does a Claude that thinks on a budget, asked through OpenRouter.
+    const char* const sonnet = "anthropic/claude-sonnet-4.5";
+    CHECK(!body_for("https://openrouter.ai/api/v1", sonnet, "medium", "").contains("reasoning"));
+    CHECK_EQ(body_for("https://openrouter.ai/api/v1", sonnet, "medium", "on")["reasoning"].value("effort", ""),
+             std::string("medium"));
+    CHECK(!body_for("https://openrouter.ai/api/v1", sonnet, "medium", "off")["reasoning"].value("enabled", true));
+    // One that thinks unasked is told its effort with nothing said either way.
+    CHECK_EQ(body_for("https://openrouter.ai/api/v1", "anthropic/claude-opus-4.8", "low", "")["reasoning"].value(
+                 "effort", ""),
+             std::string("low"));
+}
+
+TEST(thinking_is_switchable_only_where_the_request_can_say_so) {
+    // A Qwen 3 or a DeepSeek V4 at a door that hears no switch but "none"
+    // thinks whatever the box says, and is not told otherwise.
+    CHECK(wire::profile_of("openai", "https://api.together.xyz/v1", "Qwen/Qwen3-235B-A22B", {}, {}).thinking
+          == Thinking::Always);
+    CHECK(wire::profile_of("openai", "https://api.fireworks.ai/inference/v1",
+                           "accounts/fireworks/models/deepseek-v4-flash", {}, {})
+              .thinking
+          == Thinking::Always);
+    const json together = body_for("https://api.together.xyz/v1", "Qwen/Qwen3-235B-A22B", "", "off");
+    CHECK(!together.contains("reasoning_effort"));
+    CHECK(!together.contains("chat_template_kwargs"));
+    // Where the request has a word for it, it switches: OpenRouter's,
+    // DeepSeek's own, a server on this network's, and "none" at OpenAI.
+    CHECK(wire::profile_of("openai", "https://openrouter.ai/api/v1", "qwen/qwen3-32b", {}, {}).can_switch());
+    CHECK(wire::profile_of("openai", "https://api.deepseek.com/v1", "deepseek-v4-flash", {}, {}).can_switch());
+    CHECK(wire::profile_of("openai", "http://192.168.1.9:8080/v1", "qwen3-32b", {}, {}).can_switch());
+    CHECK(wire::profile_of("openai", "https://api.openai.com/v1", "gpt-5.5", {}, {}).can_switch());
+    // And the box is told the same.
+    crucible::Provider fireworks;
+    fireworks.kind     = "openai";
+    fireworks.base_url = "https://api.fireworks.ai/inference/v1";
+    bool settled = false;
+    CHECK(crucible::remote::provider_profile(fireworks, "deepseek-v4-flash", settled).thinking == Thinking::Always);
+    CHECK(settled);
+}
+
+TEST(a_model_here_told_not_to_think_is_asked_through_its_own_template) {
+    using crucible::detail::unthinking_prompt;
+    const std::vector<crucible::ChatMessage> messages{{"system", "Be brief."}, {"user", "Hello"}};
+    // Qwen's writes an empty thinking block, and its effort is left out.
+    const std::string qwen = unthinking_prompt(kQwen, messages);
+    CHECK(qwen.find("Be brief.") != std::string::npos);
+    CHECK(qwen.find("<think>\n\n</think>\n\n") != std::string::npos);
+    CHECK(qwen.find("Reasoning effort") == std::string::npos);
+    // Inkling's is told "none", which is its way of not thinking.
+    const std::string inkling = unthinking_prompt(kInkling, messages);
+    CHECK(inkling.find("Thinking effort level: 0") != std::string::npos);
+    CHECK(inkling.find("Thinking effort level: 0.9") == std::string::npos);
+    // One that opens a block whatever it is told has it shut after it.
+    const std::string r1 = unthinking_prompt(kOpens, messages);
+    CHECK(r1.size() > 8 && r1.compare(r1.size() - 8, 8, "</think>") == 0);
+    // A template that will not write the conversation so leaves the chat's
+    // own way of asking.
+    const std::string refusing = std::string("{%- if enable_thinking is defined and enable_thinking is false -%}"
+                                             "{{- raise_exception('Thinking is always on here') -}}{%- endif -%}")
+                               + kPlain;
+    CHECK(unthinking_prompt(refusing, messages).empty());
 }

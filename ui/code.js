@@ -126,6 +126,8 @@ async function openFile(path, line, quietly) {
   // A file opened from the conversation (a chip a turn left) is opened on
   // the shelf, whose tree may be older than what the turn wrote.
   if (state.view === 'chat' && state.chatPane !== 'code') {
+    // A thing being viewed is put away, its download and its blob with it.
+    closeViewer();
     state.chatPane = state.shelfTab = 'code';
     loadTree();
   }

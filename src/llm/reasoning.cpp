@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -14,11 +15,16 @@
 #include <nlohmann/json.hpp>
 
 #include "crucible/util/format.hpp"
+#include "crucible/util/gguf.hpp"
 
 namespace crucible::reasoning {
 namespace {
 
 using json = nlohmann::json;
+
+/// A word no template knows as an effort, rendered to see what one does with
+/// a word it does not know. llama.cpp's own probe asks with the same one.
+constexpr const char* kUnknownEffort = "REASONING_EFFORT_UNKNOWN";
 
 /// `model` without whose it is and in lower case: "openai/gpt-5.5" is
 /// "gpt-5.5", "models/gemini-2.5-pro" is "gemini-2.5-pro".
@@ -114,9 +120,20 @@ std::string nearest(const std::vector<std::string>& levels, std::string_view wan
 // error for any effort but low, medium and xhigh (and takes high as xhigh),
 // Inkling 2 Mini's maps seven words to a number, and gpt-oss's writes any word
 // it is given into its system message. Each level of the scale is rendered as
-// `reasoning_effort`; one the template refuses is not its, and one written
-// the same as a higher one is that one under another name. A template that
+// `reasoning_effort`. One the template refuses is not its, and levels written
+// the same are one level, named by the highest of them. A template that
 // writes them all the same does not read the variable at all.
+//
+// Most templates that read it look for a word or two and write everything
+// else as they would with no effort said. DeepSeek V4 Flash's reads high and
+// max, and Solar Open's reads low (and leaves its thinking out for it). Those
+// other words are found as llama.cpp finds them, by asking for a word no
+// template knows and seeing which levels come out the same. They are no level
+// of the template's own, and the highest of them is no level above the rest,
+// as "xhigh" is DeepSeek V4 Flash's default and not more than its "high". So
+// they are one level only where "medium" is among them, and that level is
+// called "medium", the box's own default, which then reaches each model as
+// the model's own. The template's own levels keep their places either side.
 //
 // Thinking is three questions. Whether the model thinks at all is llama.cpp's
 // to say, by whether the reply it expects has a thinking block. Whether it can
@@ -127,7 +144,7 @@ std::string nearest(const std::vector<std::string>& levels, std::string_view wan
 // (LFM2.5's; see LoadedModel::open_chat). Otherwise it thinks whatever it is
 // told. gpt-oss's harmony format always reasons.
 
-Profile from_template(const std::string& source) {
+Profile from_template(const std::string& source, bool shut_here) {
     Profile profile;
     if (source.empty()) {
         return profile;
@@ -187,6 +204,13 @@ Profile from_template(const std::string& source) {
     }
     bool none_apart = false;
     if (differs) {
+        // The levels written alike, each set named by the highest of them.
+        struct Alike {
+            std::string              name;
+            std::string              text;
+            std::vector<std::string> words;
+        };
+        std::vector<Alike> alike;
         for (const std::string& level : scale()) {
             const auto found = as_level.find(level);
             if (found == as_level.end()) {
@@ -197,24 +221,45 @@ Profile from_template(const std::string& source) {
             if (harmony && level != "low" && level != "medium" && level != "high") {
                 continue;
             }
-            // The same as a higher level, which is the one named.
-            bool same_as_higher = false;
-            for (int above = rank(level) + 1; above < static_cast<int>(scale().size()); ++above) {
-                const auto higher = as_level.find(scale()[static_cast<std::size_t>(above)]);
-                same_as_higher = same_as_higher || (higher != as_level.end() && higher->second == found->second);
-            }
-            if (!same_as_higher || harmony) {
-                profile.levels.push_back(level);
-            }
-        }
-        for (const std::string& level : profile.levels) {
-            if (as_level[level] == written) {
-                profile.standard = level;
+            const auto same = std::find_if(alike.begin(), alike.end(),
+                                           [&](const Alike& one) { return one.text == found->second; });
+            if (same == alike.end()) {
+                alike.push_back({level, found->second, {level}});
+            } else {
+                same->name = level;
+                same->words.push_back(level);
             }
         }
-        if (const auto none = as_level.find("none"); none != as_level.end() && none->second != written && !harmony) {
-            none_apart = std::none_of(profile.levels.begin(), profile.levels.end(),
-                                      [&](const std::string& level) { return as_level[level] == none->second; });
+        // What it writes for a word it does not know, when it writes one at
+        // all: Qwen 3.8's and Inkling's refuse it, and harmony writes it out.
+        const std::optional<common_chat_params> unknown =
+            harmony ? std::nullopt : render(std::string(kUnknownEffort), true);
+        const std::string unknown_text = unknown ? unknown->prompt.str() : std::string();
+        const auto        falls_back   = [&](const Alike& one) { return unknown && one.text == unknown_text; };
+        const bool        fallback     = std::any_of(alike.begin(), alike.end(), falls_back);
+        if (std::any_of(alike.begin(), alike.end(), [&](const Alike& one) { return !falls_back(one); })) {
+            for (Alike& one : alike) {
+                // Its default: what it falls back to, or failing that, what it
+                // writes with no effort said.
+                const bool standing = fallback ? falls_back(one) : one.text == written;
+                if (standing && std::find(one.words.begin(), one.words.end(), "medium") != one.words.end()) {
+                    one.name = "medium";
+                } else if (falls_back(one)) {
+                    continue;
+                }
+                profile.levels.push_back(one.name);
+                if (one.text == written) {
+                    profile.standard = one.name;
+                }
+            }
+            std::sort(profile.levels.begin(), profile.levels.end(),
+                      [](const std::string& a, const std::string& b) { return rank(a) < rank(b); });
+        }
+        // "none" apart from every level, and from a word it does not know.
+        if (const auto none = as_level.find("none"); none != as_level.end() && none->second != written && !harmony
+                                                     && !(unknown && none->second == unknown_text)) {
+            none_apart = std::none_of(alike.begin(), alike.end(),
+                                      [&](const Alike& one) { return one.text == none->second; });
         }
     }
 
@@ -223,7 +268,9 @@ Profile from_template(const std::string& source) {
     if (thinks) {
         const std::optional<common_chat_params> off = render(std::nullopt, false);
         const bool switched = off && off->prompt.str() != written;
-        const bool opened   = plain->supports_thinking && !plain->thinking_start_tag.empty()
+        // Only where the prompt is written here: a server rendering the
+        // template itself leaves the block open.
+        const bool opened   = shut_here && plain->supports_thinking && !plain->thinking_start_tag.empty()
                            && plain->generation_prompt.find(plain->thinking_start_tag) != std::string::npos
                            && std::none_of(plain->thinking_end_tags.begin(), plain->thinking_end_tags.end(),
                                            [&](const std::string& close) {
@@ -238,6 +285,68 @@ Profile from_template(const std::string& source) {
         profile.off_is_none = !switched && none_apart;
     }
     profile.source = "template";
+    return profile;
+}
+
+namespace {
+
+/// The chat template a model on this machine was made with: a GGUF's own,
+/// or an MLX folder's, which is in chat_template.jinja or in
+/// tokenizer_config.json. Empty when it has none to read.
+std::string template_of(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        if (std::ifstream jinja(path / "chat_template.jinja", std::ios::binary); jinja) {
+            return std::string(std::istreambuf_iterator<char>(jinja), std::istreambuf_iterator<char>());
+        }
+        std::ifstream config(path / "tokenizer_config.json", std::ios::binary);
+        const json    doc = json::parse(config, nullptr, /*allow_exceptions=*/false);
+        const auto    found = doc.is_object() ? doc.find("chat_template") : doc.end();
+        if (!doc.is_object() || found == doc.end()) {
+            return {};
+        }
+        if (found->is_string()) {
+            return found->get<std::string>();
+        }
+        // A list of named templates, of which "default" is the chat's.
+        if (found->is_array()) {
+            for (const json& one : *found) {
+                if (one.is_object() && one.value("name", std::string()) == "default") {
+                    return one.value("template", std::string());
+                }
+            }
+        }
+        return {};
+    }
+    const std::optional<gguf::File> header = gguf::File::read(path);
+    return header ? header->text("tokenizer.chat_template") : std::string();
+}
+
+}  // namespace
+
+Profile of_local_model(const std::filesystem::path& path) {
+    // Kept for as long as the file is the same: rendering a template a dozen
+    // times is a moment, and the box asks every time an expert is chosen in
+    // it, as an MLX expert's client does every turn.
+    static std::mutex mutex;
+    static std::map<std::string, std::pair<std::filesystem::file_time_type, Profile>> known;
+    std::error_code ec;
+    const std::filesystem::file_time_type stamp = std::filesystem::last_write_time(path, ec);
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (const auto found = known.find(path.string()); found != known.end() && found->second.first == stamp) {
+            return found->second.second;
+        }
+    }
+    // An MLX folder's is rendered by MLX's server, which is told only what
+    // the template's variables can say.
+    std::error_code folder;
+    Profile profile = from_template(template_of(path), !std::filesystem::is_directory(path, folder));
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (known.size() > 64) {
+        known.clear();
+    }
+    known[path.string()] = {stamp, profile};
     return profile;
 }
 

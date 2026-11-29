@@ -27,25 +27,31 @@ std::int64_t now_ms() {
 }
 
 /// The most of a file being written or of a command's output an activity
-/// carries: the last forty lines or so of either, pushed to the page every
-/// frame it changes.
-constexpr std::size_t kActivityTail = 4096;
+/// carries. See Activity::kTail.
+constexpr std::size_t kActivityTail = Activity::kTail;
 
 /// The last `most` bytes of `text`, from the start of a line where there is
 /// one in reach and never through a character.
-std::string last_of(const std::string& text, std::size_t most) {
+std::string last_of(std::string_view text, std::size_t most) {
     if (text.size() <= most) {
-        return text;
+        return std::string(text);
     }
     std::size_t from = text.size() - most;
     const std::size_t line = text.find('\n', from);
-    if (line != std::string::npos && line + 1 < text.size() && line - from < most / 4) {
+    if (line != std::string_view::npos && line + 1 < text.size() && line - from < most / 4) {
         from = line + 1;
     }
     while (from < text.size() && (static_cast<unsigned char>(text[from]) & 0xC0U) == 0x80U) {
         ++from;
     }
-    return text.substr(from);
+    return std::string(text.substr(from));
+}
+
+/// What of `text` an activity keeps, its last kActivityTail bytes in whole
+/// UTF-8. Cut to twice that before it is scrubbed, which leaves the second
+/// cut a line to start at, so that the cost is the tail's and not the text's.
+std::string kept_tail(std::string_view text) {
+    return last_of(detail::scrub_utf8(last_of(text, 2 * kActivityTail)), kActivityTail);
 }
 
 }  // namespace
@@ -286,6 +292,7 @@ Turn& AppState::writable(std::size_t index) {
 
 std::size_t AppState::push_turn(Turn turn) {
     turn.revision = ++turn_clock_;
+    turn.base     = turn.revision;
     turns_.push_back(std::make_shared<Turn>(std::move(turn)));
     return turns_.size() - 1;
 }
@@ -329,7 +336,10 @@ void AppState::append_reasoning(std::size_t turn, std::string_view chunk) {
 void AppState::set_reply(std::size_t turn, std::string text) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (turn < turns_.size()) {
-        writable(turn).reply = std::move(text);
+        // Written over rather than added to: the page is sent it whole.
+        Turn& entry = writable(turn);
+        entry.reply = std::move(text);
+        entry.base  = entry.revision;
     }
 }
 
@@ -369,24 +379,32 @@ void AppState::set_live_rate(double tokens_per_second) {
 }
 
 void AppState::set_activity(Activity activity) {
+    // Before the lock, and the tail alone. A file being written through a
+    // call came whole, a few times a second, and scrubbing all of it under
+    // the lock held up every frame and every token behind it for as long as
+    // the file was long.
+    activity.tail = kept_tail(activity.tail);
     const std::lock_guard<std::mutex> lock(mutex_);
     if (activity.since == 0) {
         activity.since = activity_ && activity_->kind == activity.kind && activity_->detail == activity.detail
                              ? activity_->since
                              : now_ms();
     }
-    activity.tail = last_of(detail::scrub_utf8(activity.tail), kActivityTail);
-    activity_     = std::move(activity);
+    activity_ = std::move(activity);
 }
 
 void AppState::activity_output(std::string_view chunk) {
+    // Counted and scrubbed before the lock too, as set_activity's is.
+    const auto        lines = static_cast<std::uint32_t>(std::count(chunk.begin(), chunk.end(), '\n'));
+    const std::string clean = kept_tail(chunk);
     const std::lock_guard<std::mutex> lock(mutex_);
     if (!activity_) {
         return;
     }
     activity_->bytes += chunk.size();
-    activity_->lines += static_cast<std::uint32_t>(std::count(chunk.begin(), chunk.end(), '\n'));
-    activity_->tail = last_of(activity_->tail + detail::scrub_utf8(chunk), kActivityTail);
+    activity_->lines += lines;
+    // A chunk longer than the tail is all of it, cut where a line starts.
+    activity_->tail = chunk.size() > kActivityTail ? clean : last_of(activity_->tail + clean, kActivityTail);
 }
 
 void AppState::activity_progress(float progress) {

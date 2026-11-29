@@ -73,6 +73,7 @@ extern const unsigned int  kMarkSvg_size;
 #include "crucible/app/starter.hpp"
 #include "crucible/tools/page_storage.hpp"
 #include "crucible/tools/terminal.hpp"
+#include "crucible/tools/workshop.hpp"
 #include "crucible/util/resources.hpp"
 #include "crucible/config/paths.hpp"
 #include "crucible/util/format.hpp"
@@ -596,7 +597,12 @@ int App::run() {
                       const std::string path = wanted.is_object() ? wanted.value("path", std::string{}) : std::string();
                       const std::vector<shelf::Entry> entries = shelf_entries();
                       std::error_code                 ec;
-                      file = shelf::inside(root, path);
+                      // Links followed before the check, as project.read does:
+                      // a link on the shelf saves what is in the project, or
+                      // nothing.
+                      const std::optional<std::filesystem::path> resolved =
+                          root.empty() ? std::nullopt : tools::resolve_in_root(root, path);
+                      file = resolved ? *resolved : std::filesystem::path();
                       if (std::none_of(entries.begin(), entries.end(),
                                        [&path](const shelf::Entry& e) { return e.path == path; })
                           || file.empty() || !std::filesystem::is_regular_file(file, ec)) {
@@ -628,8 +634,18 @@ int App::run() {
                                     // An archive of a large build takes a while: not on
                                     // the thread that draws.
                                     workers_.post([answer, build, root, file, to = std::filesystem::path(chosen.path)] {
-                                        const std::string error = build ? shelf::save_archive(root, to)
-                                                                        : shelf::save_copy(file, to);
+                                        // Answered whatever happens: a save that
+                                        // threw, with nothing said, left the page
+                                        // waiting on it, and every Save as and
+                                        // Download after it with it.
+                                        std::string error;
+                                        try {
+                                            error = build ? shelf::save_archive(root, to) : shelf::save_copy(file, to);
+                                        } catch (const std::exception& e) {
+                                            error = e.what();
+                                        } catch (...) {
+                                            error = "it failed";
+                                        }
                                         answer(error.empty() ? json{{"saved", format::short_path(to)}}
                                                              : json{{"error", "could not save it: " + error}});
                                     });

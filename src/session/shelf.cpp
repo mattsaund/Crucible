@@ -219,16 +219,17 @@ std::filesystem::path inside(const std::filesystem::path& root, const std::strin
     return joined;
 }
 
-std::vector<util::zip::Entry> archive_of(const std::filesystem::path& root, std::size_t limit) {
+std::vector<util::zip::Entry> archive_of(const std::filesystem::path& root, std::size_t limit, std::string* error) {
     std::vector<util::zip::Entry> out;
+    std::vector<util::zip::Entry> folders;
     std::error_code               ec;
     if (root.empty() || !std::filesystem::is_directory(root, ec)) {
         return out;
     }
-    for (std::filesystem::recursive_directory_iterator it{
-             root, std::filesystem::directory_options::skip_permission_denied, ec},
-         end;
-         it != end && !ec && out.size() <= limit; it.increment(ec)) {
+    std::filesystem::recursive_directory_iterator it{root, std::filesystem::directory_options::skip_permission_denied,
+                                                     ec};
+    for (const std::filesystem::recursive_directory_iterator end; !ec && it != end && out.size() <= limit;
+         it.increment(ec)) {
         const std::filesystem::directory_entry& entry = *it;
         std::error_code                         each;
         // A link is left out, to a folder or a file: what it points at can be
@@ -236,17 +237,41 @@ std::vector<util::zip::Entry> archive_of(const std::filesystem::path& root, std:
         if (entry.is_symlink(each)) {
             continue;
         }
+        const std::filesystem::path relative = entry.path().lexically_relative(root);
         if (entry.is_directory(each)) {
             if (skipped(entry.path().filename().string())) {
                 it.disable_recursion_pending();
+            } else {
+                folders.push_back(util::zip::Entry{entry.path(), relative.generic_string(), true});
             }
             continue;
         }
         if (!entry.is_regular_file(each)) {
             continue;
         }
-        const std::filesystem::path relative = entry.path().lexically_relative(root);
         out.push_back(util::zip::Entry{entry.path(), relative.generic_string()});
+    }
+    // A folder the walk could not go on through is said, rather than an
+    // archive of what it reached called the build.
+    if (ec) {
+        if (error != nullptr) {
+            *error = "could not read the folder: " + ec.message();
+        }
+        return {};
+    }
+    // The folders with nothing in the archive under them, which would
+    // otherwise not be in it at all.
+    std::set<std::string> holding;
+    for (const util::zip::Entry& file : out) {
+        for (std::size_t slash = file.name.find('/'); slash != std::string::npos;
+             slash = file.name.find('/', slash + 1)) {
+            holding.insert(file.name.substr(0, slash));
+        }
+    }
+    for (util::zip::Entry& folder : folders) {
+        if (holding.count(folder.name) == 0) {
+            out.push_back(std::move(folder));
+        }
     }
     std::sort(out.begin(), out.end(), [](const util::zip::Entry& a, const util::zip::Entry& b) { return a.name < b.name; });
     return out;
@@ -268,7 +293,11 @@ std::string archive_name(const std::string& name) {
 
 std::string save_archive(const std::filesystem::path& root, const std::filesystem::path& target) {
     constexpr std::size_t kMostFiles = 20000;
-    const std::vector<util::zip::Entry> files = archive_of(root, kMostFiles);
+    std::string                         error;
+    const std::vector<util::zip::Entry> files = archive_of(root, kMostFiles, &error);
+    if (!error.empty()) {
+        return error;
+    }
     if (files.empty()) {
         return "there is nothing in it to save";
     }
@@ -288,8 +317,21 @@ std::string save_copy(const std::filesystem::path& file, const std::filesystem::
     }
     std::filesystem::create_directories(target.parent_path(), ec);
     ec.clear();
-    std::filesystem::copy_file(file, target, std::filesystem::copy_options::overwrite_existing, ec);
-    return ec ? "could not save it to " + target.string() + ": " + ec.message() : std::string();
+    // Beside it first, and over it only once whole: a copy that stops partway
+    // (a full disk, a stick pulled out) leaves the file that was there as it
+    // was, rather than cut short.
+    std::filesystem::path partial = target;
+    partial += ".part";
+    std::filesystem::copy_file(file, partial, std::filesystem::copy_options::overwrite_existing, ec);
+    if (!ec) {
+        std::filesystem::rename(partial, target, ec);
+    }
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(partial, ignored);
+        return "could not save it to " + target.string() + ": " + ec.message();
+    }
+    return {};
 }
 
 std::string media_type(const std::filesystem::path& path) {

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -164,5 +165,12 @@ bool on_path(const std::string& program);
 /// Start `argv` as a program of its own, which goes on when this one exits:
 /// what finishes an update once Crucible has closed. Nothing is read from it.
 bool start_detached(const std::vector<std::string>& argv, std::string& error);
+
+/// Held while descriptors are made that are not yet close-on-exec, and across
+/// the fork that follows, by everything here that starts a program and by a
+/// terminal opening: a program started on another thread in between would
+/// inherit one and hold it open. A Mac has no pipe2, so its pipes are made
+/// and flagged in two steps.
+std::mutex& spawn_lock();
 
 }  // namespace crucible::util

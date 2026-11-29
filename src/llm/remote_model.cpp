@@ -409,9 +409,14 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
     // does not know is a 400 at most of them. Gemini's door turns the effort
     // into the model's own thinking level.
     const reasoning::Profile profile = profile_of("openai", endpoint, model, facts, quirks);
-    const std::string        effort  = quirks.no_effort ? std::string() : reasoning::nearest(profile.levels, request.effort);
     const bool               off     = request.thinking == "off" && profile.can_switch();
     const bool               on      = request.thinking == "on" && profile.can_switch();
+    // A model that does not think unless asked (gpt-5.1, a Claude that
+    // thinks on a budget) is switched on by an effort alone, so it is told
+    // one only when thinking is asked for, as the switch says.
+    const bool        unasked = profile.can_switch() && !profile.thinks_unasked && !on;
+    const std::string effort  = quirks.no_effort || unasked ? std::string()
+                                                            : reasoning::nearest(profile.levels, request.effort);
     switch (door_of(endpoint)) {
         case Door::DeepSeek:
             // A switch of its own, and an effort beside it while it thinks.
@@ -433,17 +438,33 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
                 body["reasoning"] = json{{"enabled", true}};
             }
             break;
-        case Door::Local:
+        case Door::Local: {
             // llama-server and LM Studio hand these to the model's own
             // template, which is where a Qwen is switched; a server that does
             // not know the field says so once, and is not sent it again.
+            // MLX's reads the template's variables from chat_template_kwargs
+            // alone, so a model whose template Crucible read is told its
+            // effort there too, and "none" where that is its way of not
+            // thinking.
+            const bool templated = profile.source == "template";
+            json       kwargs    = json::object();
             if ((off || on) && !quirks.no_think_switch) {
-                body["chat_template_kwargs"] = json{{"enable_thinking", on}};
+                kwargs["enable_thinking"] = on;
+                if (off && templated && profile.off_is_none) {
+                    kwargs["reasoning_effort"] = "none";
+                }
             }
             if (!off && !effort.empty()) {
                 body["reasoning_effort"] = effort;
+                if (templated && !quirks.no_think_switch) {
+                    kwargs["reasoning_effort"] = effort;
+                }
+            }
+            if (!kwargs.empty()) {
+                body["chat_template_kwargs"] = std::move(kwargs);
             }
             break;
+        }
         case Door::Plain:
             if (off && profile.off_is_none && !quirks.no_none && !quirks.no_effort) {
                 body["reasoning_effort"] = "none";
@@ -482,7 +503,15 @@ reasoning::Profile profile_of(std::string_view kind, std::string_view endpoint, 
             profile.source = "provider";
         }
     } else {
-        profile = reasoning::from_name(endpoint, model);
+        // A model served on this machine whose own template was read (MLX's
+        // server, see Hub::local_server), and everybody else's by its name.
+        profile = facts.reasoning.source == "template" ? facts.reasoning : reasoning::from_name(endpoint, model);
+        // A door that hears no switch for thinking but the effort "none"
+        // cannot switch off a model that thinks unasked and takes no "none":
+        // a Qwen 3 or a DeepSeek V4 asked there thinks whatever the box says.
+        if (profile.can_switch() && profile.thinks_unasked && !profile.off_is_none && door_of(endpoint) == Door::Plain) {
+            profile.thinking = reasoning::Thinking::Always;
+        }
         // A door known to take an effort for any model it serves, as
         // Gemini's does: the three every one of them takes.
         if (profile.levels.empty() && facts.effort) {
@@ -1169,6 +1198,14 @@ std::string describe_failure(const Provider& provider, int status, const std::st
     return out;
 }
 
+/// Whether a refused request for what a model is, is a definite no: a gateway
+/// with no Models API, a model it does not list. A key refused, a rate limit,
+/// a timeout and a provider having trouble say nothing about the model, and
+/// are asked again.
+bool definite_no(int status) {
+    return status >= 400 && status < 500 && status != 401 && status != 403 && status != 408 && status != 429;
+}
+
 /// Names in a sentence: "a", "a and b", "a, b and c".
 std::string listed(const std::vector<std::string>& names) {
     std::string out;
@@ -1342,14 +1379,14 @@ private:
                 facts_.context_tokens = detail::facts_from_listing(response.body, model_).context_tokens;
             }
             facts_known_ = true;
-        } else if (response.status >= 400 && response.status < 500) {
+        } else if (definite_no(response.status)) {
             // A definite no -- a gateway with no Models API, a model it does
             // not list. Not worth asking again; the request goes out in its
             // plainest form, which every model accepts.
             facts_known_ = true;
         }
-        // Anything else was the network, and the next prompt may have better
-        // luck.
+        // Anything else was the network, a key refused or a limit reached,
+        // and the next prompt may have better luck.
     }
 
     /// One attempt. True when it should be made again with what was learned.
@@ -1704,9 +1741,20 @@ ChatModel* Hub::model(const ModelParams& params, std::string& error) {
     return found->second.get();
 }
 
-ChatModel* Hub::local_server(const std::string& base_url, int context_tokens) {
+ChatModel* Hub::local_server(const std::string& base_url, int context_tokens, const std::filesystem::path& model) {
+    // By the folder as well as the address: a port is free again once its
+    // server stops, and the next model served may be given it.
+    const std::string key = "local\n" + base_url + '\n' + model.string();
+    {
+        const std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (const auto found = impl_->clients.find(key); found != impl_->clients.end()) {
+            return found->second.get();
+        }
+    }
+    // What its template takes, which the server renders: read without the
+    // lock, since a template is rendered a dozen times to find out.
+    const reasoning::Profile takes = reasoning::of_local_model(model);
     const std::lock_guard<std::mutex> lock(impl_->mutex);
-    const std::string key = "local\n" + base_url;
     auto found = impl_->clients.find(key);
     if (found == impl_->clients.end()) {
         Provider provider;
@@ -1716,6 +1764,7 @@ ChatModel* Hub::local_server(const std::string& base_url, int context_tokens) {
         provider.base_url = base_url;
         ModelFacts facts;
         facts.context_tokens = context_tokens;
+        facts.reasoning      = takes;
         Quirks quirks;
         quirks.no_images         = true;
         quirks.always_max_tokens = true;
@@ -1759,15 +1808,18 @@ std::vector<std::string> list_models(const Provider& provider, std::string& erro
     return ids;
 }
 
-reasoning::Profile provider_profile(const Provider& provider, std::string_view model) {
+reasoning::Profile provider_profile(const Provider& provider, std::string_view model, bool& settled) {
+    settled = true;
     if (provider.kind != "anthropic") {
         return detail::profile_of(provider.kind, provider.endpoint(), model, ModelFacts{}, Quirks{});
     }
     // What the Models API said of each Claude, kept for the session: the box
     // asks every time an expert is chosen, and the answer does not change.
+    // By the key it was asked with, since another key may see other models.
     static std::mutex                        mutex;
     static std::map<std::string, ModelFacts> described;
-    const std::string key = provider.endpoint() + '\n' + std::string(model);
+    const std::string api_key = provider.resolved_key();
+    const std::string key     = provider.endpoint() + '\n' + api_key + '\n' + std::string(model);
     {
         const std::lock_guard<std::mutex> lock(mutex);
         if (const auto found = described.find(key); found != described.end()) {
@@ -1775,19 +1827,23 @@ reasoning::Profile provider_profile(const Provider& provider, std::string_view m
         }
     }
     ModelFacts facts;
-    if (!provider.resolved_key().empty()) {
-        http::Request request;
-        request.url             = detail::facts_url(provider, model);
-        request.timeout_seconds = 15;
-        request.headers         = headers_for(provider, false);
-        const http::Response response = http::send(request);
-        if (response.ok()) {
-            facts = detail::facts_from_model(response.body);
-        } else if (response.status == 0) {
-            // The network, this time: asked again the next time, and known
-            // by name meanwhile.
-            return detail::profile_of("anthropic", provider.endpoint(), model, facts, Quirks{});
-        }
+    if (api_key.empty()) {
+        // Nothing to ask with yet: asked again once there is a key.
+        settled = false;
+        return detail::profile_of("anthropic", provider.endpoint(), model, facts, Quirks{});
+    }
+    http::Request request;
+    request.url             = detail::facts_url(provider, model);
+    request.timeout_seconds = 15;
+    request.headers         = headers_for(provider, false);
+    const http::Response response = http::send(request);
+    if (response.ok()) {
+        facts = detail::facts_from_model(response.body);
+    } else if (!definite_no(response.status)) {
+        // Not an answer about the model: asked again the next time, and the
+        // request meanwhile in its plainest form.
+        settled = false;
+        return detail::profile_of("anthropic", provider.endpoint(), model, facts, Quirks{});
     }
     const std::lock_guard<std::mutex> lock(mutex);
     described[key] = facts;

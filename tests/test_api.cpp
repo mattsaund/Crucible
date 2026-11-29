@@ -600,6 +600,7 @@ TEST(the_window_is_sent_a_reply_still_arriving_as_what_it_adds) {
     streaming.reasoning = "Plan: a page";
     streaming.streaming = true;
     streaming.revision  = 21;
+    streaming.base      = 21;
     TurnAction wrote;
     wrote.summary  = "wrote index.html  +40 -0";
     wrote.body     = std::string(5000, 'x');
@@ -635,14 +636,99 @@ TEST(the_window_is_sent_a_reply_still_arriving_as_what_it_adds) {
     const json acted = json::parse(page.turns_json(frame(streaming).turns, true))[0];
     CHECK(acted["actions_from"] == 1);
     CHECK(acted["actions"].size() == 1 && acted["actions"][0]["summary"] == "ran ls");
-    // Rewritten rather than gone further, it goes whole; and to a page that
-    // cannot put one together, always whole.
-    streaming.reply    = "Something else";
+    // Written over rather than gone further, it goes whole, longer than it
+    // was or not; and to a page that cannot put one together, always whole.
+    streaming.reply    = "Here is the page: caf\xc3\xa9, written over";
     streaming.revision = 24;
-    CHECK(json::parse(page.turns_json(frame(streaming).turns, true))[0]["reply"] == "Something else");
+    streaming.base     = 24;
+    CHECK(json::parse(page.turns_json(frame(streaming).turns, true))[0]["reply"]
+          == "Here is the page: caf\xc3\xa9, written over");
     streaming.reply += " again";
     streaming.revision = 25;
-    CHECK(json::parse(page.turns_json(frame(streaming).turns, false))[0]["reply"] == "Something else again");
+    CHECK(json::parse(page.turns_json(frame(streaming).turns, false))[0]["reply"]
+          == "Here is the page: caf\xc3\xa9, written over again");
+    // Another turn in its place, or one made by hand, goes whole too.
+    Turn other = streaming;
+    other.reply    = "Here is the page: caf\xc3\xa9, written over again, and more";
+    other.revision = 26;
+    other.base     = 26;
+    CHECK(json::parse(page.turns_json(frame(other).turns, true))[0].contains("prompt"));
+    other.reply += ".";
+    other.revision = 27;
+    other.base     = 0;
+    CHECK(json::parse(page.turns_json(frame(other).turns, true))[0].contains("prompt"));
+}
+
+namespace {
+
+/// A host with a state and nothing else: what the window's page is pushed.
+class StateHost : public api::Host {
+public:
+    AppState* state() override { return &state_; }
+    AppState  state_;
+};
+
+}  // namespace
+
+TEST(the_window_keeps_numbers_of_the_turns_it_sent_and_not_the_turns) {
+    // The turn still arriving, held by the window from one push to the next,
+    // was copied whole by the state on the next token written to it, inside
+    // the token's callback: once for every push. Pushed both ways, nothing
+    // but the state holds it after.
+    AppState          state;
+    const std::size_t at = state.begin_turn("write it", {});
+    state.append_reply(at, "Here");
+    state.append_reasoning(at, "Plan");
+    api::PageTurns            grown;
+    api::PageTurns            whole;
+    std::weak_ptr<const Turn> sent;
+    {
+        const Snapshot frame = state.snapshot();
+        sent = frame.turns.shared(0);
+        CHECK(json::parse(grown.turns_json(frame.turns, true))[0]["reply"] == "Here");
+        whole.turns_json(frame.turns, false);
+    }
+    CHECK_EQ(sent.use_count(), 1L);
+
+    // Still sent as what it adds: written to in the state's own copy.
+    state.append_reply(at, " it is");
+    TurnAction ran;
+    ran.summary = "ran ls";
+    state.add_action(at, ran);
+    const json grew = json::parse(grown.turns_json(state.snapshot().turns, true))[0];
+    CHECK(grew["reply_add"] == " it is");
+    CHECK(grew["actions_from"] == 0);
+    CHECK(grew["actions"].size() == 1);
+    CHECK(!grew.contains("reasoning_add") && !grew.contains("prompt"));
+    // Its reply written over, longer than it was, it goes whole.
+    state.set_reply(at, "Here it is, and more");
+    const json over = json::parse(grown.turns_json(state.snapshot().turns, true))[0];
+    CHECK(over["reply"] == "Here it is, and more");
+    CHECK(!over.contains("from"));
+}
+
+TEST(the_page_that_lost_a_turn_is_sent_every_turn_whole) {
+    // The page puts a turn back from the one it kept, and one it lost, by a
+    // reload or a push it could not put together, it asks for: sent as what
+    // it adds to a turn the page no longer had, it was lost again with every
+    // push for as long as a reply streamed.
+    StateHost         host;
+    const std::size_t at = host.state_.begin_turn("is 7 prime?", {});
+    host.state_.append_reply(at, "Yes");
+    api::Surface surface(host);
+    CHECK(json::parse(surface.page_snapshot(true))["turns"][0]["reply"] == "Yes");
+    host.state_.append_reply(at, ", it is.");
+    CHECK(json::parse(surface.page_snapshot(true))["turns"][0]["reply_add"] == ", it is.");
+    CHECK(json::parse(surface.page_snapshot(true))["turns"][0]["stub"] == true);
+
+    const json asked = ask(surface, R"({"id":3,"method":"page.resend"})");
+    CHECK(asked["ok"] == true);
+    CHECK(asked["id"] == 3);
+    const json again = json::parse(surface.page_snapshot(true))["turns"][0];
+    CHECK(again["reply"] == "Yes, it is.");
+    CHECK(!again.contains("stub") && !again.contains("from"));
+    // And the push after that is sent from it.
+    CHECK(json::parse(surface.page_snapshot(true))["turns"][0]["stub"] == true);
 }
 
 TEST(the_page_is_sent_a_large_part_once_while_it_stays_the_same) {

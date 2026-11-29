@@ -159,6 +159,12 @@ std::string why_unreadable(const std::string& source);
 /// and none of the tags in `closes` after it.
 bool inside_thinking(const std::string& opening, const std::string& open, const std::vector<std::string>& closes);
 
+/// `messages` as the chat template `source` writes them for a reply without
+/// thinking, which is how LoadedModel::chat asks a model whose thinking
+/// switches when thinking is off. Empty when the template will not render
+/// them.
+std::string unthinking_prompt(const std::string& source, const std::vector<ChatMessage>& messages);
+
 }  // namespace detail
 
 }  // namespace crucible

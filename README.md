@@ -108,9 +108,10 @@ ___
   of expertise, the delegator picks who takes it, and that expert carries on
   with the same conversation.
 - Each action is shown above the reply, with the diff it made or the output it
-  printed. While it works, the reply says what it is doing: reading the
-  prompt, thinking, the file it is writing as it writes it, or a command and
-  what it prints.
+  printed. From the moment a prompt is sent, the line with the expert's name
+  says what it is doing and for how long, with a ring beside it: loading,
+  reading the prompt, thinking, the file it is writing, or a command. The
+  file's last lines, or what the command prints, arrive under the reply.
 - **A change is a sentence.** "Make the button blue" is made and shown.
 - Every prompt is a turn of the conversation, so "now add dark mode" knows the
   project.

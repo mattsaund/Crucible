@@ -69,13 +69,17 @@ header {
    bar has room for, and the whole of it on hover. */
 .top-status {
   flex: 1 1 12rem; min-width: 0; color: var(--faint);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: flex; align-items: center; gap: .45rem;
 }
+.top-status > .top-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .top-status.busy { color: var(--flame); }
-.top-status.bad {
-  color: var(--error); white-space: normal; line-height: 1.25;
+.top-status.bad { color: var(--error); }
+.top-status.bad > .top-text {
+  white-space: normal; line-height: 1.25;
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
 }
+/* A model's load, before the words that say which. */
+.top-status .ring { margin-left: 0; width: 22px; height: 22px; }
 .unseen { visibility: hidden; }
 header button.icon[aria-expanded="true"] { color: var(--text); }
 nav { margin-left: auto; display: flex; flex: none; gap: .3rem; }
@@ -229,8 +233,21 @@ h2 {
 /* The turn still arriving: the delegator, then the expert, with a load's ring
    beside the name. A fixed height, so the ring coming and going does not move
    the reply under it. */
-.who.live { align-items: center; gap: .6rem; min-height: 28px; }
+.who.live { align-items: center; gap: .2rem .6rem; min-height: 28px; min-width: 0; flex-wrap: wrap; }
+/* And kept in sight while the turn grows under it: a long reply or a page
+   being written would otherwise take what it is doing up out of view. */
+#transcript .who.live { position: sticky; top: -1.6rem; z-index: 2; background: var(--ink);
+                        padding: .45rem 0; margin-top: -.45rem; margin-bottom: .65rem; }
 .who .ring { margin-left: 0; width: 28px; height: 28px; }
+/* What it is doing, after the ring: the words, what to, how much, how long. */
+.who.live > span { flex: none; }
+.who .doing-label { color: var(--dim); }
+/* A file's path is cut from the left, as the top bar's is: its end is its
+   name. And it gives way before anything else on the line does. */
+.who.live > .doing-detail { font-family: var(--code); font-size: .86em; flex: 1 1 6em; min-width: 0;
+                           max-width: max-content; overflow: hidden; text-overflow: ellipsis;
+                           white-space: nowrap; direction: rtl; }
+.who .doing-num, .who .elapsed { font-variant-numeric: tabular-nums; }
 /* A delegator that would not load, on the picker that names it. */
 .picker.trouble .label { color: var(--error); }
 .who span:not(.seat) { color: var(--faint); font-size: .92em; }
@@ -248,19 +265,8 @@ h2 {
 .thought .waiting { color: var(--faint); letter-spacing: .2em; animation: waiting 1.4s ease-in-out infinite; }
 @keyframes waiting { 50% { opacity: .35; } }
 
-/* What a turn still arriving is doing this moment, at its foot: a turning
-   ring, what it is doing and to what, how much and for how long, and under
-   it the last lines of a file being written or of a command's output. */
-.doing { display: flex; align-items: center; gap: .55rem; margin: .7rem 0 .3rem; color: var(--dim);
-         font-size: .92em; min-width: 0; }
-.doing-label { color: var(--text); flex: none; }
-.doing-detail { font-family: var(--code); font-size: .95em; overflow: hidden; text-overflow: ellipsis;
-                white-space: nowrap; min-width: 0; }
-.doing-num, .doing .elapsed { color: var(--faint); flex: none; font-variant-numeric: tabular-nums; }
-.doing .spin { width: .8rem; height: .8rem; flex: none; border-radius: 50%;
-               border: 2px solid var(--panel-edge); border-top-color: var(--flame);
-               animation: turning .9s linear infinite; }
-@keyframes turning { to { transform: rotate(360deg); } }
+/* At the foot of a turn still arriving: the last lines of a file being
+   written or of a command's output. What it is doing is beside the name. */
 .doing-tail { margin: .35rem 0 .6rem; border: 1px solid var(--panel-edge); border-radius: 8px;
               background: var(--panel); overflow: hidden; }
 .doing-tail pre { margin: 0; padding: .55rem .75rem; max-height: 21em; overflow: hidden;
@@ -420,6 +426,9 @@ details.work > summary {
   font-size: .9em; padding: .15rem 0;
 }
 details.work > summary::before { content: '> '; }
+/* The thinking's fold is its arrow alone, with room around it to click. */
+details.thought > summary { display: inline-block; padding: .15rem .6rem .15rem 0; }
+details.work > summary::-webkit-details-marker { display: none; }
 details.work[open] > summary::before { content: 'v '; }
 details.work > summary:hover { color: var(--dim); }
 details.work[open] > summary { margin-bottom: .5rem; }

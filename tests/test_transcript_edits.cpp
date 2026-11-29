@@ -211,3 +211,49 @@ TEST(what_a_turn_is_doing_keeps_its_time_and_the_last_of_what_it_prints) {
     state.set_busy(false);
     CHECK(!state.snapshot().activity.has_value());
 }
+
+TEST(a_long_file_being_written_keeps_its_last_lines_whole_and_so_does_a_long_line_printed) {
+    // A megabyte of a page written through a call, handed over whole as it
+    // grows, with a broken byte at its start and a character cut in two at
+    // its end, as a stream that has not finished one leaves it. What is kept
+    // is its last lines, from the start of one, and whole UTF-8.
+    crucible::AppState state;
+    crucible::Activity writing;
+    writing.kind   = "write";
+    writing.label  = "Writing";
+    writing.detail = "page.html";
+    std::string text = "\xFF";
+    for (int line = 0; text.size() < (std::size_t{1} << 20); ++line) {
+        text += "<p>line " + std::to_string(line) + " caf\xC3\xA9</p>\n";
+    }
+    const std::string last = text.substr(text.rfind("<p>line "));
+    text += "\xC3";
+    writing.tail = text;
+    state.set_activity(writing);
+    const std::string tail = state.snapshot().activity->tail;
+    CHECK(tail.size() <= crucible::Activity::kTail);
+    CHECK(tail.rfind("<p>line ", 0) == 0);
+    CHECK(tail.find(last) != std::string::npos);
+    CHECK(tail.size() >= 3 && tail.compare(tail.size() - 3, 3, "\xEF\xBF\xBD") == 0);
+    CHECK(crucible::detail::is_utf8(tail));
+
+    // A command's output too. A line longer than what is kept is the whole
+    // of it, not the end of what came before run into the end of it.
+    crucible::Activity running;
+    running.kind   = "run";
+    running.label  = "Running";
+    running.detail = "make";
+    state.set_activity(running);
+    state.activity_output("first");
+    std::string lines;
+    for (int line = 0; line < 1000; ++line) {
+        lines += "line " + std::to_string(1000 + line) + "\n";
+    }
+    state.activity_output(lines);
+    const crucible::Activity ran = *state.snapshot().activity;
+    CHECK(ran.tail.size() <= crucible::Activity::kTail);
+    CHECK(ran.tail.find("first") == std::string::npos);
+    CHECK(ran.tail.rfind("line ", 0) == 0);
+    CHECK(ran.tail.find("line 1999\n") != std::string::npos);
+    CHECK_EQ(ran.lines, std::uint32_t{1000});
+}
