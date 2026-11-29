@@ -280,6 +280,72 @@ bool inside_thinking(const std::string& opening, const std::string& open, const 
 
 }  // namespace detail
 
+namespace {
+
+/// `messages` as `templates` writes them for a reply without thinking, told
+/// as open_chat tells it: enable_thinking off, "none" as the effort where
+/// that is how the template hears it (`off_is_none`), and a thinking block it
+/// opens all the same shut after the prompt. Empty when it will not render
+/// them.
+std::string unthinking(const common_chat_templates* templates, const std::vector<ChatMessage>& messages,
+                       bool off_is_none) {
+    common_chat_templates_inputs inputs;
+    for (const ChatMessage& message : messages) {
+        common_chat_msg one;
+        one.role    = message.role;
+        one.content = message.content;
+        inputs.messages.push_back(std::move(one));
+    }
+    inputs.add_generation_prompt = true;
+    inputs.enable_thinking       = false;
+    inputs.reasoning_format      = COMMON_REASONING_FORMAT_AUTO;
+    if (off_is_none) {
+        inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json("none").dump();
+    }
+    try {
+        const common_chat_params made   = common_chat_templates_apply(templates, inputs);
+        std::string              prompt = made.prompt.str();
+        if (!made.thinking_end_tags.empty()
+            && detail::inside_thinking(made.generation_prompt, made.thinking_start_tag, made.thinking_end_tags)) {
+            prompt += made.thinking_end_tags.front();
+        }
+        return prompt;
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
+}  // namespace
+
+namespace detail {
+
+std::string unthinking_prompt(const std::string& source, const std::vector<ChatMessage>& messages) {
+    common_chat_templates_ptr templates;
+    try {
+        templates = common_chat_templates_init(nullptr, source, "", "");
+    } catch (const std::exception&) {
+        return {};
+    }
+    return templates ? unthinking(templates.get(), messages, reasoning::from_template(source).off_is_none)
+                     : std::string();
+}
+
+}  // namespace detail
+
+std::string LoadedModel::chat_prompt(const ChatRequest& request, const std::vector<ChatMessage>& messages) {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    if ((request.thinking == "off" || request.effort == "none") && reasoning().can_switch()) {
+        std::string                  why;
+        const common_chat_templates* templates = chat_templates(why);
+        if (templates != nullptr) {
+            if (std::string prompt = unthinking(templates, messages, reasoning().off_is_none); !prompt.empty()) {
+                return prompt;
+            }
+        }
+    }
+    return format_chat(messages, /*add_assistant_prefix=*/true);
+}
+
 const common_chat_templates* LoadedModel::chat_templates(std::string& error) {
     if (!templates_tried_) {
         templates_tried_ = true;

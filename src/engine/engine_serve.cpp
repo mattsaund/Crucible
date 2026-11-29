@@ -501,10 +501,13 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
             chat_sink.on_text = [&](std::string_view chunk) { answer(chunk); };
         }
         chat_sink.on_reasoning = [&](std::string_view chunk) { reason(chunk); };
-        // "none" is no thinking, where the model can be told so.
-        const bool             none   = ask.effort == "none";
-        const std::string_view effort = none ? std::string_view() : std::string_view(ask.effort);
-        const ChatResult result = model.chat(ChatRequest{messages, params, effort, none ? "off" : ""}, chat_sink);
+        // "none" is no thinking, where the model can be told so, and any
+        // other level is thinking at that level: a model that does not think
+        // unless asked (gpt-5.1) is told an effort only with thinking on.
+        const bool             none     = ask.effort == "none";
+        const std::string_view effort   = none ? std::string_view() : std::string_view(ask.effort);
+        const std::string_view thinking = none ? "off" : effort.empty() ? "" : "on";
+        const ChatResult result = model.chat(ChatRequest{messages, params, effort, thinking}, chat_sink);
         sort(filter.flush());
         if (!result.error.empty()) {
             out.status = 502;

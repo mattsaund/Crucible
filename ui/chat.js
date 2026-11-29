@@ -561,31 +561,63 @@ const PICK = {
 const EFFORT_NAMES = { minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 const SCALE = Object.keys(EFFORT_NAMES);
 
-/// What each expert's model takes, by expert and model: a reasoning.profile
-/// answer, or 'asking' while the question is out. A change of model asks
-/// again, since it is a different model.
+/// What each expert's model takes, by expert, model and provider: a
+/// reasoning.profile answer. A change of model asks again, since it is a
+/// different model, and so does a change of provider. An answer that is not
+/// settled (a provider that did not answer, or has no key yet) is drawn
+/// while it is asked again a little later.
 const profiles = {};
+
+/// When each was last answered, or 'asking' while the question is out, and
+/// how many times they have all been forgotten: an answer to a question
+/// asked before that is not kept.
+const profileAsked = {};
+let profileRound = 0;
+const PROFILE_AGAIN_MS = 30000;
 
 function profileKey(id) {
   const seat = (state.snapshot.experts || []).find((e) => e.id === id) || {};
-  return `${id}|${seat.provider || ''}|${seat.model || ''}`;
+  // The seat's provider as the configuration has it, so that a new address
+  // or key asks again. The key itself never comes this far.
+  const config = state.config || {};
+  const set = (config.experts || []).find((e) => e.id === id) || {};
+  const provider = (config.providers || []).find((p) => p.id === set.provider) || {};
+  return [id, seat.provider || '', seat.model || '', provider.kind || '', provider.base_url || '',
+    provider.api_key || '', provider.has_key ? 'key' : ''].join('|');
 }
 
-/// The profile of `id`'s model, or null while it is asked for. The box's
-/// own, for the delegator, is the whole scale and a switch.
+/// Ask again what every expert's model takes: a provider changed, and a key
+/// typed again looks the same from here.
+function forgetProfiles() {
+  profileRound += 1;
+  for (const key of Object.keys(profiles)) delete profiles[key];
+  for (const key of Object.keys(profileAsked)) delete profileAsked[key];
+}
+
+/// The profile of `id`'s model, or null while it is first asked for. The
+/// box's own, for the delegator, is the whole scale and a switch.
 function profileOf(id) {
   if (!id) return { levels: SCALE, thinking: 'optional', thinks_unasked: true, standard: '', source: 'box' };
   const key = profileKey(id);
   const known = profiles[key];
-  if (known && known !== 'asking') return known;
-  if (!known) {
-    profiles[key] = 'asking';
+  const asked = profileAsked[key];
+  const due = !known || (known.settled === false && Date.now() - (asked || 0) > PROFILE_AGAIN_MS);
+  if (due && asked !== 'asking') {
+    profileAsked[key] = 'asking';
+    const round = profileRound;
     call('reasoning.profile', { expert: id })
-      .then((got) => { profiles[key] = got; })
-      .catch(() => { profiles[key] = { levels: [], thinking: 'none', standard: '' }; })
-      .finally(render);
+      .then((got) => { if (round === profileRound) profiles[key] = got; })
+      .catch(() => {
+        if (round === profileRound) {
+          profiles[key] = profiles[key] || { levels: [], thinking: 'none', standard: '', settled: false };
+        }
+      })
+      .finally(() => {
+        if (round === profileRound) profileAsked[key] = Date.now();
+        render();
+      });
   }
-  return null;
+  return known || null;
 }
 
 /// What an expert has set of its own, from the config: its effort and its

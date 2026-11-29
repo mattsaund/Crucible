@@ -222,6 +222,13 @@ private:
     /// compare against.
     ChatResult chat_with_pictures(const ChatRequest& request, const ChatSink& sink);
 
+    /// The prompt `request` is answered from, for `messages`: the chat's own
+    /// way of writing a conversation (format_chat), which has no word for
+    /// thinking, or, when thinking is switched off on a model whose thinking
+    /// switches, the model's own template told so, as open_chat tells it.
+    /// The chat's own way still where the template will not render them.
+    std::string chat_prompt(const ChatRequest& request, const std::vector<ChatMessage>& messages);
+
     /// chat_with_pictures' first half, which open_chat shares: the pictures'
     /// bytes, `blobs`, decoded and read through the projector into a context
     /// started over, after the prompt `render(first)` gives -- a marker where

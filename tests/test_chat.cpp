@@ -25,6 +25,7 @@
 #include <thread>
 
 #include "crucible/engine/engine.hpp"
+#include "crucible/llm/remote_model.hpp"
 #include "crucible/llm/spend.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/subprocess.hpp"
@@ -35,6 +36,23 @@ using json = nlohmann::json;
 
 /// What the system prompt starts with, so a test can find it.
 constexpr const char* kSystem = "You are a careful expert.";
+
+/// An MLX folder's template, cut down from Qwen 3.8's: a switch for thinking,
+/// and three efforts, "high" read as "xhigh" and anything else refused.
+constexpr const char* kQwenTemplate = R"({%- if enable_thinking is undefined or enable_thinking is true %}
+    {%- set effort = reasoning_effort|default('xhigh') %}
+    {%- if effort == 'high' %}{%- set effort = 'xhigh' %}{%- endif %}
+    {%- if effort not in ('xhigh', 'medium', 'low') %}
+        {{- raise_exception('Unexpected reasoning effort ' ~ effort) }}
+    {%- endif %}
+    {{- '<|im_start|>system\nReasoning effort: ' + effort + '<|im_end|>\n' }}
+{%- endif %}
+{%- for message in messages -%}
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}
+{%- if enable_thinking is defined and enable_thinking is false %}{{- '<think>\n\n</think>\n\n' }}{%- endif %}
+{%- endif -%})";
 
 /// A Python for the orchestrator and the provider, or empty.
 std::string test_python() {
@@ -1149,6 +1167,102 @@ TEST(gemini_is_asked_at_its_door_without_sampling_and_with_the_effort) {
     CHECK(asked_entry);
     CHECK(asked_door);
     CHECK_EQ(rig.snapshot().context_size, 1048576);
+}
+
+TEST(an_mlx_model_is_told_the_effort_and_thinking_its_own_template_takes) {
+    // MLX's server stood in for by the scripted one: the client asks it as
+    // it would ask MLX's, and what its folder's template takes shapes that.
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir dir;
+    const std::filesystem::path folder = dir.path() / "Qwen-MLX";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kQwenTemplate);
+    ScriptedServer server(dir.path(), script({reply("One."), reply("Two.")}), python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    remote::Hub hub;
+    ChatModel*  model = hub.local_server(server.url() + "/v1", 4096, folder);
+    // What the box offers for it, and what the turn's instructions say.
+    CHECK(model->reasoning().can_switch());
+    CHECK(model->takes_effort());
+    const std::vector<ChatMessage> messages{{"user", "Hello"}};
+    const ModelParams              params;
+    const ChatSink                 sink;
+    CHECK(model->chat(ChatRequest{messages, params, "high", ""}, sink).error.empty());
+    CHECK(model->chat(ChatRequest{messages, params, "high", "off"}, sink).error.empty());
+    const std::vector<json> asked = server.requests();
+    CHECK_EQ(asked.size(), std::size_t{2});
+    if (asked.size() == 2) {
+        // The level its template takes, where MLX's server hands it on.
+        CHECK_EQ(asked[0]["chat_template_kwargs"].value("reasoning_effort", ""), std::string("xhigh"));
+        // And thinking switched off where it is told so.
+        CHECK(!asked[1]["chat_template_kwargs"].value("enable_thinking", true));
+        CHECK(!asked[1].contains("reasoning_effort"));
+    }
+}
+
+TEST(what_a_claude_takes_is_kept_once_its_models_api_has_said_and_by_the_key_that_asked) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir    dir;
+    const json entry{{"id", "claude-kept"},
+                     {"capabilities", json::parse(R"({"effort": {"supported": true, "low": {"supported": true},
+                         "medium": {"supported": true}, "high": {"supported": true}},
+                         "thinking": {"supported": true, "types": {"adaptive": {"supported": true},
+                         "disabled": {"supported": true}}}})")}};
+    // Rate limited the first time it is asked, and answered after that.
+    ScriptedServer server(dir.path(),
+                          json{{"replies", json::array()},
+                               {"models", {{"claude-kept", json::array({json{{"status", 429}, {"error", "slow down"}},
+                                                                        entry})}}}},
+                          python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const auto asked = [&server] {
+        std::size_t count = 0;
+        for (const json& one : server.log()) {
+            count += one.contains("get") ? 1 : 0;
+        }
+        return count;
+    };
+    Provider claude;
+    claude.id       = "scripted";
+    claude.name     = "Scripted";
+    claude.kind     = "anthropic";
+    claude.base_url = server.url();
+    bool settled    = true;
+
+    // No key yet: nothing to ask with, and asked again once there is one.
+    claude.api_key = "env:CRUCIBLE_TEST_KEY_NOBODY_SET";
+    CHECK(remote::provider_profile(claude, "claude-kept", settled).levels.empty());
+    CHECK(!settled);
+    CHECK_EQ(asked(), std::size_t{0});
+    // A rate limit says nothing about the model.
+    claude.api_key = "sk-ant-first";
+    CHECK(remote::provider_profile(claude, "claude-kept", settled).levels.empty());
+    CHECK(!settled);
+    CHECK_EQ(asked(), std::size_t{1});
+    // An answer is kept, and not asked for again.
+    CHECK_EQ(remote::provider_profile(claude, "claude-kept", settled).levels.size(), std::size_t{3});
+    CHECK(settled);
+    CHECK(remote::provider_profile(claude, "claude-kept", settled).can_switch());
+    CHECK(settled);
+    CHECK_EQ(asked(), std::size_t{2});
+    // Another key may see other models, so it asks for itself.
+    claude.api_key = "sk-ant-second";
+    CHECK_EQ(remote::provider_profile(claude, "claude-kept", settled).levels.size(), std::size_t{3});
+    CHECK_EQ(asked(), std::size_t{3});
 }
 
 TEST(stop_ends_a_turn_mid_answer_and_it_is_not_remembered) {
