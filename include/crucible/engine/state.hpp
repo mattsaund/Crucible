@@ -221,7 +221,7 @@ struct PendingEdit {
 /// the tool's arguments are not the reply, and a command's output came back
 /// only once it was done. Drawn above the reply while it lasts.
 struct Activity {
-    /// read | think | write | run | search | check
+    /// route | read | think | write | run | search | check
     std::string kind;
 
     /// What it is doing, in a few words: "Reading the prompt", "Writing".

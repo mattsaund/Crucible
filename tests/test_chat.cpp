@@ -292,12 +292,23 @@ public:
         return seen_;
     }
 
+    /// What each wake found the turn doing ("route: Choosing an expert"),
+    /// without repeats in a row; "" for nothing.
+    std::vector<std::string> doings() const {
+        const std::lock_guard<std::mutex> lock(seen_mutex_);
+        return doing_;
+    }
+
 private:
     void woken() {
         const Snapshot now = state_.snapshot();
         const std::lock_guard<std::mutex> lock(seen_mutex_);
         if (seen_.empty() || seen_.back() != now.status) {
             seen_.push_back(now.status);
+        }
+        const std::string doing = now.activity ? now.activity->kind + ": " + now.activity->label : std::string();
+        if (doing_.empty() || doing_.back() != doing) {
+            doing_.push_back(doing);
         }
     }
 
@@ -309,6 +320,7 @@ private:
     AppState                        state_;
     mutable std::mutex              seen_mutex_;
     std::vector<std::string>        seen_;
+    std::vector<std::string>        doing_;
     std::unique_ptr<Engine>         engine_;
 };
 
@@ -1197,6 +1209,36 @@ TEST(a_pinned_turn_goes_to_its_expert_and_an_attachment_steers_the_route) {
     // Nothing attached, nothing matched: the first seat with a model.
     const Turn fallback = rig.ask("What does this say?");
     CHECK(fallback.route && fallback.route->expert == "programming");
+}
+
+TEST(a_turn_says_what_it_is_doing_from_the_moment_it_is_sent) {
+    Rig rig(script({reply("Routed."), reply("Pinned.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // Routed: the delegator choosing, from the first wake the turn brings,
+    // and then the expert it chose. These experts are a provider's, so it
+    // waits on them rather than reading the prompt itself.
+    (void)rig.ask("What is the capital of France?");
+    const std::vector<std::string> routed = rig.doings();
+    const auto at = [&routed](const std::string& what) {
+        return std::find(routed.begin(), routed.end(), what) - routed.begin();
+    };
+    CHECK(at("route: Choosing an expert") < static_cast<std::ptrdiff_t>(routed.size()));
+    CHECK(at("read: Waiting") < static_cast<std::ptrdiff_t>(routed.size()));
+    CHECK(at("route: Choosing an expert") < at("read: Waiting"));
+    // The first thing the turn's first wake says, before anything else.
+    CHECK(routed.size() > 1 && routed.at(1) == "route: Choosing an expert");
+    // Sent to one expert: that expert, at once, and never the delegator.
+    const std::size_t before = rig.doings().size();
+    (void)rig.ask("Who is this?", ExpertId("writing"));
+    const std::vector<std::string> all = rig.doings();
+    const std::vector<std::string> pinned(all.begin() + static_cast<std::ptrdiff_t>(before), all.end());
+    CHECK(!pinned.empty() && pinned.front() == "read: Waiting");
+    CHECK(std::find(pinned.begin(), pinned.end(), "route: Choosing an expert") == pinned.end());
+    // Nothing once the turn is over.
+    CHECK(!rig.snapshot().activity.has_value());
 }
 
 TEST(an_mlx_delegator_routes_the_turn_from_a_helper_of_its_own) {
