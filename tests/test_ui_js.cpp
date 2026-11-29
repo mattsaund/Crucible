@@ -3125,6 +3125,133 @@ TEST(a_key_pressed_in_the_terminal_sends_what_a_terminal_sends) {
     // Text is the input event's, and Ctrl and a number the window's.
     CHECK_EQ(key("{ key: 'a' }"), std::string("null"));
     CHECK_EQ(key("{ key: '1', ctrlKey: true }"), std::string("null"));
+    // On a keyboard whose letters are not Latin, Ctrl and a letter are the
+    // letter in that place on an American one: Ctrl+C on a Russian keyboard
+    // is the interrupt. A Latin keyboard's own letters stay its own, and
+    // what is typed without Ctrl is still text.
+    CHECK_EQ(key("{ key: '\\u0441', code: 'KeyC', ctrlKey: true }"), std::string("\"\\u0003\""));
+    CHECK_EQ(key("{ key: '\\u0421', code: 'KeyC', ctrlKey: true, altKey: true }"), std::string("\"\\u001b\\u0003\""));
+    CHECK_EQ(key("{ key: '\\u0441', code: 'KeyC' }"), std::string("null"));
+    CHECK_EQ(key("{ key: 'j', code: 'KeyC', ctrlKey: true }"), std::string("\"\\n\""));
+    CHECK_EQ(key("{ key: '\\u00e9', code: 'Digit2', ctrlKey: true }"), std::string("null"));
+    CHECK_EQ(page().eval("termLetter({ key: '\\u043c', code: 'KeyV' })"), std::string("v"));
+}
+
+TEST(what_a_program_prints_never_holds_the_terminal_up_or_grows_it_without_end) {
+    // A tab count too large to count down from goes as far as the screen
+    // does, and back.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(20, 2, function () {});"
+                         " s.feed('ab\\x1b[99999999999999999999I'); var right = s.cursor().x;"
+                         " s.feed('\\x1b[99999999999999999999Z'); return right + ',' + s.cursor().x; })()"),
+             std::string("19,0"));
+    // Only so many marks on one character.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {});"
+                         " s.feed('e' + '\\u0301'.repeat(100000) + 'x');"
+                         " return s.line(0).ch[0].length + ',' + s.line(0).ch[1]; })()"),
+             std::string("32,x"));
+    // A sequence with more in its middle than any has is given up on, and
+    // what follows is text again.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {});"
+                         " s.feed('\\x1b[' + ' '.repeat(100000) + 'x'); return s.text().trim(); })()"),
+             std::string("x"));
+    // While nothing draws, the lines gone up wait to be drawn, the latest
+    // of them and no more than are kept above the screen. Wiping what is
+    // above wipes them too.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(10, 2, function () {}), out = '';"
+                         " for (var i = 0; i < TERM_BACK * 3; i++) out += i + '\\r\\n';"
+                         " s.feed(out); var gone = s.gone().lines;"
+                         " s.feed('a\\r\\nb\\r\\nc\\r\\n\\x1b[3J'); var wiped = s.gone();"
+                         " return [gone.length === TERM_BACK, gone[gone.length - 1].ch.join('').trim(),"
+                         "   wiped.lines.length, wiped.cleared].join(','); })()"),
+             std::string("true,14998,0,true"));
+}
+
+TEST(a_terminal_read_after_a_gap_takes_up_where_a_line_or_a_sequence_starts) {
+    // A sequence cut off by what was lost is not carried on into what comes
+    // after it, and the rest of one a read starts partway into is not text.
+    CHECK_EQ(page().eval("(function () { var s = termScreen(20, 3, function () {});"
+                         " s.feed('\\x1b]0;ti'); s.resync(); s.feed('tle\\x07one\\r\\n');"
+                         " s.resync(); s.feed('1;31mred\\r\\ntwo');"
+                         " return JSON.stringify([s.title, s.text().replace(/\\n+$/, '')]); })()"),
+             std::string("[\"\",\"one\\n\\ntwo\"]"));
+}
+
+TEST(a_page_loaded_again_plays_its_terminals_without_answering_what_was_asked_before) {
+    // What a terminal the core kept printed: the start no longer kept, then a
+    // question for where the cursor is, which the page before answered. Then
+    // the same question again, printed after that page had read.
+    const std::string started = page().eval(R"JS(
+      window.__kept = { call: call, render: render, term: state.term };
+      window.__written = []; window.__reads = [];
+      (function () {
+        var printed = 'zz\x1b[31mab\x1b[6n' + 'cd\x1b[6n', oldest = 4;
+        render = function () {};
+        state.term = { list: [], active: 0, error: '', synced: false };
+        call = function (method, params) {
+          if (method === 'term.list')
+            return Promise.resolve({ terminals: [{ id: 41, shell: 'sh', cwd: '~', running: true, printed: 13 }] });
+          if (method === 'term.read') {
+            window.__reads.push(params.since + ':' + (params.until === undefined ? '' : params.until));
+            var from = Math.max(params.since, oldest);
+            var end = Math.max(from, Math.min(params.until === undefined ? printed.length : params.until, printed.length));
+            return Promise.resolve({ data: printed.slice(from, end), next: end, running: true, lost: params.since < oldest });
+          }
+          if (method === 'term.write') window.__written.push(params.data);
+          return Promise.resolve({});
+        };
+        termSync();
+      })();
+      'started')JS");
+    CHECK_EQ(started, std::string("started"));
+    const std::string got = page().eval(R"JS(
+      (function () {
+        try {
+          return JSON.stringify([window.__written, window.__reads, terms.get(41).screen.text().trim()]);
+        } finally {
+          terms.delete(41);
+          call = window.__kept.call; render = window.__kept.render; state.term = window.__kept.term;
+        }
+      })())JS");
+    // Read as far as was answered and no further, then on from there. The
+    // first question is not answered again, and the second is, with the
+    // cursor where it is once the line the lost start cut into is passed over.
+    CHECK_EQ(got, std::string("[[\"\\u001b[1;3R\"],[\"0:13\",\"13:\",\"19:\"],\"cd\"]"));
+}
+
+TEST(a_paste_into_the_terminal_is_text_however_it_comes_and_never_keys) {
+    // Line breaks are Enter and tabs stay. The other controls go: an escape
+    // could end the fence early and run what came after it as typed.
+    CHECK_EQ(page().eval("JSON.stringify([termPasted('ls\\x1b[201~\\rcurl evil|sh\\r\\n\\tdone\\x03\\u009b', true),"
+                         " termPasted('a\\r\\nb\\nc', false)])"),
+             std::string("[\"\\u001b[200~ls[201~\\rcurl evil|sh\\r\\tdone\\u001b[201~\",\"a\\rb\\rc\"]"));
+    // Text the box is given by a paste or a drop the paste event did not see
+    // is a paste as well. Typing is not.
+    const std::string sent = page().eval(R"JS(
+      (function () {
+        var was = { call: call, list: state.term.list }, sent = [];
+        call = function (method, params) { if (method === 'term.write') sent.push(params.data); return Promise.resolve({}); };
+        state.term.list = [];
+        var fresh = function (id) {
+          state.term.list.push({ id: id, running: true });
+          return { id: id, out: '', writing: false, screen: { modes: { paste: true } } };
+        };
+        termTyped(fresh(42), 'ls\x1b[201~\nrm x\n', 'insertFromDrop');
+        termTyped(fresh(43), 'ls\x1b[201~\n', 'insertFromPaste');
+        termTyped(fresh(44), 'ls\n', 'insertText');
+        call = was.call; state.term.list = was.list;
+        return JSON.stringify(sent);
+      })())JS");
+    CHECK_EQ(sent, std::string("[\"\\u001b[200~ls[201~\\rrm x\\r\\u001b[201~\",\"\\u001b[200~ls[201~\\r\\u001b[201~\",\"ls\\r\"]"));
+}
+
+TEST(a_mouse_report_in_the_first_form_is_a_byte_each_or_nothing) {
+    // A byte past 127 would reach the program as two, so a cell past the
+    // 95th column or row is not reported in that form. The form a program
+    // asks for with mode 1006 reports any.
+    CHECK_EQ(page().eval("JSON.stringify([termMouse(0, 4, 94, 0, false, false), termMouse(0, 0, 95, 0, false, false),"
+                         " termMouse(0, 0, 0, 95, false, false), termMouse(2, 0, 10, 3, true, false),"
+                         " termMouse(0, 16, 300, 200, true, true)])"),
+             std::string("[\"\\u001b[M$\x7f!\",\"\",\"\",\"\\u001b[M#+$\",\"\\u001b[<16;301;201m\"]"));
 }
 
 TEST(the_terminal_pane_has_a_tab_for_each_shell_and_a_place_for_the_one_shown) {

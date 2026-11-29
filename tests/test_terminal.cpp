@@ -122,6 +122,105 @@ TEST(a_terminal_whose_shell_ends_says_how_and_takes_no_more) {
     CHECK(terminal::close(id));
 }
 
+TEST(a_terminal_says_how_much_it_has_printed_and_is_read_up_to_a_point) {
+    // A page loaded again plays what a terminal printed up to where the page
+    // before it had read, and no further: what was asked there was answered
+    // there, and what comes after is asked of the new one.
+    const TempDir temp;
+    std::string   error;
+    const int     id = terminal::open(plain_shell(temp.path()), error);
+    CHECK(id > 0);
+    if (id == 0) {
+        return;
+    }
+#if defined(_WIN32)
+    CHECK(terminal::write(id, "echo made\r"));
+    CHECK(read_until(id, "made").find("made") != std::string::npos);
+#else
+    CHECK(terminal::write(id, "printf 'x\\303\\251y\\n'\r"));
+    CHECK(read_until(id, "x\xc3\xa9y").find("x\xc3\xa9y") != std::string::npos);
+#endif
+    std::uint64_t printed = 0;
+    for (const terminal::Info& one : terminal::list()) {
+        if (one.id == id) {
+            printed = one.printed;
+        }
+    }
+    const std::optional<terminal::Output> all = terminal::read(id, 0, std::size_t{4} << 20);
+    CHECK(all.has_value());
+    if (!all) {
+        return;
+    }
+    CHECK(printed > 0 && printed <= all->next);
+#if !defined(_WIN32)
+    // Up to a point and no further, and short of it when the point is inside
+    // a character. Nothing is lost yet, so a place in the text is a count of
+    // bytes.
+    const std::size_t at = all->data.find("x\xc3\xa9y");
+    CHECK(at != std::string::npos);
+    const std::optional<terminal::Output> short_of = terminal::read(id, 0, terminal::kMostRead, at + 2);
+    CHECK(short_of && short_of->data == all->data.substr(0, at + 1) && short_of->next == at + 1);
+    const std::optional<terminal::Output> on = terminal::read(id, at + 1, terminal::kMostRead, at + 3);
+    CHECK(on && on->data == "\xc3\xa9" && on->next == at + 3);
+    const std::optional<terminal::Output> none = terminal::read(id, at + 3, terminal::kMostRead, at + 3);
+    CHECK(none && none->data.empty() && none->next == at + 3);
+#endif
+    // The page asks the same of the surface.
+    struct Host : api::Host {
+        std::filesystem::path root;
+        std::filesystem::path project_root() const override { return root; }
+    } host;
+    host.root = temp.path();
+    api::Surface surface(host);
+    const auto ask = [&surface](const nlohmann::json& request) {
+        return nlohmann::json::parse(surface.handle(request.dump()));
+    };
+    bool                 listed  = false;
+    const nlohmann::json listing = ask({{"id", 1}, {"method", "term.list"}});
+    for (const nlohmann::json& one : listing["result"]["terminals"]) {
+        if (one.value("id", 0) == id) {
+            listed = true;
+            CHECK(one.value("printed", std::uint64_t{0}) >= printed);
+        }
+    }
+    CHECK(listed);
+    const nlohmann::json first =
+        ask({{"id", 1}, {"method", "term.read"}, {"params", {{"id", id}, {"since", 0}, {"until", 2}}}});
+    CHECK_EQ(first["result"].value("next", std::uint64_t{0}), std::uint64_t{2});
+    CHECK_EQ(first["result"].value("data", std::string()), all->data.substr(0, 2));
+    CHECK(terminal::close(id));
+}
+
+TEST(a_terminal_opening_takes_turns_with_a_program_being_started) {
+#if !defined(_WIN32)
+    // A program started on another thread as a terminal opens inherits none
+    // of what the terminal holds: one holding its master open would keep it
+    // from ever hanging up. The two take turns, as programs being started do,
+    // since a Mac can make a descriptor close-on-exec only once it is made.
+    const TempDir                temp;
+    std::atomic<int>             opened{-1};
+    std::unique_lock<std::mutex> held(util::spawn_lock());
+    std::thread opener([&temp, &opened] {
+        std::string error;
+        opened.store(terminal::open(plain_shell(temp.path()), error));
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK_EQ(opened.load(), -1);
+    held.unlock();
+    opener.join();
+    CHECK(opened.load() > 0);
+#  if defined(__linux__)
+    // And a program started while it is open has nothing of it.
+    const util::Ran ran = util::run({"/bin/sh", "-c", "for f in /proc/$$/fd/*; do readlink \"$f\"; done"}, {}, {}, 10);
+    CHECK(ran.output.find("pipe:") != std::string::npos);   // its own output, so the list was read
+    CHECK(ran.output.find("ptmx") == std::string::npos);
+#  endif
+    if (opened.load() > 0) {
+        CHECK(terminal::close(opened.load()));
+    }
+#endif
+}
+
 TEST(what_a_terminal_printed_is_read_on_from_where_the_reader_is_and_never_through_a_character) {
     const TempDir temp;
     std::string   error;
@@ -150,6 +249,34 @@ TEST(what_a_terminal_printed_is_read_on_from_where_the_reader_is_and_never_throu
 #endif
     terminal::close_all();
     CHECK(!terminal::read(id, 0).has_value());
+}
+
+TEST(a_terminal_opened_once_every_one_has_been_ended_is_ended_too) {
+    // The window closes and every terminal is ended, and one a worker was
+    // still opening then is ended as soon as it has started, rather than kept
+    // where nothing would end it. None opens in this process after that, so
+    // this case and the one before it are the last to open one.
+    terminal::close_all();
+    const TempDir     temp;
+    terminal::Options options = plain_shell(temp.path());
+#if !defined(_WIN32)
+    options.command = {"/bin/sh", "-c", "while :; do echo beat >> beats; sleep 0.05; done"};
+#endif
+    std::string error;
+    CHECK_EQ(terminal::open(options, error), 0);
+    CHECK_EQ(error, std::string("Crucible is closing"));
+    CHECK(terminal::list().empty());
+#if !defined(_WIN32)
+    // Gone, and nothing it ran goes on.
+    const auto beats = [&temp] {
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(temp.path() / "beats", ec);
+        return ec ? std::uintmax_t{0} : size;
+    };
+    const std::uintmax_t before = beats();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK_EQ(beats(), before);
+#endif
 }
 
 TEST(a_build_saved_as_one_archive_is_one_every_archive_program_reads) {

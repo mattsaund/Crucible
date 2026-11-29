@@ -944,10 +944,12 @@ Reply term_resize(const json& params, const Scene&) {
     return good();
 }
 
-/// What it has printed from `since`, and where to read on from.
+/// What it has printed from `since`, up to `until` when that is given, and
+/// where to read on from.
 Reply term_read(const json& params, const Scene&) {
     const std::optional<tools::terminal::Output> out =
-        tools::terminal::read(params.value("id", 0), params.value("since", std::uint64_t{0}));
+        tools::terminal::read(params.value("id", 0), params.value("since", std::uint64_t{0}),
+                              tools::terminal::kMostRead, params.value("until", std::uint64_t{UINT64_MAX}));
     if (!out) {
         return bad("there is no such terminal");
     }
@@ -971,7 +973,8 @@ Reply term_close(const json& params, const Scene&) {
 Reply term_list(const json&, const Scene&) {
     json out = json::array();
     for (const tools::terminal::Info& one : tools::terminal::list()) {
-        json each{{"id", one.id}, {"shell", one.shell}, {"cwd", format::short_path(one.cwd)}, {"running", one.running}};
+        json each{{"id", one.id}, {"shell", one.shell}, {"cwd", format::short_path(one.cwd)}, {"running", one.running},
+                  {"printed", one.printed}};
         if (!one.running) {
             each["status"] = one.status;
         }
