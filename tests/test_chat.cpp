@@ -207,16 +207,20 @@ private:
 ///
 /// Two seats, Programming and Writing, each on a model of its own name so a
 /// request says which was asked. `adjust` changes the settings before the
-/// engine starts.
+/// engine starts. `runtimes`, for a case that loads a model on this machine,
+/// are the runtimes of whoever runs it, brought into the rig's data folder.
 class Rig {
 public:
     explicit Rig(const json& script, const std::function<void(Config&)>& adjust = {},
-                 bool with_project = true) {
+                 bool with_project = true, const std::filesystem::path& runtimes = {}) {
         const std::string python = test_python();
         if (python.empty()) {
             return;
         }
-        home_     = std::make_unique<ScopedDataHome>(dir_.path() / "data");
+        home_ = std::make_unique<ScopedDataHome>(dir_.path() / "data");
+        if (!runtimes.empty() && !bring_runtimes(runtimes)) {
+            return;
+        }
         chosen_   = std::make_unique<ScopedPython>(python);
         provider_ = std::make_unique<ScriptedServer>(dir_.path(), script, python);
         if (!provider_->ok()) {
@@ -317,10 +321,24 @@ public:
         return doing_;
     }
 
+    /// How many times the engine has woken the rig.
+    std::size_t wakes() const {
+        const std::lock_guard<std::mutex> lock(seen_mutex_);
+        return wakes_;
+    }
+
+    /// Whether a wake ever found a turn over and something still said
+    /// beside it as being done.
+    bool lingered() const {
+        const std::lock_guard<std::mutex> lock(seen_mutex_);
+        return lingered_;
+    }
+
 private:
     void woken() {
         const Snapshot now = state_.snapshot();
         const std::lock_guard<std::mutex> lock(seen_mutex_);
+        ++wakes_;
         if (seen_.empty() || seen_.back() != now.status) {
             seen_.push_back(now.status);
         }
@@ -328,6 +346,7 @@ private:
         if (doing_.empty() || doing_.back() != doing) {
             doing_.push_back(doing);
         }
+        lingered_ = lingered_ || (now.activity && !now.turns.empty() && !now.turns.back().streaming);
     }
 
     TempDir                         dir_;
@@ -339,6 +358,8 @@ private:
     mutable std::mutex              seen_mutex_;
     std::vector<std::string>        seen_;
     std::vector<std::string>        doing_;
+    std::size_t                     wakes_    = 0;
+    bool                            lingered_ = false;
     std::unique_ptr<Engine>         engine_;
 };
 
@@ -402,6 +423,86 @@ bool in_order(const std::vector<std::string>& seen, const std::vector<std::strin
         }
     }
     return at == wanted.size();
+}
+
+/// The small GGUF CRUCIBLE_TEST_MODEL names, whole, or empty. The cases that
+/// load a model on this machine run only where one is named.
+std::filesystem::path test_model() {
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    return named == nullptr || *named == '\0' ? std::filesystem::path() : std::filesystem::absolute(named);
+}
+
+/// Whether `done` comes true within `seconds`, looked at every few
+/// milliseconds.
+bool eventually(const std::function<bool()>& done, double seconds) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() > until) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return true;
+}
+
+/// Whether a delegator is in memory, as the right-hand panel lists it.
+bool delegating(const Snapshot& now) {
+    return std::any_of(now.local_models.begin(), now.local_models.end(),
+                       [](const LocalModel& model) { return model.delegator; });
+}
+
+/// Whether a model is in memory for `seat`, as the panel lists it.
+bool held_for(const Snapshot& now, const std::string& seat) {
+    return std::any_of(now.local_models.begin(), now.local_models.end(),
+                       [&seat](const LocalModel& model) { return !model.delegator && model.seat == seat; });
+}
+
+/// Settings for a seat with a model on this machine, `file`, with a context
+/// that holds the tools' instructions and a prompt beside them.
+void local_seat(Config& config, const std::string& seat, const std::filesystem::path& file) {
+    ModelParams& params = config.experts[seat];
+    params.model        = file.string();
+    params.provider.clear();
+    params.n_ctx      = 8192;
+    params.max_tokens = 16;
+}
+
+/// `file` under another name in `dir`, which a second seat loads as a model
+/// of its own. A hard link, or a copy where the two folders are on different
+/// disks, and not a symbolic link, which a seat's path is resolved through.
+std::filesystem::path another_name_for(const std::filesystem::path& file, const std::filesystem::path& dir) {
+    const std::filesystem::path named = dir / ("other-" + file.filename().string());
+    std::error_code ec;
+    std::filesystem::create_hard_link(file, named, ec);
+    if (ec) {
+        std::filesystem::copy_file(file, named, ec);
+    }
+    return named;
+}
+
+/// Whether the box's load for `seat` is over, in memory for it or failed.
+bool loaded_for(const Snapshot& now, const std::string& seat) {
+    return now.mood == Mood::Error || (now.resident == ExpertId(seat) && now.mood == Mood::Idle);
+}
+
+/// Settings with one seat, Writing, on a provider nobody is listening for,
+/// for an engine that is never to reach it.
+Config writing_on_a_provider() {
+    Config             config;
+    crucible::Provider nowhere;
+    nowhere.id       = "scripted";
+    nowhere.kind     = "openai";
+    nowhere.base_url = "http://127.0.0.1:9/v1";
+    config.providers.push_back(nowhere);
+    Expert writing;
+    writing.name  = "Writing";
+    writing.blurb = "Writing, all of it";
+    std::string error;
+    config.roster.add(writing, error);
+    config.experts["writing"].model    = "writing-model";
+    config.experts["writing"].provider = "scripted";
+    config.resolve_models();
+    return config;
 }
 
 }  // namespace
@@ -1355,6 +1456,87 @@ TEST(a_turn_says_what_it_is_doing_from_the_moment_it_is_sent) {
     CHECK(!rig.snapshot().activity.has_value());
 }
 
+TEST(what_a_round_was_doing_goes_with_the_round_and_nothing_outlives_the_turn) {
+    // A round that only thought is asked again to say something. Its
+    // "Thinking" was said into the next round's wait, since nothing took it
+    // back when the round was over.
+    Rig rig(script({json{{"reasoning", "Let me think about it."}}, reply("Paris.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("What is the capital of France?");
+    CHECK_EQ(turn.reply, std::string("Paris."));
+    const std::vector<std::string> doing   = rig.doings();
+    const auto                     thought = std::find(doing.begin(), doing.end(), "think: Thinking");
+    CHECK(thought != doing.end());
+    CHECK(thought != doing.end() && thought + 1 != doing.end() && (thought + 1)->empty());
+    CHECK(in_order(doing, {"think: Thinking", "", "read: Waiting", ""}));
+    CHECK(!rig.lingered());
+}
+
+TEST(a_check_said_past_its_round_is_over_with_the_turn) {
+    // The check before a prompt that asked for work ends is a round nobody
+    // sees, and what it says stays past it, as the next step being chosen
+    // does. The turn ending on it took nothing back, and a finished turn was
+    // still "Checking the work".
+    Rig rig(script({reply("WRITE: out.txt\n```\nhello\n```"), reply("Written."), reply("DONE")}),
+            [](Config& config) { config.tools.auto_edits = true; });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("Write hello to out.txt.");
+    CHECK(!turn.failed);
+    CHECK_EQ(read_file(rig.project() / "out.txt"), std::string("hello\n"));
+    CHECK(in_order(rig.doings(), {"write: Saving", "", "check: Checking the work", ""}));
+    CHECK(!rig.lingered());
+}
+
+TEST(a_prompt_sent_to_one_expert_with_no_python_to_answer_it_leaves_the_seat_dark) {
+    // Crucible's Python is not there, so nothing answers. The seat the prompt
+    // was sent to is lit at once, and it stayed lit until the next prompt,
+    // since the turn failed without letting go of it.
+    TempDir              dir;
+    const ScopedDataHome home(dir.path() / "data");
+    const ScopedPython   none("");
+    const Config         config = writing_on_a_provider();
+    AppState             state;
+    Engine               engine(config, state, {});
+    std::filesystem::create_directories(dir.path() / "project");
+    engine.set_project(dir.path() / "project");
+    engine.start();
+    engine.submit("Who is this?", ExpertId("writing"));
+    CHECK(eventually([&] {
+        const Snapshot now = state.snapshot();
+        return !now.turns.empty() && !now.turns.back().streaming && !engine.is_busy();
+    }, 20.0));
+    const Snapshot after = state.snapshot();
+    CHECK(!after.turns.empty() && after.turns.back().failed);
+    CHECK(!after.turns.empty() && has(after.turns.back().reply, "Python"));
+    CHECK(!after.linked.has_value());
+    CHECK(seat_of(after, "writing").phase == SeatPhase::Dormant);
+    engine.stop();
+}
+
+TEST(an_expert_picked_as_the_engine_starts_waits_for_the_host_its_models_live_in) {
+    // The page says which expert the box is set to the moment it opens,
+    // which can be before the engine's worker has made the host its models
+    // live in. The choice was acted on at once, and read a host that was not
+    // there yet. A race, so asked for thirty times over.
+    TempDir              dir;
+    const ScopedDataHome home(dir.path() / "data");
+    const Config         config = writing_on_a_provider();
+    for (int round = 0; round < 30; ++round) {
+        AppState state;
+        Engine   engine(config, state, {});
+        engine.start();
+        engine.choose(ExpertId("writing"), true);
+        CHECK(eventually([&state] { return state.snapshot().roster->find("writing").has_value(); }, 10.0));
+        engine.stop();
+    }
+}
+
 TEST(an_mlx_delegator_routes_the_turn_from_a_helper_of_its_own) {
     // The delegator is an MLX folder. Its helper is started for the first
     // prompt and asked to format and score as a GGUF delegator is, and its
@@ -1466,4 +1648,189 @@ TEST(a_conversation_too_long_for_the_context_is_trimmed_or_refused_as_set) {
         CHECK_EQ(rig.snapshot().status, std::string("context full"));
         CHECK(rig.requests().empty());
     }
+}
+
+// ---------------------------------------------------------------------------
+// The box's expert, loaded at once, and what stays beside it
+
+TEST(an_expert_picked_in_the_box_is_loaded_once_and_its_first_prompt_waits_for_no_load) {
+    // Only where a model is named. The box loads the expert it is set to at
+    // once, and asks for the room a turn with the tools is given, as the
+    // turn asks, so the first prompt is answered by that copy. It asked for
+    // less, and the turn read the whole file again with nothing said about
+    // it, no ring, no "swapping in" and no time to it.
+    const std::filesystem::path model = test_model();
+    if (model.empty()) {
+        return;
+    }
+    Rig rig(script({}),
+            [&model](Config& config) {
+                local_seat(config, "programming", model);
+                config.tools.actions = 1;
+            },
+            true, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "programming"); }, 60.0));
+    if (rig.snapshot().mood == Mood::Error) {
+        harness::report_failure(__FILE__, __LINE__, "the box's load failed: " + rig.snapshot().status);
+        return;
+    }
+    const std::size_t before = rig.statuses().size();
+    const Turn        turn   = rig.ask("What is two plus two?", ExpertId("programming"));
+    CHECK(!turn.failed);
+    if (turn.failed) {
+        std::printf("      %s\n", turn.reply.c_str());
+    }
+    CHECK_EQ(turn.load_ms, 0L);
+    const std::vector<std::string> said = rig.statuses();
+    for (std::size_t at = before; at < said.size(); ++at) {
+        CHECK(!has(said[at], "swapping in"));
+    }
+    CHECK(held_for(rig.snapshot(), "programming"));
+}
+
+TEST(a_delegator_coming_back_after_a_prompt_is_stopped_by_an_expert_picked_meanwhile) {
+    // The delegator is an MLX folder whose helper takes seconds to be ready,
+    // as a large model takes to read. A prompt sent to one expert needs no
+    // delegator, and once it is answered the delegator is brought back for
+    // the next. An expert picked in the box meanwhile stops that, as it
+    // stops a load for an earlier choice. Nothing could, and the delegator
+    // held the cards the expert wanted until it had loaded.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Slow-MLX";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "model.safetensors", "weights");
+    write_file(folder / "scripted.json", json{{"start_pause", 8.0}}.dump());
+    const ScopedMlxStandIn stand_in;
+    Rig rig(script({reply("Writing here.")}), [&folder](Config& config) { config.router.model = folder.string(); });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    (void)rig.ask("Who is this?", ExpertId("writing"));
+    // On its way back, its helper started and not ready yet.
+    CHECK(eventually([&rig] { return rig.snapshot().delegator_unmeasured; }, 10.0));
+    const auto picked = std::chrono::steady_clock::now();
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually([&rig] { return !rig.snapshot().delegator_unmeasured; }, 20.0));
+    CHECK(std::chrono::steady_clock::now() - picked < std::chrono::seconds(4));
+    CHECK(!delegating(rig.snapshot()));
+}
+
+TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
+    // Only where a model is named. An expert picked in the box lets go of
+    // every model nobody is using but its own, and the one the API server
+    // answers with. The next request is for that, and it goes only for room.
+    const std::filesystem::path model = test_model();
+    if (model.empty()) {
+        return;
+    }
+    TempDir                     models;
+    const std::filesystem::path other = another_name_for(model, models.path());
+    Rig rig(script({}),
+            [&](Config& config) {
+                local_seat(config, "programming", model);
+                local_seat(config, "writing", other);
+                config.server.enabled = true;
+                config.server.port    = 0;
+                config.server.model   = model.string();
+            },
+            true, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // In memory for Programming, whose file the server answers with.
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "programming"); }, 60.0));
+    CHECK(held_for(rig.snapshot(), "programming"));
+    // Writing picked, and loaded beside it.
+    rig.engine().choose(ExpertId("writing"), true);
+    CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "writing"); }, 60.0));
+    CHECK(held_for(rig.snapshot(), "writing"));
+    CHECK(held_for(rig.snapshot(), "programming"));
+}
+
+TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
+    // Only where a model is named. With nothing named for it, the API server
+    // answers with the delegator, which an expert picked in the box let go,
+    // and again after every prompt. It stays now unless the expert needs its
+    // room, as for a prompt to that expert.
+    const std::filesystem::path model = test_model();
+    if (model.empty()) {
+        return;
+    }
+    TempDir                     models;
+    const std::filesystem::path other = another_name_for(model, models.path());
+    Rig rig(script({reply("Programming here.")}),
+            [&](Config& config) {
+                config.router.model = model.string();
+                config.router.n_ctx = 1024;
+                local_seat(config, "writing", other);
+                config.server.enabled = true;
+                config.server.port    = 0;
+                config.server.model.clear();
+            },
+            true, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // The delegator in memory, as the box set back to it brings it.
+    rig.engine().choose(std::nullopt, true);
+    CHECK(eventually([&rig] { return delegating(rig.snapshot()); }, 60.0));
+    // Writing picked, and loaded beside it.
+    rig.engine().choose(ExpertId("writing"), true);
+    CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "writing"); }, 60.0));
+    CHECK(held_for(rig.snapshot(), "writing"));
+    CHECK(delegating(rig.snapshot()));
+    // And after a prompt, which lets go of a delegator nobody answers with.
+    const Turn turn = rig.ask("Who is this?", ExpertId("programming"));
+    CHECK_EQ(turn.reply, std::string("Programming here."));
+    CHECK(!eventually([&rig] { return !delegating(rig.snapshot()); }, 1.5));
+}
+
+TEST(an_expert_whose_file_is_gone_picked_in_the_box_lets_go_of_nothing_and_reads_as_missing) {
+    // Writing's file is not there. Picked in the box, it has nothing to load,
+    // so nothing goes for it and the delegator stays. Everything went first
+    // once, and only then did the load find the file gone, and leave the seat
+    // drawn as though it were there. A prompt sent to it fails, and leaves it
+    // drawn as missing.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Tiny-MLX";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "model.safetensors", "weights");
+    write_file(folder / "scripted.json",
+               json{{"scores", {{"Programming", -0.1}, {"Answer", -0.1}}}, {"otherwise", -6.0}}.dump());
+    const ScopedMlxStandIn      stand_in;
+    const std::filesystem::path gone = models.path() / "gone.gguf";
+    Rig rig(script({reply("A loop repeats a block.")}), [&](Config& config) {
+        config.router.model             = folder.string();
+        config.experts["writing"].model = gone.string();
+        config.experts["writing"].provider.clear();
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // Drawn as missing from the start, once the engine has read the seats.
+    CHECK(eventually([&rig] { return seat_of(rig.snapshot(), "writing").phase == SeatPhase::Missing; }, 10.0));
+    // The delegator in memory, from routing a prompt.
+    const Turn routed = rig.ask("How do I write a python loop?");
+    CHECK(routed.route && routed.route->expert == "programming");
+    CHECK(delegating(rig.snapshot()));
+    // Picked, with nothing to load, and so nothing let go for it.
+    rig.engine().choose(ExpertId("writing"), true);
+    CHECK(eventually([&rig] { return has(rig.snapshot().status, "did not load"); }, 10.0));
+    CHECK(has(rig.snapshot().status, "Writing did not load: model file not found"));
+    CHECK(delegating(rig.snapshot()));
+    CHECK(seat_of(rig.snapshot(), "writing").phase == SeatPhase::Missing);
+    // Sent to it, the prompt fails, and the seat still reads as missing.
+    const Turn sent = rig.ask("Who is this?", ExpertId("writing"));
+    CHECK(sent.failed);
+    CHECK(seat_of(rig.snapshot(), "writing").phase == SeatPhase::Missing);
 }

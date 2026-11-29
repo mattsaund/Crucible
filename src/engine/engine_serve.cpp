@@ -74,6 +74,20 @@ std::string Engine::served_file(const Config& config) {
     return resolve_model_ref(config.resolved_models_dir(), config.server.model).string();
 }
 
+bool Engine::serves_delegator(const Config& config) {
+    // An MLX delegator is answered with as any MLX model from the folder is,
+    // by MLX's own server (see serve_request), and so it is kept_for_server's.
+    return config.server.enabled && config.server.provider.empty() && config.server.model.empty()
+        && !config.router.model.empty() && !mlx::is_model_dir(config.router.path);
+}
+
+std::string Engine::kept_for_server(const Config& config) {
+    if (!config.server.enabled || serves_delegator(config)) {
+        return {};
+    }
+    return served_file(config);
+}
+
 std::string Engine::served_id(const Config& config) {
     if (!config.server.provider.empty()) {
         return config.server.model;

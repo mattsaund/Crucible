@@ -1824,25 +1824,6 @@ std::filesystem::path test_model() {
     return std::filesystem::absolute(named);
 }
 
-/// `runtimes`, the runtimes of whoever runs this, brought into the data
-/// folder a case has made its own: linked, or copied where this user cannot
-/// make a link, as on a Windows without developer mode. False, and said, when
-/// neither can be done.
-bool bring_runtimes(const std::filesystem::path& runtimes) {
-    std::error_code ec;
-    std::filesystem::create_directories(paths::data_dir(), ec);
-    std::filesystem::create_directory_symlink(runtimes, paths::runtimes_dir(), ec);
-    if (ec) {
-        ec.clear();
-        std::filesystem::copy(runtimes, paths::runtimes_dir(), std::filesystem::copy_options::recursive, ec);
-    }
-    if (ec) {
-        std::printf("      skipped: the runtimes could not be brought in (%s)\n", ec.message().c_str());
-        return false;
-    }
-    return true;
-}
-
 /// What a request to a real model came to: its status, and its body as an
 /// object, empty when it was not one. A request that failed is a failed
 /// check where one is expected to work, said with what came back, and the

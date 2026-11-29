@@ -11,15 +11,17 @@ real one when CRUCIBLE_MLX_DELEGATOR names it.
 The folder is a fake MLX model, and its scripted.json says how this behaves.
 
     {"fail": "...", "takes_effort": false, "scores": {"Writing": -0.1},
-     "otherwise": -5.0, "pause": 0.0, "die_on": "score", "written": "..."}
+     "otherwise": -5.0, "pause": 0.0, "die_on": "score", "written": "...",
+     "start_pause": 0.0}
 
 `fail` says the model could not be read and ends it. `scores` is what a
 label scores, and `otherwise` what any other does. An empty label has no
 score, as the real one's has none. `pause` is how long the first score
 takes, for a test that gives up on one. `die_on` names a method it ends
-without answering. `written` is what generate writes. Every request is
-added to requests.jsonl in the folder, so a test can read back what the
-core asked.
+without answering. `written` is what generate writes. `start_pause` is how
+long it takes to say it is ready, as a large model takes to read, for a test
+that stops a load. Every request is added to requests.jsonl in the folder,
+so a test can read back what the core asked.
 """
 
 import json
@@ -38,6 +40,8 @@ def main():
     if script.get("fail"):
         print(json.dumps({"error": script["fail"]}), flush=True)
         return 1
+    if script.get("start_pause"):
+        time.sleep(float(script["start_pause"]))
     print(json.dumps({"ready": True, "takes_effort": bool(script.get("takes_effort"))}), flush=True)
 
     paused = False

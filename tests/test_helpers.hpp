@@ -8,6 +8,7 @@
 // anonymous namespace. This header is for what genuinely crosses them.
 #pragma once
 
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -115,6 +116,25 @@ private:
     std::string previous_;
     bool        had_ = false;
 };
+
+/// `runtimes`, the runtimes of whoever runs this, brought into the data
+/// folder a case has made its own (see ScopedDataHome): linked, or copied
+/// where this user cannot make a link, as on a Windows without developer
+/// mode. False, and said, when neither can be done.
+inline bool bring_runtimes(const std::filesystem::path& runtimes) {
+    std::error_code ec;
+    std::filesystem::create_directories(paths::data_dir(), ec);
+    std::filesystem::create_directory_symlink(runtimes, paths::runtimes_dir(), ec);
+    if (ec) {
+        ec.clear();
+        std::filesystem::copy(runtimes, paths::runtimes_dir(), std::filesystem::copy_options::recursive, ec);
+    }
+    if (ec) {
+        std::printf("      skipped: the runtimes could not be brought in (%s)\n", ec.message().c_str());
+        return false;
+    }
+    return true;
+}
 
 class TempDir {
 public:

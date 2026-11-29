@@ -249,9 +249,13 @@ struct Activity {
     std::uint32_t lines = 0;
 
     /// The last of what is being written or printed: a file's text as the
-    /// model writes it, a command's output as it prints it. A few thousand
-    /// bytes at most, and always whole UTF-8.
+    /// model writes it, a command's output as it prints it. kTail bytes at
+    /// most, and always whole UTF-8.
     std::string tail;
+
+    /// The most of `tail` kept, in bytes, about the last forty lines. It is
+    /// pushed to the page every frame it changes.
+    static constexpr std::size_t kTail = 4096;
 
     /// What `tail` is colored as: a file name, or "shell" for output.
     std::string language;
