@@ -91,6 +91,7 @@ struct Term {
     HANDLE      from    = nullptr;   ///< what the console prints
     HANDLE      stirred = nullptr;   ///< an event: something was typed, or it is closing
     std::thread reader;
+    std::atomic<bool> done_writing{false};   ///< the worker writes no more: there is nothing of its to let go
 #else
     int   master  = -1;
     pid_t pid     = -1;
@@ -152,6 +153,7 @@ struct Table {
     std::mutex                            mutex;
     std::map<int, std::shared_ptr<Term>>  terms;
     int                                   next = 1;
+    bool                                  closed = false;   ///< every one was ended: none is kept from then on
 };
 
 Table& table() {
@@ -164,14 +166,6 @@ std::shared_ptr<Term> find(int id) {
     const std::lock_guard<std::mutex> lock(all.mutex);
     const auto                        it = all.terms.find(id);
     return it == all.terms.end() ? nullptr : it->second;
-}
-
-int keep(const std::shared_ptr<Term>& term) {
-    Table&                            all = table();
-    const std::lock_guard<std::mutex> lock(all.mutex);
-    term->id                 = all.next++;
-    all.terms[term->id]      = term;
-    return term->id;
 }
 
 /// Where `size` bytes from `at` in `text` end on a whole character: earlier,
@@ -193,14 +187,37 @@ void finish(const std::shared_ptr<Term>& term) {
     term->closing.store(true);
     term->stir();
 #if defined(_WIN32)
-    // A write blocked on a shell that is not reading is let go.
+    // A write blocked on a shell that is not reading is let go, and again
+    // until the worker writes no more: a cancel reaches only a write already
+    // started, and the worker may have been about to start one.
     if (term->worker.joinable()) {
-        ::CancelSynchronousIo(static_cast<HANDLE>(term->worker.native_handle()));
+        const HANDLE worker = static_cast<HANDLE>(term->worker.native_handle());
+        do {
+            ::CancelSynchronousIo(worker);
+        } while (!term->done_writing.load() && ::WaitForSingleObject(worker, 20) == WAIT_TIMEOUT);
     }
 #endif
     if (term->worker.joinable()) {
         term->worker.join();
     }
+}
+
+/// Put it in the table: its id. Once every terminal has been ended, one still
+/// being opened then is ended as soon as it has started, rather than kept
+/// where nothing would ever end it: 0, and `error` says why.
+int keep(const std::shared_ptr<Term>& term, std::string& error) {
+    {
+        Table&                            all = table();
+        const std::lock_guard<std::mutex> lock(all.mutex);
+        if (!all.closed) {
+            term->id            = all.next++;
+            all.terms[term->id] = term;
+            return term->id;
+        }
+    }
+    finish(term);
+    error = "Crucible is closing";
+    return 0;
 }
 
 #if !defined(_WIN32)
@@ -383,7 +400,17 @@ int start(const std::shared_ptr<Term>& term, const Options& options, std::string
     term->shell = std::filesystem::path(program).filename().string();
     term->cwd   = options.cwd.string();
 
+    // Every descriptor made here is close-on-exec, so a program started on
+    // another thread meanwhile inherits none of them: one holding the master
+    // open would keep the terminal from ever hanging up. Linux flags each as
+    // it is made. A Mac can flag the master and the pipe only once they are,
+    // so these and the fork take turns with util::Subprocess's.
+    std::unique_lock<std::mutex> turn(util::spawn_lock());
+#if defined(__linux__)
+    const int master = ::posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+#else
     const int master = ::posix_openpt(O_RDWR | O_NOCTTY);
+#endif
     if (master < 0) {
         error = std::string("no pseudo-terminal: ") + std::strerror(errno);
         return 0;
@@ -407,13 +434,12 @@ int start(const std::shared_ptr<Term>& term, const Options& options, std::string
     // The shell's end, opened here and held across the fork, as openpty
     // does: a terminal whose other end nothing has opened yet reads as hung
     // up, and the worker would take the shell for gone before it started.
-    const int tty = ::open(slave.c_str(), O_RDWR | O_NOCTTY);
+    const int tty = ::open(slave.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (tty < 0) {
         error = std::string("no pseudo-terminal: ") + std::strerror(errno);
         ::close(master);
         return 0;
     }
-    ::fcntl(tty, F_SETFD, FD_CLOEXEC);
     winsize size{};
     size.ws_col = static_cast<unsigned short>(std::clamp(options.cols, 2, 1000));
     size.ws_row = static_cast<unsigned short>(std::clamp(options.rows, 1, 500));
@@ -428,7 +454,12 @@ int start(const std::shared_ptr<Term>& term, const Options& options, std::string
 #endif
 
     int wake[2] = {-1, -1};
-    if (::pipe(wake) != 0) {
+#if defined(__linux__)
+    const bool piped = ::pipe2(wake, O_CLOEXEC) == 0;
+#else
+    const bool piped = ::pipe(wake) == 0;
+#endif
+    if (!piped) {
         error = std::string("pipe: ") + std::strerror(errno);
         ::close(master);
         ::close(tty);
@@ -510,6 +541,7 @@ int start(const std::shared_ptr<Term>& term, const Options& options, std::string
         ::execve(program.c_str(), args.data(), envp.data());
         ::_exit(127);
     }
+    turn.unlock();
     ::close(tty);   // the shell has it now
     term->master  = master;
     term->pid     = pid;
@@ -518,7 +550,7 @@ int start(const std::shared_ptr<Term>& term, const Options& options, std::string
     // Running before it is in the table, so a close can never find one
     // whose thread has not started.
     term->worker = std::thread([term] { serve(term); });
-    return keep(term);
+    return keep(term, error);
 }
 
 bool resize_now(Term& term, int cols, int rows) {
@@ -642,6 +674,15 @@ void serve(const std::shared_ptr<Term>& term) {
             term->typed.erase(0, put);
         }
     }
+    term->done_writing.store(true);
+    // Whatever the shell started goes with it, and first: closing the console
+    // asks each program in it to go and waits while they take their time, and
+    // once the job is ended there is none left to ask.
+    if (term->job != nullptr) {
+        ::TerminateJobObject(term->job, 1);
+        ::CloseHandle(term->job);
+        term->job = nullptr;
+    }
     // Not under the lock: closing the console waits for the reader to have
     // read the last of it, and the reader takes the lock to keep it.
     void* console = nullptr;
@@ -653,15 +694,15 @@ void serve(const std::shared_ptr<Term>& term) {
     if (console != nullptr) {
         consoles().close(console);
     }
+    // Its end of the pipe went with the console, which ends the read. Should
+    // a read still wait, it is let go, and again until the reader has gone: a
+    // cancel reaches only a read already started, and it may be between two.
     if (term->reader.joinable()) {
-        ::CancelSynchronousIo(static_cast<HANDLE>(term->reader.native_handle()));
+        const HANDLE reader = static_cast<HANDLE>(term->reader.native_handle());
+        do {
+            ::CancelSynchronousIo(reader);
+        } while (::WaitForSingleObject(reader, 20) == WAIT_TIMEOUT);
         term->reader.join();
-    }
-    // Whatever the shell started goes with it.
-    if (term->job != nullptr) {
-        ::TerminateJobObject(term->job, 1);
-        ::CloseHandle(term->job);
-        term->job = nullptr;
     }
     if (code == 0 && term->closing.load()) {
         DWORD exit = 0;
@@ -796,7 +837,7 @@ int start(const std::shared_ptr<Term>& term, const Options& options, std::string
         }
     });
     term->worker = std::thread([term] { serve(term); });
-    return keep(term);
+    return keep(term, error);
 }
 
 bool resize_now(Term& term, int cols, int rows) {
@@ -819,7 +860,7 @@ int open(const Options& options, std::string& error) {
     return start(term, options, error);
 }
 
-std::optional<Output> read(int id, std::uint64_t since, std::size_t most) {
+std::optional<Output> read(int id, std::uint64_t since, std::size_t most, std::uint64_t until) {
     const std::shared_ptr<Term> term = find(id);
     if (!term) {
         return std::nullopt;
@@ -833,7 +874,9 @@ std::optional<Output> read(int id, std::uint64_t since, std::size_t most) {
     while (out.lost && at < term->kept.size() && (static_cast<unsigned char>(term->kept[at]) & 0xC0U) == 0x80U) {
         ++at;
     }
-    const std::size_t end = whole_end(term->kept, at, std::min(term->kept.size(), at + std::max<std::size_t>(most, 4)));
+    const std::size_t stop = static_cast<std::size_t>(std::min(std::max(until, oldest), term->total) - oldest);
+    const std::size_t end  = whole_end(
+        term->kept, at, std::max(at, std::min({term->kept.size(), stop, at + std::max<std::size_t>(most, 4)})));
     out.data    = crucible::detail::scrub_utf8(std::string_view(term->kept).substr(at, end - at));
     out.next    = oldest + end;
     out.running = term->running;
@@ -890,7 +933,7 @@ std::vector<Info> list() {
     std::vector<Info> out;
     for (const std::shared_ptr<Term>& term : terms) {
         const std::lock_guard<std::mutex> lock(term->mutex);
-        out.push_back(Info{term->id, term->shell, term->cwd, term->running, term->status});
+        out.push_back(Info{term->id, term->shell, term->cwd, term->running, term->status, term->total});
     }
     return out;
 }
@@ -904,6 +947,7 @@ void close_all() {
             terms.push_back(term);
         }
         all.terms.clear();
+        all.closed = true;
     }
     // Asked all at once, so they take one grace between them and not one each.
     for (const std::shared_ptr<Term>& term : terms) {
