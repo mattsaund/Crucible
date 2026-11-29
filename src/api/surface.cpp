@@ -92,12 +92,16 @@ struct Prepared::Impl {
     /// that are about the surface itself.
     std::string answered;
 
+    /// "page.resend": about the surface itself too, and the one request that
+    /// changes it. See PageTurns::resend.
+    bool resend = false;
+
     /// What a lookup may know. Filled in only for one.
     Scene scene;
 };
 
 std::vector<std::string> Surface::methods() {
-    std::vector<std::string> names{"ping", "methods"};
+    std::vector<std::string> names{"ping", "methods", "page.resend"};
     for (const Method& method : table()) {
         names.emplace_back(method.name);
     }
@@ -132,6 +136,10 @@ Prepared Surface::prepare(std::string_view request) {
         impl->answered = text_of(ok(impl->id, json{{"version", CRUCIBLE_VERSION}}));
     } else if (name == "methods") {
         impl->answered = text_of(ok(impl->id, methods()));
+    } else if (name == "page.resend") {
+        // The page this surface pushes to lost a turn it was sent, and asks
+        // for every turn whole in the next push.
+        impl->resend = true;
     } else if (const Method* method = find(name); method == nullptr) {
         // Whether a name exists is a fact about this surface and not about
         // what is running behind it -- a caller with a typo told "the engine
@@ -158,6 +166,10 @@ std::string Surface::run(const Prepared& prepared) {
     const Prepared::Impl& call = *prepared.impl;
     if (!call.answered.empty()) {
         return call.answered;
+    }
+    if (call.resend) {
+        page_turns_->resend();
+        return text_of(ok(call.id, json::object()));
     }
 
     // "Never throws" is a promise about this function, and the methods are

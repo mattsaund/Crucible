@@ -327,11 +327,12 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
         forget();
         return 0;
     }
-    if (common > 0 && common == cached_.size()) {
+    if (common > 0 && common == cached_.size() && reads_on_from(common)) {
         // Nothing to remove when the new prompt simply continues the old one,
         // which is what a conversation growing by a turn looks like. Even a
         // window cache can go on from its own end: it always keeps the window
-        // before it.
+        // before it. Asked all the same, since the next token goes wherever
+        // the cache ends, whatever left it there.
         return common;
     }
     if (common > 0) {
@@ -342,7 +343,7 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
         // first token read again looks back at positions that are gone -- so
         // it is asked first whether it still holds them.
         const auto at = static_cast<llama_pos>(common);
-        if (holds_window_before(common) && llama_memory_seq_rm(memory, 0, at, -1)) {
+        if (holds_window_before(common) && llama_memory_seq_rm(memory, 0, at, -1) && reads_on_from(common)) {
             cached_.resize(common);
             if (checkpoint_.tokens > common) {
                 checkpoint_ = {};
@@ -373,6 +374,14 @@ bool LoadedModel::holds_window_before(std::size_t position) const {
         || detail::holds_window(llama_memory_seq_pos_min(llama_get_memory(ctx_), 0), position, window);
 }
 
+bool LoadedModel::reads_on_from(std::size_t position) const {
+    // The newest position a window cache holds is its window half's, and
+    // -1 when that half is empty: the next token was numbered 0 after a cut
+    // that left it nothing, with the whole conversation in the other half.
+    const llama_pos next = llama_memory_seq_pos_max(llama_get_memory(ctx_), 0) + 1;
+    return next == static_cast<llama_pos>(position) && (position == 0 || holds_window_before(position));
+}
+
 void LoadedModel::keep_checkpoint() {
     checkpoint_ = {};
     if (!window_cache_ && !llama_model_is_recurrent(model_) && !llama_model_is_hybrid(model_)) {
@@ -395,15 +404,22 @@ void LoadedModel::keep_what_was_read() {
     if (!llama_model_is_recurrent(model_) && !llama_model_is_hybrid(model_)) {
         // llama.cpp takes the positions of a micro-batch it did not finish
         // back out of the cache itself; this cut makes sure of it, and of the
-        // rest of a decode of several.
-        if (!llama_memory_seq_rm(llama_get_memory(ctx_), 0, static_cast<llama_pos>(cached_.size()), -1)) {
-            forget();
+        // rest of a decode of several. That leaves the cache ending where
+        // cached_ does, unless it is a window cache: llama.cpp puts each
+        // micro-batch of a decode in before it works it out, over cells the
+        // window before it no longer looks at, and takes back only the one
+        // it stopped in. One stopped after others of the same decode leaves
+        // the window before where this cuts to written over, or the window
+        // half of the cache empty, and the next token read at position 0.
+        if (llama_memory_seq_rm(llama_get_memory(ctx_), 0, static_cast<llama_pos>(cached_.size()), -1)
+            && reads_on_from(cached_.size())) {
+            return;
         }
-        return;
     }
-    // A recurrent state cannot be cut back, and may have been half changed.
-    // It goes back to the checkpoint taken near the end of the prompt, and
-    // the next round reads on from there; with none, the model starts over.
+    // A recurrent state cannot be cut back, and may have been half changed;
+    // a window written over cannot be read again. Either goes back to the
+    // checkpoint taken near the end of the prompt, and the next round reads
+    // on from there; with none, the model starts over.
     if (checkpoint_.tokens > 0 && checkpoint_.tokens <= cached_.size() && !checkpoint_.state.empty()) {
         cached_.resize(checkpoint_.tokens);
         rewind_ = true;
@@ -713,9 +729,12 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
                                          : tokens.size();
     for (std::size_t offset = reused; offset < tokens.size();) {
         if (cancel && cancel()) {
+            // Between two decodes, nothing is half read: the cache holds what
+            // cached_ says, and the next round reads on from its end. A
+            // recurrent state put back to its checkpoint here threw away all
+            // that had been read since.
             stats.canceled = true;
             stats.prompt_ms = ms_since(prompt_start);
-            keep_what_was_read();
             return false;
         }
         const std::size_t until = offset < mark ? mark : tokens.size();

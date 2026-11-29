@@ -126,48 +126,33 @@ json turn_json(const Turn& turn) {
     return out;
 }
 
-/// Whether `now` begins with all of `was`, and goes on from a whole
-/// character: what it adds is then text of its own.
-bool grows_from(const std::string& was, const std::string& now) {
-    return now.size() >= was.size() && now.compare(0, was.size(), was) == 0
-        && (now.size() == was.size() || (static_cast<unsigned char>(now[was.size()]) & 0xC0U) != 0x80U);
+/// Whether `text` is at least `from` bytes long, and what it has after
+/// those starts a whole character: what it adds is then text of its own.
+bool goes_on_from(const std::string& text, std::size_t from) {
+    return text.size() >= from
+        && (text.size() == from || (static_cast<unsigned char>(text[from]) & 0xC0U) != 0x80U);
 }
 
-bool same_action(const TurnAction& a, const TurnAction& b) {
-    return a.summary == b.summary && a.body == b.body && a.language == b.language && a.picture == b.picture
-        && a.thought_at == b.thought_at;
-}
-
-bool same_attachments(const std::vector<attach::Tile>& a, const std::vector<attach::Tile>& b) {
-    return a.size() == b.size()
-        && std::equal(a.begin(), a.end(), b.begin(), [](const attach::Tile& x, const attach::Tile& y) {
-               return x.path == y.path && x.name == y.name && x.label == y.label && x.kind == y.kind;
-           });
-}
-
-/// `now` as what it adds to `was`, a turn the page has: what it has said and
-/// thought since, the actions it took since, and its small parts whole.
-/// Null when `now` is not `was` gone further, which goes whole.
-json turn_grown(const Turn& was, const Turn& now) {
-    if (was.prompt != now.prompt || !same_attachments(was.attachments, now.attachments)
-        || !grows_from(was.reply, now.reply) || !grows_from(was.reasoning, now.reasoning)) {
+/// `now` as what it adds to `was`, a turn as the page was sent it: what it
+/// has said and thought since, the actions it took since, and its small
+/// parts whole. Null when `now` is not `was` gone further, which goes whole:
+/// another turn in its place, or this one written over since (Turn::base).
+json turn_grown(const PageTurns::Sent& was, const Turn& now) {
+    if (now.base == 0 || now.base != was.base || now.actions.size() < was.actions
+        || !goes_on_from(now.reply, was.reply) || !goes_on_from(now.reasoning, was.reasoning)) {
         return nullptr;
     }
     json out = turn_head(now);
     out["from"] = was.revision;
-    if (now.reply.size() > was.reply.size()) {
-        out["reply_add"] = now.reply.substr(was.reply.size());
+    if (now.reply.size() > was.reply) {
+        out["reply_add"] = now.reply.substr(was.reply);
     }
-    if (now.reasoning.size() > was.reasoning.size()) {
-        out["reasoning_add"] = now.reasoning.substr(was.reasoning.size());
+    if (now.reasoning.size() > was.reasoning) {
+        out["reasoning_add"] = now.reasoning.substr(was.reasoning);
     }
-    std::size_t same = 0;
-    while (same < was.actions.size() && same < now.actions.size() && same_action(was.actions[same], now.actions[same])) {
-        ++same;
-    }
-    if (same != was.actions.size() || same != now.actions.size()) {
-        out["actions_from"] = same;
-        out["actions"]      = actions_json(now.actions, same);
+    if (now.actions.size() > was.actions) {
+        out["actions_from"] = was.actions;
+        out["actions"]      = actions_json(now.actions, was.actions);
     }
     return out;
 }
@@ -304,8 +289,8 @@ std::string PageTurns::turns_json(const TurnList& turns, bool grown) {
     const std::lock_guard<std::mutex> lock(mutex_);
     std::string out = "[";
     std::unordered_set<std::uint64_t> now;
-    std::vector<TurnList::Shared>     placed;
-    placed.reserve(turns.size());
+    std::vector<Sent>                 placed;
+    placed.reserve(grown ? turns.size() : 0);
     for (std::size_t i = 0; i < turns.size(); ++i) {
         const Turn& turn = turns[i];
         if (i > 0) {
@@ -316,12 +301,12 @@ std::string PageTurns::turns_json(const TurnList& turns, bool grown) {
         // A turn with none was made by hand, and goes whole. A turn that has
         // gone further since the page was sent it, the one still arriving,
         // goes as what it adds, where the page can take that.
-        const TurnList::Shared* was = i < last_.size() ? &last_[i] : nullptr;
+        const Sent* was = grown && i < last_.size() ? &last_[i] : nullptr;
         json grew;
         if (turn.revision != 0 && sent_.count(turn.revision) != 0) {
             out += "{\"rev\":" + std::to_string(turn.revision) + ",\"stub\":true}";
-        } else if (grown && turn.revision != 0 && was != nullptr && *was && (*was)->revision != 0
-                   && sent_.count((*was)->revision) != 0 && !(grew = turn_grown(**was, turn)).is_null()) {
+        } else if (was != nullptr && turn.revision != 0 && sent_.count(was->revision) != 0
+                   && !(grew = turn_grown(*was, turn)).is_null()) {
             out += grew.dump(-1, ' ', false, json::error_handler_t::replace);
         } else {
             out += turn_json(turn).dump(-1, ' ', false, json::error_handler_t::replace);
@@ -329,7 +314,10 @@ std::string PageTurns::turns_json(const TurnList& turns, bool grown) {
         if (turn.revision != 0) {
             now.insert(turn.revision);
         }
-        placed.push_back(turns.shared(i));
+        if (grown) {
+            placed.push_back(Sent{turn.revision, turn.base, turn.reply.size(), turn.reasoning.size(),
+                                  turn.actions.size()});
+        }
     }
     out += ']';
     // What the page holds after this push: the turns of this transcript and
@@ -337,6 +325,12 @@ std::string PageTurns::turns_json(const TurnList& turns, bool grown) {
     sent_ = std::move(now);
     last_ = std::move(placed);
     return out;
+}
+
+void PageTurns::resend() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    sent_.clear();
+    last_.clear();
 }
 
 json PageParts::keep(Snapshot& frame) {

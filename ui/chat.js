@@ -143,17 +143,33 @@ function turnActions(turn) {
 /// patcher passes over one that is on screen already.
 const actionsMade = new Map();
 let actionSerial = 0;
+
+/// What the draw under way has asked for. Past ACTIONS_KEPT made, what a
+/// draw did not ask for goes when it ends, and the rest stay: emptied whole
+/// instead, a turn of more actions than that made nearly all of them again
+/// for every push.
+const ACTIONS_KEPT = 400;
+let actionsAsked = new Set();
 function actionView(a) {
   const key = `${a.summary}\u0000${a.language || ''}\u0000${a.picture || ''}\u0000${a.body || ''}`;
   let html = actionsMade.get(key);
   if (html === undefined) {
-    if (actionsMade.size > 400) actionsMade.clear();
     html = `<div class="act" data-sig="act${++actionSerial}">${
       escape(a.summary)}${pictureChip(a.picture)}${actionBody(a)}</div>`;
     actionsMade.set(key, html);
   }
+  actionsAsked.add(key);
   return html;
 }
+
+/// At the end of a draw. One of another view asks for none, and lets none go.
+function keepActionsAsked() {
+  if (actionsMade.size > ACTIONS_KEPT && actionsAsked.size) {
+    for (const key of actionsMade.keys()) if (!actionsAsked.has(key)) actionsMade.delete(key);
+  }
+  actionsAsked = new Set();
+}
+afterDraw.push(keepActionsAsked);
 
 /// A picture an action or a step produced -- a screenshot, a picture it
 /// looked at -- as a chip that opens it. The bytes are fetched when it is

@@ -809,6 +809,25 @@ llama_context_params context_params_for(const ModelParams& params) {
     return context_params;
 }
 
+/// A context on `model` as context_params_for has it, unless the model
+/// attends both ways: one whose file says `<arch>.attention.causal` is
+/// false, or whose architecture is made so. llama.cpp reads every decode of
+/// such a model in one micro-batch and asserts that none is larger
+/// (llama-context.cpp, decode), so a decode of four micro-batches, any
+/// prompt of more than 512 tokens, ended the program. Only a context can say
+/// which it is, so one that attends both ways is made again with a decode of
+/// one micro-batch.
+llama_context* context_for(llama_model* model, const ModelParams& params) {
+    llama_context_params context_params = context_params_for(params);
+    llama_context*       ctx            = llama_init_from_model(model, context_params);
+    if (ctx != nullptr && !llama_get_causal_attn(ctx) && llama_n_batch(ctx) > llama_n_ubatch(ctx)) {
+        context_params.n_batch = llama_n_ubatch(ctx);
+        llama_free(ctx);
+        ctx = llama_init_from_model(model, context_params);
+    }
+    return ctx;
+}
+
 /// How many labels the delegator scores side by side, each on a sequence of
 /// its own: see LoadedModel::score_labels. Sixteen covers most rosters in a
 /// single decode. A model with a recurrent state keeps a copy of it for every
@@ -898,7 +917,7 @@ std::vector<CardNeed> measured_need(const ModelParams& params,
     if (model == nullptr) {
         return {};
     }
-    llama_context* ctx = llama_init_from_model(model, context_params_for(params));
+    llama_context* ctx = context_for(model, params);
     if (ctx == nullptr) {
         llama_model_free(model);
         return {};
@@ -1773,7 +1792,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     }
 
     const auto weighed = std::chrono::steady_clock::now();
-    llama_context* ctx = llama_init_from_model(model, context_params_for(params));
+    llama_context* ctx = context_for(model, params);
     // A context grown past the seat's own for a turn's work is a ceiling, not
     // a demand (see with_room): when the cards do not hold it after all, the
     // seat's own is tried on the weights already loaded before giving up.
@@ -1783,7 +1802,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
              + std::to_string(requested.n_ctx) + " as the seat asks");
         params.n_ctx        = requested.n_ctx;
         params.window_cache = requested.window_cache;
-        ctx = llama_init_from_model(model, context_params_for(params));
+        ctx = context_for(model, params);
     }
     if (ctx == nullptr) {
         llama_model_free(model);
@@ -2031,7 +2050,7 @@ LoadedModel* ModelHost::router_for_serving(int n_ctx) {
     params.n_ctx       = chosen;
     params.sequences   = 1;
     params.own_caches  = false;
-    llama_context* ctx = llama_init_from_model(router.model_, context_params_for(params));
+    llama_context* ctx = context_for(router.model_, params);
     if (ctx == nullptr) {
         return &router;
     }

@@ -286,6 +286,7 @@ Turn& AppState::writable(std::size_t index) {
 
 std::size_t AppState::push_turn(Turn turn) {
     turn.revision = ++turn_clock_;
+    turn.base     = turn.revision;
     turns_.push_back(std::make_shared<Turn>(std::move(turn)));
     return turns_.size() - 1;
 }
@@ -329,7 +330,10 @@ void AppState::append_reasoning(std::size_t turn, std::string_view chunk) {
 void AppState::set_reply(std::size_t turn, std::string text) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (turn < turns_.size()) {
-        writable(turn).reply = std::move(text);
+        // Written over rather than added to: the page is sent it whole.
+        Turn& entry = writable(turn);
+        entry.reply = std::move(text);
+        entry.base  = entry.revision;
     }
 }
 
