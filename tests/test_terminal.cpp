@@ -9,6 +9,10 @@
 
 #include <miniz.h>
 
+#if !defined(_WIN32)
+#  include <sys/resource.h>
+#endif
+
 #include "crucible/api/surface.hpp"
 #include "crucible/session/shelf.hpp"
 #include "crucible/tools/terminal.hpp"
@@ -199,6 +203,156 @@ TEST(a_build_saved_as_one_archive_is_one_every_archive_program_reads) {
     const std::filesystem::path empty = temp.path() / "empty";
     std::filesystem::create_directories(empty);
     CHECK(!shelf::save_archive(empty, temp.path() / "empty.zip").empty());
+}
+
+TEST(an_archive_keeps_empty_folders_times_to_the_second_and_what_deflate_cannot_shrink) {
+    const TempDir temp;
+    const std::filesystem::path build = temp.path() / "site";
+    std::filesystem::create_directories(build / "uploads");                         // empty
+    std::filesystem::create_directories(build / "vendor" / "node_modules" / "x");   // only what is left out
+    std::filesystem::create_directories(build / "css");
+    const auto binary = std::ios::binary;
+    std::ofstream(build / "css" / "style.css", binary) << "body { color: red; }\n";
+    // Bytes deflate cannot make smaller, as a picture's or a film's are.
+    std::string noise(300000, '\0');
+    std::uint32_t seed = 12345;
+    for (char& c : noise) {
+        seed = seed * 1664525U + 1013904223U;
+        c    = static_cast<char>(seed >> 24);
+    }
+    std::ofstream(build / "noise.bin", binary) << noise;
+    // Written on the second: stored on it, not two seconds before.
+    std::tm parts{};
+    parts.tm_year = 2026 - 1900;
+    parts.tm_mon  = 0;
+    parts.tm_mday = 2;
+    parts.tm_hour = 12;
+    parts.tm_isdst = -1;
+    const std::time_t noon = std::mktime(&parts);
+    const auto        noon_file = std::filesystem::file_time_type::clock::now()
+                           + std::chrono::duration_cast<std::filesystem::file_time_type::duration>(
+                                 std::chrono::system_clock::from_time_t(noon) - std::chrono::system_clock::now());
+    std::filesystem::last_write_time(build / "css" / "style.css", noon_file);
+
+    const std::filesystem::path target = temp.path() / "site.zip";
+    CHECK_EQ(shelf::save_archive(build, target), std::string());
+    mz_zip_archive zip{};
+    CHECK(mz_zip_reader_init_file(&zip, target.string().c_str(), 0) != 0);
+    std::map<std::string, mz_zip_archive_file_stat> stats;
+    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&zip); ++i) {
+        mz_zip_archive_file_stat stat;
+        CHECK(mz_zip_reader_file_stat(&zip, i, &stat) != 0);
+        stats[stat.m_filename] = stat;
+    }
+    // The empty folder, and the one whose only content is left out; not the
+    // folders that have files in them, nor what is left out.
+    CHECK(stats.count("uploads/") == 1 && stats["uploads/"].m_is_directory);
+    CHECK(stats.count("vendor/") == 1);
+    CHECK(stats.count("css/") == 0);
+    CHECK(stats.count("vendor/node_modules/") == 0);
+    CHECK(stats.count("css/style.css") == 1);
+    // The time as the central directory has it (miniz is built without its
+    // time functions): noon to the second, on the day it was set to.
+    {
+        std::ifstream in(target, std::ios::binary);
+        const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string record = std::string("PK\x01\x02", 4);
+        std::size_t       at     = raw.find(record);
+        while (at != std::string::npos && raw.compare(at + 46, 13, "css/style.css") != 0) {
+            at = raw.find(record, at + 4);
+        }
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) {
+            const auto u16 = [&raw](std::size_t i) {
+                return static_cast<unsigned>(static_cast<unsigned char>(raw[i]))
+                     | (static_cast<unsigned>(static_cast<unsigned char>(raw[i + 1])) << 8);
+            };
+            const unsigned time = u16(at + 12);
+            const unsigned date = u16(at + 14);
+            CHECK_EQ(time >> 11, 12U);
+            CHECK_EQ((time >> 5) & 63U, 0U);
+            CHECK_EQ((time & 31U) * 2, 0U);
+            CHECK_EQ((date >> 9) + 1980, 2026U);
+            CHECK_EQ((date >> 5) & 15U, 1U);
+            CHECK_EQ(date & 31U, 2U);
+        }
+    }
+    // Stored as it is, and whole.
+    CHECK(stats.count("noise.bin") == 1 && stats["noise.bin"].m_method == 0);
+    std::size_t size  = 0;
+    void*       bytes = mz_zip_reader_extract_file_to_heap(&zip, "noise.bin", &size, 0);
+    CHECK(bytes != nullptr && size == noise.size()
+          && std::string(static_cast<const char*>(bytes), size) == noise);
+    mz_free(bytes);
+    CHECK(mz_zip_validate_archive(&zip, 0) != 0);
+    mz_zip_reader_end(&zip);
+    // Nothing left beside it.
+    CHECK(!std::filesystem::exists(temp.path() / "site.zip.part"));
+}
+
+TEST(a_large_file_goes_into_an_archive_a_piece_at_a_time) {
+#if defined(_WIN32)
+    std::printf("      (measured where getrusage is: Linux and macOS)\n");
+#else
+    // Hundreds of megabytes on disk and read back: only when asked for.
+    const char* const wanted = std::getenv("CRUCIBLE_TEST_BIG");
+    if (wanted == nullptr || *wanted == '\0') {
+        std::printf("      (set CRUCIBLE_TEST_BIG to write 600 MB and check the archive holds none of it in memory)\n");
+        return;
+    }
+    const TempDir temp;
+    const std::filesystem::path build = temp.path() / "big";
+    std::filesystem::create_directories(build);
+    {
+        std::ofstream noise(build / "film.bin", std::ios::binary);
+        std::ofstream zeros(build / "zeros.bin", std::ios::binary);
+        std::string   piece(std::size_t{1} << 20, '\0');
+        std::uint32_t seed = 7;
+        for (int mb = 0; mb < 300; ++mb) {
+            for (char& c : piece) {
+                seed = seed * 1664525U + 1013904223U;
+                c    = static_cast<char>(seed >> 24);
+            }
+            noise.write(piece.data(), static_cast<std::streamsize>(piece.size()));
+            const std::string nothing(piece.size(), '\0');
+            zeros.write(nothing.data(), static_cast<std::streamsize>(nothing.size()));
+        }
+    }
+    rusage before{};
+    getrusage(RUSAGE_SELF, &before);
+    CHECK_EQ(shelf::save_archive(build, temp.path() / "big.zip"), std::string());
+    rusage after{};
+    getrusage(RUSAGE_SELF, &after);
+    // ru_maxrss: kilobytes on Linux, bytes on a Mac.
+#if defined(__APPLE__)
+    const long grew_mb = (after.ru_maxrss - before.ru_maxrss) >> 20;
+#else
+    const long grew_mb = (after.ru_maxrss - before.ru_maxrss) >> 10;
+#endif
+    std::printf("      peak grew by %ld MB for 600 MB in\n", grew_mb);
+    CHECK(grew_mb < 64);
+    mz_zip_archive zip{};
+    CHECK(mz_zip_reader_init_file(&zip, (temp.path() / "big.zip").string().c_str(), 0) != 0);
+    CHECK_EQ(mz_zip_reader_get_num_files(&zip), mz_uint{2});
+    CHECK(mz_zip_validate_archive(&zip, 0) != 0);
+    mz_zip_reader_end(&zip);
+#endif
+}
+
+TEST(a_copy_saved_over_a_file_leaves_it_whole_when_it_cannot_finish) {
+    const TempDir temp;
+    std::ofstream(temp.path() / "new.txt", std::ios::binary) << "the new words";
+    std::ofstream(temp.path() / "kept.txt", std::ios::binary) << "the words that were there";
+    // Saved over: the new words, and no part file left.
+    CHECK_EQ(shelf::save_copy(temp.path() / "new.txt", temp.path() / "kept.txt"), std::string());
+    std::ifstream in(temp.path() / "kept.txt", std::ios::binary);
+    CHECK_EQ(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()),
+             std::string("the new words"));
+    CHECK(!std::filesystem::exists(temp.path() / "kept.txt.part"));
+    // A copy that cannot be made says so and leaves nothing.
+    CHECK(!shelf::save_copy(temp.path() / "missing.txt", temp.path() / "other.txt").empty());
+    CHECK(!std::filesystem::exists(temp.path() / "other.txt"));
+    CHECK(!std::filesystem::exists(temp.path() / "other.txt.part"));
 }
 
 TEST(the_shelf_viewer_is_told_how_to_show_each_kind_of_thing) {
