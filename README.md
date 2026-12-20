@@ -59,7 +59,7 @@ irm https://raw.githubusercontent.com/mattsaund/Crucible/main/install.ps1 | iex
 
 The options are `--prefix DIR`, `--jobs N`, `--check`, `--no-deps`,
 `--no-trainer`, `-y` and `--uninstall`. Run from inside a clone, it builds that
-clone.
+clone. The CMake steps are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 **Or use it in the terminal.** `cruciblecli` is a separate download that does
 everything the app does, with no window. One line, then type `cruciblecli` in
@@ -314,33 +314,6 @@ Windows.
 - Ctrl+, opens Settings, and Ctrl+U attaches.
 - In the editor, Ctrl+P opens a file, Ctrl+Shift+F searches the project, Ctrl+S
   saves, Ctrl+F finds, Ctrl+H replaces and Ctrl+G goes to a line.
-
-___
-## Build from source
-
-C++20, CMake 3.24+, git, and on Linux WebKitGTK (`libwebkit2gtk-4.1-dev` on
-Debian and Ubuntu, `webkit2gtk4.1-devel` on Fedora). Dependencies are fetched
-and pinned. The tests want Python 3.10+ on PATH (or `CRUCIBLE_PYTHON`).
-
-```sh
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
-sudo cmake --install build --component crucible
-```
-
-___
-## Contributing and AI policy
-
-I am open to AI and agentic coding, but the code written needs to follow
-specific guidelines:
-
-1. MUST be human readable, acceptable variable/function names.
-2. Easily traceable, following a good program flow.
-3. Contributor MUST look at/document code and code changes. You need to
-   understand the code that is being written.
-
-Every push is built and tested on Linux, macOS and Windows.
-[docs/testing](docs/testing/README.md) says how to test a change or a release.
 
 ___
 ## License
