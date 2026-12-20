@@ -5,16 +5,10 @@ with a GPU; the same steps work on macOS and Windows.
 
 ## Every change
 
-```sh
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DCRUCIBLE_BUILD_TESTS=ON
-cmake --build build -j$(nproc)
-build/bin/crucible_tests                                   # C++ and the page (JavaScriptCore)
-python3 -m unittest discover -s scripts/orchestrator/tests # the orchestrator
-bash tests/test_install.sh && bash tests/test_uninstall.sh # the installers
-```
-
-All three must pass. CI runs them on Linux, macOS and Windows for every push;
-a failed C++ test shows on the commit as an annotation (case, file, line).
+Build it and run every suite. [CONTRIBUTING.md](../../CONTRIBUTING.md#test) has
+the commands, and all of them must pass. CI runs them on Linux, macOS and
+Windows for every push. A failed C++ test shows on the commit as an annotation
+(case, file, line).
 
 Optional, with a vision model and its `mmproj` file in the same folder:
 
@@ -172,8 +166,9 @@ Exits non-zero when the turn failed.
 
 1. Set the version in `CMakeLists.txt` (and `CRUCIBLE_VERSION_SUFFIX` beside
    it for a pre-release, such as `-pre.1`), `packaging/macos/dmg.sh`,
-   `packaging/windows/crucible.iss`, `CHANGELOG.md` and `README.md`
-   (`tests/test_install.sh` checks they agree).
+   `packaging/windows/crucible.iss`, `cli/Cargo.toml`, `cli/Cargo.lock` and
+   `CHANGELOG.md`. `tests/test_install.sh` and `cargo test --locked` check that
+   they agree.
 2. Push `main`, and the tag once its checks have passed:
    `git push origin main`, then
    `git tag v1.0.0-pre.1 && git push origin v1.0.0-pre.1`.
