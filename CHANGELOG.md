@@ -6,6 +6,56 @@ macOS, Windows and Linux that its commit's checks built. Running Crucible checks
 for a newer release once a day and says so in **Settings, About**, where Update
 now installs it and keeps your config, models and history.
 
+## Unreleased
+
+Models that load in half the time, a window that starts at once and never
+holds still, experts that no longer go round in circles, and the terminal
+brought up to the app.
+
+- **A model split over several cards loads to all of them at once.** They were
+  filled one after another. gpt-oss 20B over two cards comes off a cold disk in
+  5.5 seconds instead of 11.7, and a small model that was read before is there
+  in a quarter of a second. A card on a single PCIe lane still takes as long as
+  its lane needs.
+- **The expert in the box loads while you type.** Its first word came 0.2
+  seconds after Enter in our test, with a model that fits one card.
+- **Crucible starts in about half a second.** Asking every card what it has free
+  held the first window for two seconds. The window is drawn first now, and the
+  cards answer behind it. Looking for a missing part to download happens behind
+  it too.
+- **Nothing you press holds the window still.** Checking for updates stopped it
+  for a second, every action of an expert in a folder of 59,000 files for up to
+  47 ms, and opening a long chat for 158 ms. All of it happens elsewhere now, or
+  a piece at a time.
+- **Drawing takes a fifth of the work it did.** The window filled a second
+  surface behind the page on every frame, which nobody ever saw.
+- **A prompt that was cut off is kept.** When Crucible is closed or stopped in
+  the middle of one, the chat keeps what the expert had said and done, marked
+  as interrupted, and the expert is told so when you go on.
+- **What a reply is doing is never blank.** The line beside the expert's name
+  went empty between one step and the next and once the answer began.
+- **An expert starts with what it needs in front of it.** A prompt that asks for
+  work opens with what is in the project's folder, and a small file the prompt
+  names is read before the expert is asked. It cannot write over a file it has
+  not looked at: it is shown the file first. An edit that did not go in comes
+  back with the file it was meant for.
+- **An expert going round in circles is stopped.** Undoing and redoing one
+  edit, sending an edit that keeps failing, and changing one file over and over
+  are noticed, said, and in the end stopped. A small model once sent the same
+  broken edit 38 times and then said it had been made.
+- **A prompt is not over while a file it asked for is missing.** The expert is
+  told which one, or that none of its edits went in, before it may finish.
+- **Two files in one reply are two files.** The second was written into the end
+  of the first.
+- **A provider that cannot be asked passes the prompt on** to the next best
+  expert, and the reply says why. A prompt you sent to one expert by name stays
+  with it.
+- **Qwen 3.8, LFM2 and other models that cannot go back in what they have read
+  keep their place.** After every step they read the whole conversation again.
+- **The log says where the time went.** Each part of the start, each load with
+  how much went to which card and how fast, and anything that held the window
+  for more than 80 ms. The log of the run before is kept beside it.
+
 ## 1.7.1 (2026-11-29)
 
 What a reply is doing, beside the expert's name from the moment it is sent,
