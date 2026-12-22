@@ -314,6 +314,10 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
 std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopSettings& settings,
                                            std::string& error);
 
+/// Whether a WRITE would leave the file as it is, so that there is nothing to
+/// ask anybody about.
+bool changes_nothing(const ToolCall& call, const WorkshopSettings& settings);
+
 /// Whether `path` -- relative, with forward slashes -- matches `glob`. `*`
 /// is any run within a name, `**` any run of names, `?` one character,
 /// `{ts,tsx}` either; a glob with no slash is matched against the file's

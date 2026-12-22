@@ -973,6 +973,26 @@ ToolResult do_read(const ToolCall& call, const WorkshopSettings& settings) {
 }
 
 /// WRITE
+/// A WRITE's contents as they go into the file: ending in a line break.
+std::string as_written(std::string content) {
+    if (!content.empty() && content.back() != '\n') {
+        content += '\n';
+    }
+    return content;
+}
+
+/// What a WRITE or an EDIT comes to when the file holds exactly that already.
+/// Nothing changed, and it does not count as if something had: an expert that
+/// wrote one page six times over looked to be getting on with the work.
+ToolResult already_so(const std::string& recorded) {
+    ToolResult result;
+    result.ok      = true;
+    result.summary = recorded + "  unchanged";
+    result.output  = recorded + " has exactly that in it already, so nothing was changed. Go on to what is left "
+                                "of the request, or answer.";
+    return result;
+}
+
 ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     if (!plausible_path(call.argument)) {
         return failure(
@@ -1007,9 +1027,9 @@ ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
         previous = buffer.str();
     }
 
-    std::string written = call.content;
-    if (written.back() != '\n') {
-        written += '\n';
+    const std::string written = as_written(call.content);
+    if (existed && previous == written) {
+        return already_so(relative_to_root(settings.root, *file));
     }
     {
         std::ofstream out(*file, std::ios::binary | std::ios::trunc);
@@ -1058,6 +1078,9 @@ ToolResult do_edit(const ToolCall& call, const WorkshopSettings& settings) {
     }
     const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
     const std::optional<std::string> before = read_file(*file);
+    if (before && *before == *after) {
+        return already_so(relative_to_root(settings.root, *file));
+    }
     std::error_code ec;
     std::filesystem::create_directories(file->parent_path(), ec);
     {
@@ -2959,6 +2982,15 @@ std::optional<std::string> written_out_again(const std::string& body, const std:
 }
 
 }  // namespace
+
+bool changes_nothing(const ToolCall& call, const WorkshopSettings& settings) {
+    if (call.kind != ToolKind::Write || call.content.empty() || !plausible_path(call.argument)) {
+        return false;
+    }
+    const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
+    const std::optional<std::string> there = file ? read_file(*file) : std::nullopt;
+    return there && *there == as_written(call.content);
+}
 
 std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopSettings& settings,
                                            std::string& error) {

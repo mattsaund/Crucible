@@ -478,29 +478,55 @@ class TheCheckBeforeItEnds(unittest.TestCase):
                           {"edit": bad, "write": {"ok": True, "changed": ["page.html"]}}), prompt="Make it blue")
         self.assertNotIn(chat.NOTHING_CHANGED, core.quiet[-1][-1]["content"])
 
-    def test_one_file_changed_over_and_over_is_told_and_then_stopped(self):
-        stuck = chat.steps.Stuck()
-        edit = {"kind": "edit", "argument": "a.md"}
-        went = {"ok": True, "changed": ["a.md"]}
-        self.assertEqual([stuck.changing(edit, went) for _ in range(3)], [1, 2, 3])
-        # Looking at it, or an edit that did not go in, is not trying it.
-        self.assertEqual(stuck.changing({"kind": "read", "argument": "a.md"}, {"ok": True}), 0)
-        self.assertEqual(stuck.changing(edit, {"ok": False}), 0)
-        self.assertEqual(stuck.changing(edit, went), 4)
-        # Running something is, and so is work on another file.
-        stuck.changing({"kind": "run", "argument": "make"}, {"ok": False})
-        self.assertEqual(stuck.changing(edit, went), 1)
-        stuck.changing(edit, {"ok": True, "changed": ["b.md"]})
-        self.assertEqual(stuck.changing(edit, went), 1)
+    def test_lines_rewritten_over_and_over_are_told_and_then_stopped(self):
+        over = chat.steps.REWRITING_OVER
+        with tempfile.TemporaryDirectory() as root:
+            texts = ["WRITE: a.md\n```\nA budget page, take %d.\nIt adds up.\n```" % n for n in range(over + 4)]
+            # The first is new, and each one after it goes over the one before.
+            core = run(InAFolder(root, [said(text) for text in texts[:over + 1]] + [said("It is there.")]),
+                       prompt="Write a summary", root=root)
+            self.assertEqual(len([one for one in core.ran if one[0] == "write"]), over + 1)
+            told = [n for n, sent in enumerate(core.sent) if sent and "rewritten what you wrote" in sent[-1]["content"]]
+            self.assertEqual(told, [chat.steps.REWRITING_EVERY + 1, over + 1])
+            self.assertIn(chat.REWRITTEN_ENOUGH.format("a.md", over), core.sent[-1][-1]["content"])
+            self.assertEqual(core.reply, "It is there.")
 
-        over = chat.steps.CHANGING_OVER
-        texts = ["WRITE: a.md\n```\n%d\n```" % n for n in range(over + 4)]
-        core = run(Coming([said(text) for text in texts[:over]] + [said("It is there.")],
-                          {"write": {"ok": True, "output": "ok", "changed": ["a.md"]}}), prompt="Write a summary")
-        self.assertEqual(len(core.ran), over)
-        said_at = [n for n, sent in enumerate(core.sent) if sent and "changes in a row" in sent[-1]["content"]]
-        self.assertEqual(said_at, [6, 12, over])
-        self.assertIn(chat.CHANGED_ENOUGH.format(over, "a.md"), core.sent[-1][-1]["content"])
+    def test_what_is_a_rewrite_and_what_is_getting_on_with_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            stuck = chat.steps.Stuck(root)
+            edit = {"kind": "edit", "argument": "a.py"}
+
+            def leaves(text, name="a.py"):
+                call = dict(edit, argument=name)
+                stuck.about_to(call)
+                with open(os.path.join(root, name), "w") as file:
+                    file.write(text)
+                return stuck.rewriting(call, {"ok": True, "changed": [name]})
+            with open(os.path.join(root, "a.py"), "w") as file:
+                file.write("one\ntwo\nthree\nfour\n")
+            # Lines that were there before, each changed once, and new ones.
+            self.assertEqual([leaves("ONE\ntwo\nthree\nfour\n"), leaves("ONE\nTWO\nthree\nfour\n"),
+                              leaves("ONE\nTWO\nthree\nfour\nfive\n")], [0, 0, 0])
+            # Its own, gone over.
+            self.assertEqual([leaves("One\nTWO\nthree\nfour\nfive\n"), leaves("oNe\nTWO\nthree\nfour\nfive\n")],
+                             [1, 2])
+            # Looking, failing, and the same lines moved further in are neither.
+            for kind, result in (("read", {"ok": True}), ("edit", {"ok": False}), ("list", {"ok": True})):
+                self.assertEqual(stuck.rewriting({"kind": kind, "argument": "a.py"}, result), 0)
+            self.assertEqual(leaves("  oNe\n  TWO\nthree\nfour\nfive\n"), 0)
+            # Another expert has it now, and is going over the same lines.
+            stuck.handed_over()
+            self.assertEqual(leaves("onE\nTWO\nthree\nfour\nfive\n"), 3)
+            # A placeholder of its own filled in is getting on with it.
+            self.assertEqual(leaves("a\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 0)
+            self.assertEqual(leaves("A\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 1)
+            # And so are trying it, and work on another file.
+            stuck.rewriting({"kind": "run", "argument": "make"}, {"ok": False})
+            self.assertEqual(leaves("Aa\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 1)
+            self.assertEqual(leaves("new\n", "b.py"), 0)
+            self.assertEqual(leaves("aA\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 1)
+            # What cannot be told is not held against it.
+            self.assertEqual(chat.steps.Stuck("").rewriting(edit, {"ok": True, "changed": ["a.py"]}), 0)
 
     def test_a_failure_is_forgotten_once_it_works_or_something_changes(self):
         stuck = chat.steps.Stuck()

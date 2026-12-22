@@ -187,11 +187,11 @@ FAILS_OTHER = "Go about it another way, or say what is in the way."
 FAILED_ENOUGH = ("{} has failed {} times now. Stop calling tools, and answer now: say plainly that it "
                  "was not done, and what was in the way.")
 
-# One file changed over and over, with nothing tried in between.
-CHANGES = ("That is {} changes in a row to {}. If what was asked for is in it, leave it and answer. "
-           "If something is missing, make all of it in one more edit.")
-CHANGED_ENOUGH = ("That is {} changes in a row to {}, which is enough. Stop calling tools, and answer "
-                  "now: say what you did, and what is left.")
+# The same lines written over and over, with nothing tried in between.
+REWRITES = ("You have now rewritten what you wrote in {} {} times in a row. If what was asked for is in "
+            "it, leave it as it is and answer. If something is missing, put all of it in with one more edit.")
+REWRITTEN_ENOUGH = ("You have rewritten what you wrote in {} {} times in a row, which is enough. Stop calling "
+                    "tools, and answer now: say what you did, and what is left.")
 
 # How much of the project's folder a prompt that asks for work opens with, and
 # how many of the files a prompt names, each no larger than this.
@@ -956,7 +956,7 @@ class Turn:
         repeats = steps.Repeats(root)
         cycles = steps.Cycles()
         states = steps.States(root)
-        stuck = steps.Stuck()
+        stuck = steps.Stuck(root)
         known = steps.Known(root)
         searched = []
         actions = since_checkpoint = nudges = loops = cycle_strikes = reviews = 0
@@ -1155,7 +1155,7 @@ class Turn:
                 self.answered(log, raw, handed[0] if taken else carry_on)
                 since_checkpoint = 0
                 cycles.clear()
-                stuck.clear()
+                stuck.handed_over()
                 continue
 
             # --- finished, said in a word ------------------------------------------
@@ -1282,6 +1282,7 @@ class Turn:
                 repeats.ran({"kind": "read", "argument": unseen}, result, len(log) - 1)
                 continue
 
+            stuck.about_to(call)
             earlier, result = self.act(call, answer, earlier, log, actions + 1 >= limit, raw)
             actions += 1
             since_checkpoint += 1
@@ -1316,18 +1317,18 @@ class Turn:
                     continue
                 log[-1]["content"] += "\n\n" + (
                     BACK_AND_FORTH.format(", ".join(result["changed"])) if undoing else CYCLING)
-            fails, changes = stuck.failing(call, result), stuck.changing(call, result)
-            if fails >= steps.FAILING_OVER or changes >= steps.CHANGING_OVER:
+            fails, rewrites = stuck.failing(call, result), stuck.rewriting(call, result)
+            if fails >= steps.FAILING_OVER or rewrites >= steps.REWRITING_OVER:
                 log[-1]["content"] += "\n\n" + (
                     FAILED_ENOUGH.format(steps.spoken(call), fails) if fails else
-                    CHANGED_ENOUGH.format(changes, stuck.file))
+                    REWRITTEN_ENOUGH.format(stuck.file, rewrites))
                 final = True
                 continue
             if fails >= steps.FAILING_SAID:
                 log[-1]["content"] += "\n\n" + FAILS.format(
                     steps.spoken(call), fails, FAILS_EDIT if kind in ("write", "edit") else FAILS_OTHER)
-            elif changes and changes % steps.CHANGING_EVERY == 0:
-                log[-1]["content"] += "\n\n" + CHANGES.format(changes, stuck.file)
+            elif rewrites and rewrites % steps.REWRITING_EVERY == 0:
+                log[-1]["content"] += "\n\n" + REWRITES.format(stuck.file, rewrites)
 
             # --- who has the next step -------------------------------------------
             due = new_work or since_checkpoint >= CHECKPOINT_EVERY
@@ -1339,7 +1340,7 @@ class Turn:
                     self.aside = TAKES_OVER.format(before, work)
                     since_switch = 0
                     cycles.clear()
-                    stuck.clear()
+                    stuck.handed_over()
                 elif work and os.environ.get("CRUCIBLE_TRY_NEXT"):
                     log[-1]["content"] += NEXT_UP.format(steps.line(work, 200))
 

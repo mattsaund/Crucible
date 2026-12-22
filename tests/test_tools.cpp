@@ -89,6 +89,42 @@ TEST(a_write_body_is_taken_from_a_fence_a_sentinel_or_the_rest) {
     CHECK_EQ(body("WRITE: a.txt\n```\nabc\n```\nThen run it:\n```bash\nnode a.js\n```\n"), std::string("abc"));
 }
 
+TEST(a_file_written_as_it_already_is_was_not_changed) {
+    const TempDir dir;
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    { std::ofstream(dir.path() / "a.txt") << "one\ntwo\n"; }
+    const auto written = std::filesystem::last_write_time(dir.path() / "a.txt");
+    tools::ToolCall call;
+    call.kind     = tools::ToolKind::Write;
+    call.argument = "a.txt";
+    call.content  = "one\ntwo";
+    CHECK(tools::changes_nothing(call, settings));
+    tools::ToolResult result = tools::run_tool(call, settings, {}, {});
+    CHECK(result.ok);
+    CHECK(result.changed.empty());
+    CHECK_EQ(result.summary, std::string("a.txt  unchanged"));
+    CHECK(result.output.find("nothing was changed") != std::string::npos);
+
+    // Nor by an edit that puts back what it takes out.
+    call.kind    = tools::ToolKind::Edit;
+    call.content = "<<<<<<< SEARCH\ntwo\n=======\ntwo\n>>>>>>> REPLACE\n";
+    result = tools::run_tool(call, settings, {}, {});
+    CHECK(result.ok);
+    CHECK(result.changed.empty());
+    CHECK(std::filesystem::last_write_time(dir.path() / "a.txt") == written);
+
+    // One letter off is a change, and so is a file that was not there.
+    call.kind    = tools::ToolKind::Write;
+    call.content = "one\nTwo";
+    CHECK(!tools::changes_nothing(call, settings));
+    CHECK_EQ(tools::run_tool(call, settings, {}, {}).changed.size(), std::size_t{1});
+    call.argument = "b.txt";
+    CHECK(!tools::changes_nothing(call, settings));
+    CHECK_EQ(tools::run_tool(call, settings, {}, {}).changed.size(), std::size_t{1});
+}
+
 TEST(an_edit_that_is_the_whole_file_again_is_taken_as_one) {
     const TempDir dir;
     tools::WorkshopSettings settings;

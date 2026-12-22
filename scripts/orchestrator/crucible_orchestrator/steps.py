@@ -9,6 +9,7 @@ file should have been, and what to tell a model whose reply nearly called a
 tool and did not.
 """
 
+import collections
 import hashlib
 import os
 import re
@@ -550,33 +551,56 @@ class States:
             return None
 
 
-# --- the same thing failing, and the same file changing ------------------------------
+# --- the same thing failing, and the same lines rewritten ----------------------------
 #
 # Each try is a word or two off the last one, so it is not the same call again. An
 # expert sent an edit with no ======= in it thirty-eight times, two seconds each, and
-# said at the end that it had been made. Another changed one line of a page, and the
-# same line again, twenty-eight times. Both are told, and in the end stopped.
+# said at the end that it had been made. Another wrote a line of a page, and wrote it
+# again, and again, twenty-eight times. Both are told, and in the end stopped.
+#
+# How many changes a file has had says nothing by itself: thirty edits in thirty
+# places are how a large file gets done. What goes round is a change that mostly takes
+# out what the same request has only just put in, and puts in about as much again. A
+# placeholder filled in with a page of code is not that.
 
-FAILING_SAID = 3      # failures of one thing before it is told
-FAILING_OVER = 6      # and before that is enough
-CHANGING_EVERY = 6    # changes running to one file, each time it is told
-CHANGING_OVER = 18    # and before that is enough
+FAILING_SAID = 3       # failures of one thing before it is told
+FAILING_OVER = 6       # and before that is enough
+REWRITING_EVERY = 5    # rewrites running, each time it is told
+REWRITING_OVER = 10    # and before that is enough
+OWN_SHARE = 0.5        # of what a rewrite takes out, how much the request had put in
+GROWS = 3              # times what it took out, and it has gone further
+
+
+def lines_in(path):
+    """The lines of the file at `path`, and how many there are of each. Empty
+    when there is no such file, and None when it cannot be told."""
+    try:
+        if not os.path.exists(path):
+            return collections.Counter()
+        if os.path.getsize(path) > STATE_BYTES:
+            return None
+        with open(path, encoding="utf-8", errors="replace") as file:
+            return collections.Counter(one.strip() for one in file if one.strip())
+    except (OSError, ValueError):
+        return None
 
 
 class Stuck:
     """How often what a call was at has failed since anything changed, and how
-    many changes running have been to one file with nothing tried in between."""
+    many changes running have only gone over what the request itself wrote."""
 
-    def __init__(self):
+    def __init__(self, root=""):
+        self.root = root
         self.failures = {}
-        self.file = ""
-        self.changes = 0
+        self.file = ""        # the file being gone over
+        self.rewrites = 0
+        self.before = None    # the file about to be changed, and what is in it
+        self.own = {}         # the lines this request has put in each file
 
-    def clear(self):
-        """Another expert has it, and has done none of this."""
+    def handed_over(self):
+        """Another expert has it, and has failed at none of this. A file gone
+        over all this while is still being gone over."""
         self.failures = {}
-        self.file = ""
-        self.changes = 0
 
     def failing(self, call, result):
         """`call` was run. How many times what it was at has failed now, or 0:
@@ -591,20 +615,43 @@ class Stuck:
         self.failures[key] = self.failures.get(key, 0) + 1
         return self.failures[key]
 
-    def changing(self, call, result):
-        """`call` was run. How many changes running have been to the file it
-        changed, or 0 when it changed none, or more than one. Looking at the
-        file, or failing to change it, does not begin the count again. Running
-        something does: changing and trying is how work gets done."""
-        changed = result.get("changed") or []
-        if len(changed) == 1 and call.get("kind", "") in ("edit", "write"):
-            self.changes = self.changes + 1 if changed[0] == self.file else 1
-            self.file = changed[0]
-            return self.changes
-        if changed or call.get("kind", "") not in ("edit", "write", "read", "find", "list"):
-            self.file = ""
-            self.changes = 0
-        return 0
+    def about_to(self, call):
+        """`call` is about to be run."""
+        self.before = None
+        if call.get("kind") in ("write", "edit") and self.root:
+            path = os.path.normpath(project_path(call.get("argument") or "", self.root))
+            self.before = (path, lines_in(os.path.join(self.root, path)))
+
+    def rewriting(self, call, result):
+        """`call` was run. How many changes running have gone over the same
+        file's lines, all of them the request's own, or 0 when this one did
+        something else. Looking at things, and failing to change one, is
+        neither. Running something begins the count again: changing and trying
+        is how work gets done."""
+        changed = [os.path.normpath(path) for path in result.get("changed") or []]
+        if not changed:
+            if call.get("kind", "") not in ("edit", "write", "read", "find", "list"):
+                self.rewrites = 0
+            return 0
+        path, was = self.before or ("", None)
+        now = lines_in(os.path.join(self.root, path)) if changed == [path] and was is not None else None
+        if now is None:
+            self.rewrites = 0
+            return 0
+        out, new = was - now, now - was
+        if not out and not new:
+            return 0
+        own = self.own.setdefault(path, collections.Counter())
+        kept = sum((out & own).values())
+        self.own[path] = own - out + new
+        over = (out and kept >= OWN_SHARE * sum(out.values())
+                and sum(new.values()) < GROWS * sum(out.values()))
+        if not over:
+            self.rewrites = 0
+            return 0
+        self.rewrites = self.rewrites + 1 if path == self.file else 1
+        self.file = path
+        return self.rewrites
 
 
 class Cycles:

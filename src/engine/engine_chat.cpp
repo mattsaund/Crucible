@@ -1055,6 +1055,11 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             }
             call = tools::ToolCall{tools::ToolKind::Write, call.argument, *after, {}, {}};
         }
+        // Nor is one that leaves the file as it is: there is nothing to say
+        // yes or no to.
+        if (tools::changes_nothing(call, chat->workshop)) {
+            return json{{"approved", true}};
+        }
         // The protocol line comes off the transcript before the question goes
         // up, not after it is answered. Left on, the file is on screen twice
         // while the person decides -- once as a raw `WRITE: path` and a fence,
