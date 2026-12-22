@@ -951,10 +951,29 @@ void Engine::load_router(const CancelCallback& cancel) {
     }
 
     state_.set_mood(Mood::Loading, "loading the delegator");
-    if (mlx::is_model_dir(router.path)) {
-        load_mlx_router(router, cancel);
+    // A load that throws is one that failed (see hold_model). This one is
+    // asked for between prompts too (see settle), where nothing caught it and
+    // it would have ended the program.
+    std::string thrown;
+    try {
+        if (mlx::is_model_dir(router.path)) {
+            load_mlx_router(router, cancel);
+        } else {
+            load_gguf_router(router, cancel);
+        }
         return;
+    } catch (const std::exception& e) {
+        thrown = e.what();
+    } catch (...) {
+        thrown = "it could not be read";
     }
+    router_failed_for_ = router.path;
+    state_.set_delegator_problem(thrown);
+    state_.set_delegator_ready(true);
+    show_loaded();
+}
+
+void Engine::load_gguf_router(const ModelParams& router, const CancelCallback& cancel) {
     // One delegator at a time, so an MLX one set before goes for this.
     mlx_delegator_.stop();
     state_.set_delegator_progress(0.0F);
@@ -1836,16 +1855,38 @@ Engine::HeldModel Engine::hold_model(const ExpertId& id, const ModelParams& para
                                      long& load_ms, std::string& error,
                                      const std::function<void()>& waiting) {
     load_ms = 0;
-    HeldModel held;
     if (params.remote()) {
         // Nothing to swap and nothing to hold. Whatever is resident stays
         // resident: it costs nothing to leave, and the next prompt may well
         // be for it.
+        HeldModel held;
         held.model = hub_.model(params, error);
         return held;
     }
+    // llama.cpp says some of what is wrong with a file by throwing. A load
+    // that did left its seat drawn as loading for good, and took the turn
+    // down with it. It is a load that failed like any other, with a reason,
+    // and the next expert can take the prompt.
+    try {
+        return hold_local(id, params, name, cancel, load_ms, error, waiting);
+    } catch (const std::exception& e) {
+        error = e.what();
+    } catch (...) {
+        error = "it could not be read";
+    }
+    rest_seat(id, params);
+    const std::lock_guard<std::mutex> host(host_mutex_);
+    state_.set_resident(host_->loaded_expert());
+    show_loaded();
+    return HeldModel{};
+}
 
-    bool told = false;   // whether the status line has said it is waiting
+Engine::HeldModel Engine::hold_local(const ExpertId& id, const ModelParams& params,
+                                     const std::string& name, const CancelCallback& cancel,
+                                     long& load_ms, std::string& error,
+                                     const std::function<void()>& waiting) {
+    HeldModel held;
+    bool      told = false;   // whether the status line has said it is waiting
     for (;;) {
         bool                crowded = false;
         const std::uint64_t since   = leases_.releases();

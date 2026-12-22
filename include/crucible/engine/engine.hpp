@@ -315,8 +315,10 @@ private:
     /// or none is set. Call with host_mutex_ held. `cancel` as load_router's.
     void ensure_router(const CancelCallback& cancel = {});
 
-    /// load_router for a delegator that is an MLX folder, which starts its
-    /// helper once there is room for it. See mlx_delegator.hpp.
+    /// load_router for a delegator that is a file, and for one that is an MLX
+    /// folder, which starts its helper once there is room for it (see
+    /// mlx_delegator.hpp). Either may throw where load_router does not.
+    void load_gguf_router(const ModelParams& router, const CancelCallback& cancel);
     void load_mlx_router(const ModelParams& router, const CancelCallback& cancel);
 
     /// Whether the delegator set is loaded, a GGUF here or an MLX model in
@@ -521,7 +523,13 @@ private:
     /// that failed for want of the file left it drawn as there.
     void rest_seat(const ExpertId& id, const ModelParams& params);
 
-    /// hold_model's two halves, with host_mutex_ held: an MLX model brought
+    /// hold_model for a model on this machine, which may throw where
+    /// hold_model does not.
+    HeldModel hold_local(const ExpertId& id, const ModelParams& params, const std::string& name,
+                         const CancelCallback& cancel, long& load_ms, std::string& error,
+                         const std::function<void()>& waiting);
+
+    /// hold_local's two halves, with host_mutex_ held: an MLX model brought
     /// up in its server, or a GGUF loaded onto the cards. Null with
     /// `crowded` set when the models in use leave it no room.
     ChatModel* serve_mlx(const ExpertId& id, const ModelParams& params, const std::string& name,

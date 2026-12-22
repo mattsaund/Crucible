@@ -335,10 +335,28 @@ public:
         return lingered_;
     }
 
+    /// Throw from the next wake that finds the engine as `when` says, in the
+    /// middle of whatever it was doing: what llama.cpp does at a file it
+    /// cannot make sense of, with no file that does it on every machine.
+    void throw_when(std::function<bool(const Snapshot&)> when) {
+        const std::lock_guard<std::mutex> lock(seen_mutex_);
+        throw_when_ = std::move(when);
+    }
+
+    /// Whether that has happened.
+    bool threw() const {
+        const std::lock_guard<std::mutex> lock(seen_mutex_);
+        return !throw_when_;
+    }
+
 private:
     void woken() {
         const Snapshot now = state_.snapshot();
         const std::lock_guard<std::mutex> lock(seen_mutex_);
+        if (throw_when_ && throw_when_(now)) {
+            throw_when_ = {};
+            throw std::runtime_error("missing tensor");
+        }
         ++wakes_;
         if (seen_.empty() || seen_.back() != now.status) {
             seen_.push_back(now.status);
@@ -361,6 +379,7 @@ private:
     std::vector<std::string>        doing_;
     std::size_t                     wakes_    = 0;
     bool                            lingered_ = false;
+    std::function<bool(const Snapshot&)> throw_when_;
     std::unique_ptr<Engine>         engine_;
 };
 
@@ -1937,6 +1956,53 @@ TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
     const Turn turn = rig.ask("Who is this?", ExpertId("programming"));
     CHECK_EQ(turn.reply, std::string("Programming here."));
     CHECK(!eventually([&rig] { return !delegating(rig.snapshot()); }, 1.5));
+}
+
+TEST(a_load_that_throws_is_a_load_that_failed_and_leaves_nothing_drawn_as_loading) {
+    // llama.cpp says some of what is wrong with a file by throwing. The seat
+    // was drawn as loading ever after, and the turn went down with it.
+    TempDir                     models;
+    const std::filesystem::path broken    = models.path() / "broken.gguf";
+    const std::filesystem::path delegator = models.path() / "delegator.gguf";
+    write_file(broken, "GGUF, or so it says");
+    write_file(delegator, "GGUF, or so it says");
+    Rig rig(script({reply("It says hello."), reply("A loop repeats a block.")}), [&](Config& config) {
+        config.router.model = delegator.string();
+        local_seat(config, "programming", broken);
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // The delegator's: its row says why, and the prompt goes on keywords.
+    rig.throw_when([](const Snapshot& now) { return now.delegator_progress >= 0.0F; });
+    CHECK_EQ(rig.ask("What does the readme say?").reply, std::string("It says hello."));
+    CHECK(rig.threw());
+    CHECK_EQ(rig.snapshot().delegator_problem, std::string("missing tensor"));
+    CHECK(rig.snapshot().delegator_progress < 0.0F);
+
+    // An expert's is a load that failed like any other: the reason is said,
+    // and the next expert takes the prompt.
+    const auto loading = [](const Snapshot& now) {
+        return seat_of(now, "programming").phase == SeatPhase::Loading;
+    };
+    rig.throw_when(loading);
+    const Turn turn = rig.ask("How do I write a python loop?");
+    CHECK(rig.threw());
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("A loop repeats a block."));
+    CHECK(std::any_of(turn.actions.begin(), turn.actions.end(), [](const TurnAction& action) {
+        return has(action.summary, "Programming could not load, so Writing takes this");
+    }));
+    CHECK(seat_of(rig.snapshot(), "programming").phase == SeatPhase::Dormant);
+
+    // Picked in the box, it is said on the status line.
+    rig.throw_when(loading);
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually([&rig] { return has(rig.snapshot().status, "did not load"); }, 30.0));
+    CHECK(rig.threw());
+    CHECK_EQ(rig.snapshot().status, std::string("Programming did not load: missing tensor"));
+    CHECK(seat_of(rig.snapshot(), "programming").phase == SeatPhase::Dormant);
 }
 
 TEST(an_expert_whose_file_is_gone_picked_in_the_box_lets_go_of_nothing_and_reads_as_missing) {
