@@ -46,7 +46,11 @@ inline constexpr const char* kGemma2Template =
     "{% if add_generation_prompt %}{{ '<start_of_turn>model\\n' }}{% endif %}";
 
 struct ScriptedModel {
-    /// Its reply, a token each, and then the end of the reply.
+    /// Its reply, a token each, and then the end of the reply. "</s>" ends
+    /// one before that, and what follows it is the reply to a prompt that
+    /// ends in the token after it: {"No", "</s>", "<high>", "Yes"} says "Yes"
+    /// to one that ends in <high> and "No" to any other. That token is one of
+    /// `special` or `marks`, and `after` is left at zero.
     std::vector<std::string> says;
 
     /// Its chat template, or empty for none.
@@ -54,6 +58,10 @@ struct ScriptedModel {
 
     /// Which of its tokens are special, as <|end|> is, rather than words.
     std::set<std::string> special = {};
+
+    /// Which are read whole in a prompt, as a special token is, and shown
+    /// when they are said, as a word is: Qwen's <think> and </think>.
+    std::set<std::string> marks = {};
 
     /// Tokens it has and does not say.
     std::vector<std::string> knows = {};
@@ -76,7 +84,7 @@ struct ScriptedModel {
             tokens.emplace_back(name);
             types.push_back(6);
         }
-        std::map<std::string, int> known;
+        std::map<std::string, int> known{{"</s>", 2}};
         const auto                 add = [&](const std::string& text) {
             if (known.emplace(text, static_cast<int>(tokens.size())).second) {
                 // A space is written as the lower one eighth block.
@@ -85,7 +93,7 @@ struct ScriptedModel {
                     spelled += c == ' ' ? std::string("\xE2\x96\x81") : std::string(1, c);
                 }
                 tokens.push_back(spelled);
-                types.push_back(special.count(text) != 0 ? 3 : 1);
+                types.push_back(special.count(text) != 0 ? 3 : marks.count(text) != 0 ? 4 : 1);
             }
             return known[text];
         };
@@ -133,10 +141,11 @@ struct ScriptedModel {
                 by_token[token * width + (said == script.end() - 1 ? 0 : static_cast<int>(said - script.begin()) + 1)] = 1.0F;
             }
         }
-        // And what it says there.
+        // And what it says there, far enough ahead of everything else to be
+        // said at any temperature.
         float* output = make("output.weight", width, n_vocab, 0.0F);
         for (int step = 0; step < steps; ++step) {
-            output[script[static_cast<std::size_t>(step)] * width + step] = 1.0F;
+            output[script[static_cast<std::size_t>(step)] * width + step] = 16.0F;
         }
         // One layer that adds nothing.
         make("output_norm.weight", width, 0, 1.0F);
@@ -186,6 +195,26 @@ struct ScriptedModel {
         return written;
     }
 };
+
+/// A template that ends the prompt in the level it was told, for a scripted
+/// model to answer to. It takes three, as gpt-oss does, refuses any other word, as
+/// Qwen 3.8's does, and will not write a conversation with a riddle in it.
+inline constexpr const char* kLevelTemplate = R"({%- set level = reasoning_effort | default('unasked') -%}
+{%- if level not in ('unasked', 'low', 'medium', 'high') -%}{{- raise_exception('Unexpected reasoning effort ' ~ level) -}}{%- endif -%}
+{%- for message in messages -%}
+{%- if 'riddle' in message.content -%}{{- raise_exception('No riddles') -}}{%- endif -%}
+{{- message.role + ': ' + message.content + '\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<' ~ level ~ '>' -}}{%- endif -%})";
+
+/// A model that says which level its prompt told it.
+inline ScriptedModel says_its_level() {
+    ScriptedModel script;
+    script.says    = {"Unasked", "</s>", "<low>", "Low", "</s>", "<medium>", "Medium", "</s>", "<high>", "High"};
+    script.special = {"<low>", "<medium>", "<high>"};
+    script.chat_template = kLevelTemplate;
+    return script;
+}
 
 /// Whether a case that loads a model has a runtime to load one with, which is
 /// where a model is named.

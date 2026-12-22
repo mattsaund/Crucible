@@ -25,6 +25,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -57,6 +58,12 @@ public:
         ModelParams                     params;
         ChatSink                        sink;
         std::function<void(ChatResult)> done;
+
+        /// How hard to think, as ChatRequest has it. A thinking block the
+        /// prompt opens for it is handed on as the start tag the model would
+        /// have written, so that whoever sorts the reply knows where it
+        /// begins.
+        std::string effort = {};
     };
 
     /// Answers from `model`, `slots` at a time: no more than the context

@@ -1723,9 +1723,6 @@ nlohmann::json Engine::serve(const std::string& method, const nlohmann::json& pa
             throw std::runtime_error("the delegator is not loaded");
         }
         std::vector<ChatMessage> messages;
-        if (model->takes_effort()) {
-            messages.push_back({"system", "Reasoning: low"});
-        }
         for (const json& one : params.value("messages", json::array())) {
             messages.push_back({one.value("role", "user"), one.value("content", "")});
         }
@@ -1740,7 +1737,7 @@ nlohmann::json Engine::serve(const std::string& method, const nlohmann::json& pa
         ChatSink       sink;
         sink.on_text = [&](std::string_view chunk) { reply += filter.feed(chunk).answer; };
         sink.cancel  = cancel;
-        model->chat(ChatRequest{messages, asked, {}}, sink);
+        model->chat(ChatRequest{messages, asked, "low"}, sink);
         reply += filter.flush().answer;
         return json{{"text", reply}};
     }

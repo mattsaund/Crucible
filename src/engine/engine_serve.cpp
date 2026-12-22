@@ -34,20 +34,6 @@
 namespace crucible {
 namespace {
 
-/// `messages` with the line a reasoning model reads its effort from, which
-/// gpt-oss takes from the system message (see Config::reasoning_effort).
-std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& effort) {
-    const std::string line = "Reasoning: " + effort;
-    for (ChatMessage& message : messages) {
-        if (message.role == "system") {
-            message.content += "\n" + line;
-            return messages;
-        }
-    }
-    messages.insert(messages.begin(), ChatMessage{"system", line});
-    return messages;
-}
-
 /// Whether the conversation has a call in it, or a call's result: a turn
 /// only a chat template can write.
 bool has_tool_turns(const nlohmann::json& chat) {
@@ -462,18 +448,11 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
             out.error  = "This model reads no pictures";
             return out;
         }
-        // A model here reads its effort from the system message, as the level
-        // nearest the one asked that it takes; a provider's is sent it as a
-        // field of the request.
-        const std::string level = ask.effort == "none" || params.remote()
-                                      ? std::string()
-                                      : reasoning::nearest(model.reasoning().levels, ask.effort);
-        const std::vector<ChatMessage> messages = !level.empty() ? with_effort(ask.messages, level) : ask.messages;
         // Measured before it is sent rather than cut to fit: a model that
         // silently loses the start of a conversation, its instructions with
         // it, answers some other question. This waits for whoever is
         // answering with the model, since it reads the model's template.
-        const int asked = model.prompt_tokens(messages);
+        const int asked = model.prompt_tokens(ask.messages);
         if (asked >= context) {
             return too_long(asked);
         }
@@ -521,7 +500,7 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         const bool             none     = ask.effort == "none";
         const std::string_view effort   = none ? std::string_view() : std::string_view(ask.effort);
         const std::string_view thinking = none ? "off" : effort.empty() ? "" : "on";
-        const ChatResult result = model.chat(ChatRequest{messages, params, effort, thinking}, chat_sink);
+        const ChatResult result = model.chat(ChatRequest{ask.messages, params, effort, thinking}, chat_sink);
         sort(filter.flush());
         if (!result.error.empty()) {
             out.status = 502;

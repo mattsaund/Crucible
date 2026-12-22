@@ -372,16 +372,9 @@ def system_prompt(params, seat, tools=True):
     """The expert's instructions for this turn, from the person's own prompt
     and what the seated model can do. Without `tools`, the same with none
     offered: the round that answers from what the turn found."""
-    text = params.get("system_prompt", "")
-    # The level the seated model takes nearest the one asked of its seat, as
-    # the core worked it out (gpt-oss reads low, medium or high). The box's
-    # setting as it stands for a core that does not say.
-    effort = seat["effort"] if "effort" in seat else params.get("effort", "")
-    if effort and not seat.get("remote") and seat.get("takes_effort") and not seat.get("native"):
-        # Where a local reasoning model looks for it. A provider takes it as a
-        # field of the request instead, which the core sends with each round.
-        text += "\n\nReasoning: " + effort
-    text += MARKDOWN
+    # Not how hard to think: the core tells each model that with the round, in
+    # the way the model takes it (LoadedModel::chat, remote_model.cpp).
+    text = params.get("system_prompt", "") + MARKDOWN
     if not tools:
         # A model told it has tools reaches for them: a fine-tuned 3B asked
         # who wrote Hamlet called them until the turn ran out.

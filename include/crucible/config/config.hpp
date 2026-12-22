@@ -575,12 +575,11 @@ struct Config {
     /// (ModelParams::effort), and turned into the nearest level each model
     /// takes (reasoning::nearest).
     ///
-    /// A model on this machine is given it the way its template reads it: as
-    /// `reasoning_effort` to a template that takes one, or, through the lines
-    /// every model can be told to write, as `Reasoning: <level>` in the
-    /// system message, where gpt-oss expects it. A provider's is sent it as a
-    /// field of the request. Measured on gpt-oss-20b: high produces more
-    /// working than low on every prompt that produced any.
+    /// A model on this machine is told it through its chat template, which
+    /// takes it as `reasoning_effort` and writes it where the model reads it.
+    /// A provider's is sent it as a field of the request. Measured on
+    /// gpt-oss-20b: high produces more working than low on every prompt that
+    /// produced any.
     ///
     /// "none" in a file is read as `thinking` off and this left empty, which
     /// is what it meant to 1.6.0.

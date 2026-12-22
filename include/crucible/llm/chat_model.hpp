@@ -77,10 +77,11 @@ struct ChatRequest {
     /// or empty to leave it to the model. Each model is sent the nearest level
     /// it takes (reasoning::nearest).
     ///
-    /// Here rather than in the system prompt because the two kinds of model
-    /// want it in different places. A local one reads it as a line of the
-    /// prompt, which the engine writes; a provider takes it as a field of the
-    /// request, and a stray "Reasoning: high" in its system prompt is noise.
+    /// Here rather than in the system prompt because each kind of model wants
+    /// it in a place of its own. One on this machine is told through its chat
+    /// template, which writes it where the model was trained to read it (see
+    /// LoadedModel::chat). A provider takes it as a field of the request. A
+    /// stray "Reasoning: high" in the system prompt of either is noise.
     std::string_view effort;
 
     /// Whether a model that can think or not should: "on", "off", or empty

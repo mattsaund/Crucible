@@ -253,22 +253,6 @@ constexpr int kMostAtOnce = 32;
 /// sooner.
 constexpr int kMostOnProcessor = 8;
 
-/// `messages` with the line a reasoning model reads its effort from, which
-/// gpt-oss takes from the system message, as the server and the chat give
-/// it (see Config::reasoning_effort). Without it a run at "high" was a run
-/// at the model's own default that said "high".
-std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& effort) {
-    const std::string line = "Reasoning: " + effort;
-    for (ChatMessage& message : messages) {
-        if (message.role == "system") {
-            message.content += "\n" + line;
-            return messages;
-        }
-    }
-    messages.insert(messages.begin(), ChatMessage{"system", line});
-    return messages;
-}
-
 /// One answer as it arrives: sorted into what it says and the thinking it
 /// did, and watched for going in circles.
 struct Reply {
@@ -621,11 +605,9 @@ json Engine::serve_bench(const std::string& method, const json& params) {
         asked.repeat_penalty = 1.0F;
         asked.seed           = 1234;
         asked.max_tokens     = std::clamp(params.value("max_tokens", 2048), 16, 32768);
-        // The level the model takes nearest the one the run asked for: a
-        // template may refuse the rest outright.
-        const std::string effort =
-            reasoning::nearest(bench->model->reasoning().levels, params.value("effort", std::string()));
-        const bool        steer  = !effort.empty() && bench->model->takes_effort();
+        // How hard it thinks, which each model is told as it takes it: a run
+        // at "high" that never said so was a run at the model's own default.
+        const std::string effort = params.value("effort", std::string());
         const bool        sorted = bench->model->reasons_inline();
         std::vector<BatchChat::Ask> asks;
         for (const json& item : params.value("items", json::array())) {
@@ -637,8 +619,9 @@ json Engine::serve_bench(const std::string& method, const json& params) {
             reply->key              = item.value("key", std::string());
             reply->inline_reasoning = sorted;
             BatchChat::Ask ask;
-            ask.messages       = steer ? with_effort(std::move(messages), effort) : std::move(messages);
+            ask.messages       = std::move(messages);
             ask.params         = asked;
+            ask.effort         = effort;
             ask.sink.on_text   = [reply](std::string_view chunk) { reply->take(chunk); };
             ask.sink.cancel    = [reply, stopped] { return reply->looped || stopped(); };
             // The bench model outlives its batch, which tells every question

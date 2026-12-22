@@ -284,13 +284,37 @@ bool inside_thinking(const std::string& opening, const std::string& open, const 
 
 namespace {
 
-/// `messages` as `templates` writes them for a reply without thinking, told
-/// as open_chat tells it: enable_thinking off, "none" as the effort where
-/// that is how the template hears it (`off_is_none`), and a thinking block it
-/// opens all the same shut after the prompt. Empty when it will not render
-/// them.
-std::string unthinking(const common_chat_templates* templates, const std::vector<ChatMessage>& messages,
-                       bool off_is_none) {
+/// Tell a template how hard to think, in the variables it reads: the level
+/// `profile` takes nearest `effort`, since a template can refuse the rest
+/// outright (Qwen 3.8's takes low, medium and xhigh, and raises on max), or to
+/// leave its thinking out, for "none" and for `thinking` "off". True when it
+/// is to be left out.
+bool tell(common_chat_templates_inputs& inputs, const reasoning::Profile& profile, std::string_view effort,
+          std::string_view thinking) {
+    const bool none = effort == "none" || thinking == "off";
+    if (none && profile.thinking != reasoning::Thinking::Always) {
+        // Read by a template that can leave its thinking out (Qwen3's writes
+        // an empty block), and by one that takes "none" as its effort
+        // (Inkling 2 Mini's). One that opens a block whatever it is told has
+        // it shut after the prompt instead: see `closing` in open_chat.
+        inputs.enable_thinking = false;
+        if (profile.off_is_none) {
+            inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json("none").dump();
+        }
+    } else if (const std::string level = reasoning::nearest(profile.levels, effort); !level.empty()) {
+        // The template's own variable, which gpt-oss's writes into its
+        // system message.
+        inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json(level).dump();
+    }
+    return none;
+}
+
+/// `messages` as `templates` writes them, told as `tell` says. See
+/// detail::told_prompt.
+std::string told(const common_chat_templates* templates, const reasoning::Profile& profile,
+                 const std::vector<ChatMessage>& messages, std::string_view effort, std::string_view thinking,
+                 std::string& opened) {
+    opened.clear();
     common_chat_templates_inputs inputs;
     for (const ChatMessage& message : messages) {
         common_chat_msg one;
@@ -299,17 +323,18 @@ std::string unthinking(const common_chat_templates* templates, const std::vector
         inputs.messages.push_back(std::move(one));
     }
     inputs.add_generation_prompt = true;
-    inputs.enable_thinking       = false;
     inputs.reasoning_format      = COMMON_REASONING_FORMAT_AUTO;
-    if (off_is_none) {
-        inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json("none").dump();
-    }
+    const bool none              = tell(inputs, profile, effort, thinking);
     try {
         const common_chat_params made   = common_chat_templates_apply(templates, inputs);
         std::string              prompt = made.prompt.str();
         if (!made.thinking_end_tags.empty()
             && detail::inside_thinking(made.generation_prompt, made.thinking_start_tag, made.thinking_end_tags)) {
-            prompt += made.thinking_end_tags.front();
+            if (none) {
+                prompt += made.thinking_end_tags.front();
+            } else {
+                opened = made.thinking_start_tag;
+            }
         }
         return prompt;
     } catch (const std::exception&) {
@@ -321,31 +346,95 @@ std::string unthinking(const common_chat_templates* templates, const std::vector
 
 namespace detail {
 
-std::string unthinking_prompt(const std::string& source, const std::vector<ChatMessage>& messages) {
+std::string told_prompt(const std::string& source, const std::vector<ChatMessage>& messages, std::string_view effort,
+                        std::string_view thinking, std::string* opened) {
     common_chat_templates_ptr templates;
     try {
         templates = common_chat_templates_init(nullptr, source, "", "");
     } catch (const std::exception&) {
         return {};
     }
-    return templates ? unthinking(templates.get(), messages, reasoning::from_template(source).off_is_none)
-                     : std::string();
+    std::string       tag;
+    const std::string prompt = templates ? told(templates.get(), reasoning::from_template(source), messages, effort,
+                                                thinking, tag)
+                                         : std::string();
+    if (opened != nullptr) {
+        *opened = tag;
+    }
+    return prompt;
 }
 
 }  // namespace detail
 
-std::string LoadedModel::chat_prompt(const ChatRequest& request, const std::vector<ChatMessage>& messages) {
+nlohmann::json open_message(const ChatMessage& message, std::vector<ChatImage>& images) {
+    if (message.images.empty()) {
+        return nlohmann::json{{"role", message.role}, {"content", message.content}};
+    }
+    nlohmann::json parts = nlohmann::json::array();
+    for (const ChatImage& image : message.images) {
+        parts.push_back(nlohmann::json{{"type", "media_marker"}});
+        images.push_back(image);
+    }
+    parts.push_back(nlohmann::json{{"type", "text"}, {"text", message.content}});
+    return nlohmann::json{{"role", message.role}, {"content", std::move(parts)}};
+}
+
+std::optional<ChatResult> LoadedModel::chat_as_told(const ChatRequest& request, const ChatSink& sink) {
+    OpenChat asked;
+    for (const ChatMessage& message : request.messages) {
+        // A model that reads no pictures is asked in the words alone, which
+        // say what they were.
+        asked.messages.push_back(sees_images() ? open_message(message, asked.images)
+                                               : nlohmann::json{{"role", message.role}, {"content", message.content}});
+    }
+    asked.effort      = std::string(request.effort);
+    asked.thinking    = std::string(request.thinking);
+    asked.reads_lines = true;
+    asked.passing     = request.passing;
+    asked.params      = request.params;
+    OpenChatSink to;
+    to.cancel     = sink.cancel;
+    to.on_reading = sink.on_reading;
+    to.on_delta   = [&sink](const OpenChatDelta& delta) {
+        if (!delta.reasoning.empty() && sink.on_reasoning) {
+            sink.on_reasoning(delta.reasoning);
+        }
+        if (!delta.content.empty() && sink.on_text) {
+            sink.on_text(delta.content);
+        }
+    };
+    const OpenChatResult answered = open_chat(asked, to);
+    if (answered.refused || answered.untemplated || answered.too_long > 0) {
+        return std::nullopt;
+    }
+    ChatResult result;
+    result.stats = answered.stats;
+    result.error = answered.error;
+    return result;
+}
+
+std::string LoadedModel::chat_prompt(const std::vector<ChatMessage>& messages, const std::string& effort,
+                                     std::string& opened) {
     const std::lock_guard<std::recursive_mutex> lock(use_);
-    if ((request.thinking == "off" || request.effort == "none") && reasoning().can_switch()) {
-        std::string                  why;
-        const common_chat_templates* templates = chat_templates(why);
-        if (templates != nullptr) {
-            if (std::string prompt = unthinking(templates, messages, reasoning().off_is_none); !prompt.empty()) {
-                return prompt;
-            }
+    opened.clear();
+    const reasoning::Profile profile = reasoning();
+    const std::string        level   = reasoning::nearest(profile.levels, effort);
+    if (level.empty()) {
+        return format_chat(messages, /*add_assistant_prefix=*/true);
+    }
+    // gpt-oss reads its effort from the system message as well, and has been
+    // asked there for as long as the Bench's board has had results: written
+    // its own way now, a new result could not stand beside an old one. No
+    // other template reads the line, so those are told in their own variable.
+    const char* source = llama_model_chat_template(model_, nullptr);
+    std::string why;
+    const common_chat_templates* templates = chat_templates(why);
+    if (templates != nullptr && source != nullptr && !detail::is_harmony(source)) {
+        if (std::string prompt = told(templates, profile, messages, level, {}, opened); !prompt.empty()) {
+            return prompt;
         }
     }
-    return format_chat(messages, /*add_assistant_prefix=*/true);
+    return format_chat(detail::with_effort(messages, level), /*add_assistant_prefix=*/true);
 }
 
 const common_chat_templates* LoadedModel::chat_templates(std::string& error) {
@@ -428,26 +517,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     }
     inputs.json_schema      = request.schema;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-    // What this template takes: the levels it reads and how its thinking is
-    // switched. A level it does not take is the nearest one it does, since a
-    // template can refuse the rest outright (Qwen 3.8's takes low, medium
-    // and xhigh, and raises on max).
-    const reasoning::Profile profile  = reasoning();
-    const bool               no_think = request.effort == "none" || request.thinking == "off";
-    if (no_think && profile.thinking != reasoning::Thinking::Always) {
-        // Read by a template that can leave its thinking out (Qwen3's writes
-        // an empty block), and by one that takes "none" as its effort
-        // (Inkling 2 Mini's). One that opens a block whatever it is told is
-        // shut below instead: see `closing`.
-        inputs.enable_thinking = false;
-        if (profile.off_is_none) {
-            inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json("none").dump();
-        }
-    } else if (const std::string level = reasoning::nearest(profile.levels, request.effort); !level.empty()) {
-        // The template's own variable, which gpt-oss's writes into its
-        // system message.
-        inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json(level).dump();
-    }
+    const bool no_think     = tell(inputs, reasoning(), request.effort, request.thinking);
 
     // The pictures' bytes, and which message each came with: a picture's
     // place is its part of the message, in the order the parts come.

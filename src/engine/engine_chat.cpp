@@ -475,7 +475,6 @@ void Engine::handle(const Request& request) {
     asked["turn"]          = turn;
     asked["attachments"]   = names;
     asked["system_prompt"] = chat->config.system_prompt;
-    asked["effort"]        = chat->config.reasoning_effort;
     asked["web_search"]    = chat->config.tools.web_search;
     asked["search_rounds"] = chat->config.tools.search_rounds;
     asked["actions"]       = chat->config.tools.actions;
@@ -617,14 +616,8 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         chat->reasoning              = model.reasoning();
         chat->asked_for              = reasoning::asked_of(chat->config, chat->params);
         const std::string lines      = tools::workshop_instructions(chat->workshop);
-        // The effort a model here reads from its system message, when it is
-        // told the lines rather than offered the tools (see system_prompt in
-        // chat.py): the level it takes nearest the one asked.
-        const std::string effort =
-            chat->params.remote() ? std::string() : reasoning::nearest(chat->reasoning.levels, chat->asked_for.effort);
         return json{{"ok", true}, {"remote", chat->params.remote()},
                     {"sees_images", model.sees_images()}, {"takes_effort", model.takes_effort()},
-                    {"effort", effort},
                     {"thinking", std::string(reasoning::thinking_word(chat->reasoning.thinking))},
                     {"workshop", chat->workshop.enabled},
                     {"native", chat->native},
@@ -700,21 +693,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         const bool             native = chat->native && params.value("native", false);
         json                   wire   = json::array();
         std::vector<ChatImage> wire_images;
-        const auto             wired = [&wire_images](const ChatMessage& message) {
-            if (message.images.empty()) {
-                return json{{"role", message.role}, {"content", message.content}};
-            }
-            json parts = json::array();
-            for (const ChatImage& image : message.images) {
-                parts.push_back(json{{"type", "media_marker"}});
-                wire_images.push_back(image);
-            }
-            parts.push_back(json{{"type", "text"}, {"text", message.content}});
-            return json{{"role", message.role}, {"content", std::move(parts)}};
-        };
         if (native) {
             for (const ChatMessage& message : messages) {
-                wire.push_back(wired(message));
+                wire.push_back(open_message(message, wire_images));
             }
         }
         for (const json& one : params.value("messages", json::array())) {
@@ -726,7 +707,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                 if (held != chat->pictures.end()) {
                     ChatMessage shown{"user", "That is the picture."};
                     shown.images = held->second;
-                    wire.push_back(wired(shown));
+                    wire.push_back(open_message(shown, wire_images));
                 }
                 continue;
             }

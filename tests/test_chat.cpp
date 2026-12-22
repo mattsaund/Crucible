@@ -1746,6 +1746,55 @@ TEST(a_local_experts_turn_ends_where_it_writes_its_end_of_turn_out) {
     }
 }
 
+TEST(a_seats_effort_reaches_a_model_here_whose_template_has_no_tools) {
+    // Only where a model is named. A template with no way to write tools is
+    // asked in plain turns, and those told a model how hard to think in a
+    // line of its instructions, which gpt-oss reads and no other does. This
+    // one says which level its own template was given.
+    if (test_model().empty()) {
+        return;
+    }
+    TempDir                     made;
+    const std::filesystem::path file = made.path() / "level.gguf";
+    CHECK(says_its_level().write(file));
+    Rig rig(json{{"replies", json::array()}},
+            [&](Config& config) {
+                config.reasoning_effort = "max";
+                for (const char* seat : {"programming", "writing"}) {
+                    local_seat(config, seat, file);
+                    config.experts[seat].n_ctx      = 2048;
+                    config.experts[seat].max_tokens = 64;
+                }
+                config.experts["writing"].effort = "medium";
+                config.router.model              = file.string();
+            },
+            /*with_project=*/false, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // The box's, as the nearest level the model takes, and the seat's own.
+    CHECK_EQ(rig.ask("Hello", ExpertId("programming")).reply, std::string("High"));
+    CHECK_EQ(rig.ask("Hello", ExpertId("writing")).reply, std::string("Medium"));
+
+    // What the delegator writes itself is a few words, and it is told so.
+    rig.engine().choose(std::nullopt, false);
+    rig.engine().name_session("one", {}, "Question: Hello\nAnswer: High");
+    std::vector<Engine::SessionName> names;
+    CHECK(eventually(
+        [&] {
+            for (Engine::SessionName& name : rig.engine().take_session_names()) {
+                names.push_back(std::move(name));
+            }
+            return !names.empty();
+        },
+        60.0));
+    CHECK(!names.empty() && names.front().name == "Low");
+    if (!names.empty()) {
+        std::printf("      named: %s\n", names.front().name.c_str());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The box's expert, loaded at once, and what stays beside it
 

@@ -167,12 +167,18 @@ std::string why_unreadable(const std::string& source);
 /// and none of the tags in `closes` after it.
 bool inside_thinking(const std::string& opening, const std::string& open, const std::vector<std::string>& closes);
 
-/// `messages` as the chat template `source` writes them for a reply without
-/// thinking, which is how LoadedModel::chat asks a model whose thinking
-/// switches when thinking is off. Empty when the template will not render
-/// them.
-std::string unthinking_prompt(const std::string& source, const std::vector<ChatMessage>& messages);
+/// `messages` as the chat template `source` writes them when it is told how
+/// hard to think, by an effort and by thinking switched on or off as
+/// ChatRequest has them. `opened`, when given, is the start tag of a thinking
+/// block that leaves the reply inside of. Empty when the template will not
+/// render them.
+std::string told_prompt(const std::string& source, const std::vector<ChatMessage>& messages, std::string_view effort,
+                        std::string_view thinking, std::string* opened = nullptr);
 
 }  // namespace detail
+
+/// `message` as OpenChat::messages has one: each picture's place ahead of the
+/// words it came with, and its bytes added to `images`.
+nlohmann::json open_message(const ChatMessage& message, std::vector<ChatImage>& images);
 
 }  // namespace crucible

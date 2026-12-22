@@ -156,6 +156,19 @@ bool LoadedModel::sees_images() const {
 
 ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
     const std::lock_guard<std::recursive_mutex> lock(use_);
+    const reasoning::Profile profile = reasoning();
+    const std::string        level   = reasoning::nearest(profile.levels, request.effort);
+    const bool               off     = request.thinking == "off" || request.effort == "none";
+    if (!level.empty() || (off && profile.can_switch())) {
+        if (std::optional<ChatResult> answered = chat_as_told(request, sink)) {
+            return *std::move(answered);
+        }
+        // Its template will not write this conversation, so nothing can be
+        // switched. The effort is left where gpt-oss looks for it.
+        const std::vector<ChatMessage> messages =
+            level.empty() ? request.messages : detail::with_effort(request.messages, level);
+        return chat(ChatRequest{messages, request.params, {}, {}, request.passing}, sink);
+    }
     if (sees_images()
         && std::any_of(request.messages.begin(), request.messages.end(),
                        [](const ChatMessage& m) { return !m.images.empty(); })) {
@@ -163,8 +176,8 @@ ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
     }
     ChatResult result;
     passing_     = request.passing;
-    result.stats = generate_until(chat_prompt(request, request.messages), request.params, sink.on_text, sink.cancel,
-                                  {}, sink.on_reading, turn_end());
+    result.stats = generate_until(format_chat(request.messages, /*add_assistant_prefix=*/true), request.params,
+                                  sink.on_text, sink.cancel, {}, sink.on_reading, turn_end());
     return result;
 }
 
@@ -287,6 +300,18 @@ std::string harmony_chat(const std::vector<ChatMessage>& messages, bool add_assi
         out += "<|start|>assistant";
     }
     return out;
+}
+
+std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& level) {
+    const std::string line = "Reasoning: " + level;
+    for (ChatMessage& message : messages) {
+        if (message.role == "system") {
+            message.content += "\n" + line;
+            return messages;
+        }
+    }
+    messages.insert(messages.begin(), ChatMessage{"system", line});
+    return messages;
 }
 
 std::size_t reusable_prefix(const std::vector<llama_token>& cached,
@@ -938,7 +963,7 @@ ChatResult LoadedModel::chat_with_pictures(const ChatRequest& request, const Cha
             marked[m].content = markers[m] + marked[m].content;
             marked[m].images.clear();
         }
-        return chat_prompt(request, marked);
+        return format_chat(marked, /*add_assistant_prefix=*/true);
     };
     const detail::Aborting aborting(ctx_, sink.cancel);
     result.error = read_pictures(blobs, owners, render, request.params, sink.cancel, result.stats);

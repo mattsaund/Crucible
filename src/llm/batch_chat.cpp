@@ -223,7 +223,11 @@ void BatchChat::run() {
         slot.ask    = std::move(ask);
         slot.result = ChatResult{};
         slot.began  = Clock::now();
-        slot.prompt = tokenize(vocab, model_.format_chat(slot.ask.messages, /*add_assistant_prefix=*/true));
+        std::string opened;
+        slot.prompt = tokenize(vocab, model_.chat_prompt(slot.ask.messages, slot.ask.effort, opened));
+        if (!opened.empty() && slot.ask.sink.on_text) {
+            slot.ask.sink.on_text(opened);
+        }
         if (slot.prompt.size() >= room) {
             // The tail, as LoadedModel::generate keeps it: the end of a
             // conversation matters more than its start.

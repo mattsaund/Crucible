@@ -745,23 +745,14 @@ class OneRound(unittest.TestCase):
         self.assertEqual(core.opened["system"],
                          "You are helpful." + chat.MARKDOWN + "\n\nSEARCH TOOLS\n\nTOOLS")
 
-    def test_the_effort_is_a_line_for_a_local_model_that_takes_one_and_nothing_otherwise(self):
-        core = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True}), effort="high")
-        self.assertTrue(core.opened["system"].startswith("You are helpful.\n\nReasoning: high\n\n"))
-        remote = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True, "remote": True}),
-                     effort="high")
-        self.assertNotIn("Reasoning:", remote.opened["system"])
-        plain = run(ScriptedCore([said("Hi.")]), effort="high")
-        self.assertNotIn("Reasoning:", plain.opened["system"])
-
-    def test_the_effort_is_the_level_the_core_says_the_seat_takes(self):
-        # The core turns the seat's own effort, or the box's, into the nearest
-        # level the model takes, and that is the line: gpt-oss has no "max".
-        core = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True, "effort": "high"}), effort="max")
-        self.assertTrue(core.opened["system"].startswith("You are helpful.\n\nReasoning: high\n\n"))
-        # The model's own default, said as no level at all.
-        unset = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True, "effort": ""}), effort="max")
-        self.assertNotIn("Reasoning:", unset.opened["system"])
+    def test_how_hard_to_think_is_no_line_of_the_instructions(self):
+        # Every model is told by the core, with the round: one here through
+        # its own template, where a line in the instructions was read as part
+        # of them by all but gpt-oss, and a provider's as a field.
+        for seat in ({}, {"native": True}, {"remote": True}):
+            core = run(ScriptedCore([said("Hi.")], seat=dict(seat, takes_effort=True, effort="high")), effort="high")
+            self.assertNotIn("Reasoning", core.opened["system"])
+            self.assertNotIn("high", core.opened["system"])
 
     def test_without_tools_or_search_a_turn_is_one_round_whatever_it_says(self):
         core = run(ScriptedCore([said("READ: notes.txt")], seat={"workshop": False, "tools": ""}))

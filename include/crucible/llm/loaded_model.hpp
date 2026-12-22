@@ -63,6 +63,10 @@ bool is_harmony(std::string_view chat_template);
 /// See LoadedModel::format_chat.
 std::string harmony_chat(const std::vector<ChatMessage>& messages, bool add_assistant_prefix);
 
+/// `messages` with the line gpt-oss reads its effort from at the end of the
+/// system message, for a prompt the model's own template does not write.
+std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& level);
+
 /// `cancel` asked inside a decode of `ctx` as well as between them, for as
 /// long as this lives. See loaded_model.cpp.
 class Aborting {
@@ -93,6 +97,11 @@ public:
 
     /// Render the conversation through the model's own template and generate
     /// from it. The whole of what answering means for a model that is here.
+    ///
+    /// An effort, or thinking switched off, is asked for through open_chat,
+    /// since only the template itself can be told either and only its parser
+    /// knows how the reply it asks for is laid out. The thinking then comes
+    /// on `on_reasoning`, already apart from the answer.
     ChatResult chat(const ChatRequest& request, const ChatSink& sink) override;
 
     /// Measured through this model's tokenizer and its chat template, which is
@@ -103,10 +112,8 @@ public:
 
     bool reasons_inline() const override { return true; }
 
-    /// A template that reads an effort: gpt-oss's harmony format, which
-    /// reads `Reasoning: <level>` from the system message, and those that
-    /// take `reasoning_effort` as a variable (Qwen 3.8, Inkling 2 Mini). See
-    /// Config::reasoning_effort.
+    /// A template that takes `reasoning_effort` as a variable (gpt-oss, Qwen
+    /// 3.8, Inkling 2 Mini). See Config::reasoning_effort.
     bool takes_effort() const override;
 
     /// What this model's chat template takes, found by rendering it the
@@ -226,12 +233,17 @@ private:
     /// compare against.
     ChatResult chat_with_pictures(const ChatRequest& request, const ChatSink& sink);
 
-    /// The prompt `request` is answered from, for `messages`: the chat's own
-    /// way of writing a conversation (format_chat), which has no word for
-    /// thinking, or, when thinking is switched off on a model whose thinking
-    /// switches, the model's own template told so, as open_chat tells it.
-    /// The chat's own way still where the template will not render them.
-    std::string chat_prompt(const ChatRequest& request, const std::vector<ChatMessage>& messages);
+    /// `request`, which says something only the model's own template can be
+    /// told, answered through it. None when the template will not write this
+    /// conversation, or writes it longer than the context: nothing has been
+    /// said then, and the chat's own way of asking is left.
+    std::optional<ChatResult> chat_as_told(const ChatRequest& request, const ChatSink& sink);
+
+    /// The prompt for `messages` at `effort`, for BatchChat, which reads many
+    /// replies at once and so none of them through open_chat. `opened` is the
+    /// start tag of a thinking block the prompt leaves the reply inside of,
+    /// and empty when there is none.
+    std::string chat_prompt(const std::vector<ChatMessage>& messages, const std::string& effort, std::string& opened);
 
     /// chat_with_pictures' first half, which open_chat shares: the pictures'
     /// bytes, `blobs`, decoded and read through the projector into a context
