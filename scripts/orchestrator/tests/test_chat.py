@@ -429,6 +429,11 @@ class TheCheckBeforeItEnds(unittest.TestCase):
             for prompt in ("What is in big.js?", "What is in a.pdf?", "What is in gone.txt?"):
                 self.assertEqual(ask(prompt).sent[0], [], prompt)
             self.assertEqual(ask("Compare b.txt, c.txt and d.txt").actions, ["read b.txt", "read c.txt"])
+            # And one that would fill much of a small context.
+            with open(os.path.join(root, "some.js"), "w") as file:
+                file.write("x" * 1000)
+            self.assertEqual([len(ask("What is in some.js?", size=size).sent[0]) for size in (2000, 4000, 0)],
+                             [0, 2, 2])
 
     def test_a_long_folder_is_cut_and_says_how_much_was_left_out(self):
         first = chat.steps.first_lines

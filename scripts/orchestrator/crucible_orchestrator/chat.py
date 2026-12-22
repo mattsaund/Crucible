@@ -194,11 +194,13 @@ REWRITTEN_ENOUGH = ("You have rewritten what you wrote in {} {} times in a row, 
                     "tools, and answer now: say what you did, and what is left.")
 
 # How much of the project's folder a prompt that asks for work opens with, and
-# how many of the files a prompt names, each no larger than this.
+# how many of the files a prompt names, each no larger than this, nor than an
+# eighth of the expert's context at three or four bytes a token.
 LOOK_LINES = 60
 LOOK_CHARS = 2000
 LOOK_FILES = 2
 LOOK_BYTES = 12000
+LOOK_OF_CONTEXT = 0.4    # bytes for each token of it
 
 # Said in place of replacing a file whose inside this request has not seen.
 NOT_LOOKED = ("{} is there already, and you had not looked at it, so it was not replaced. This is what "
@@ -1394,9 +1396,10 @@ class Turn:
     def read_whole(self, path):
         """What reading `path` says, shown with what the prompt has done. None
         for a file too large to read whole, or that is no text."""
+        most = min(LOOK_BYTES, self.size * LOOK_OF_CONTEXT) if self.size > 0 else LOOK_BYTES
         try:
             where = os.path.join(self.params.get("root", ""), path)
-            if not os.path.isfile(where) or os.path.getsize(where) > LOOK_BYTES or not steps.is_text(where):
+            if not os.path.isfile(where) or os.path.getsize(where) > most or not steps.is_text(where):
                 return None
         except OSError:
             return None

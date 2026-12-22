@@ -115,6 +115,8 @@ ___
 - **A change is a sentence.** "Make the button blue" is made and shown.
 - Every prompt is a turn of the conversation, so "now add dark mode" knows the
   project.
+- A prompt cut off by closing Crucible is kept with all that was done, and the
+  expert goes on from there when you ask.
 
 ### Code
 
