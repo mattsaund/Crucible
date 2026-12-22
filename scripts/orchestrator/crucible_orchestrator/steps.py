@@ -604,14 +604,18 @@ class Stuck:
 
     def failing(self, call, result):
         """`call` was run. How many times what it was at has failed now, or 0:
-        it worked, or it names nothing to be at."""
-        at = (call.get("argument") or "").strip()
+        it worked, or it names nothing to be at. Edits that did not go in are
+        all one thing, whatever they name: one expert put a sentence where the
+        file goes, another sentence each time, fifty-seven times."""
+        kind, at = call.get("kind", ""), (call.get("argument") or "").strip()
+        if kind in ("edit", "write"):
+            kind, at = "change", "a file"
         if result.get("changed"):
             self.failures = {}
+        key = (kind, at)
         if not at or result.get("ok", True):
-            self.failures.pop((call.get("kind", ""), at), None)
+            self.failures.pop(key, None)
             return 0
-        key = (call.get("kind", ""), at)
         self.failures[key] = self.failures.get(key, 0) + 1
         return self.failures[key]
 

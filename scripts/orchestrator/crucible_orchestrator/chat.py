@@ -180,12 +180,17 @@ CYCLING = ("The last several actions changed nothing and went round the same few
            "in the way.")
 
 # One thing failing over and over, each try a word off the last.
-FAILS = ("{} has failed {} times now. Sending it again much the same will fail again. {}")
-FAILS_EDIT = ("Read the file and copy the lines to change from it exactly, or write the whole file, "
-              "or say what is in the way.")
-FAILS_OTHER = "Go about it another way, or say what is in the way."
+FAILS = ("{} has failed {} times now. Sending it again much the same will fail again. Go about it "
+         "another way, or say what is in the way.")
 FAILED_ENOUGH = ("{} has failed {} times now. Stop calling tools, and answer now: say plainly that it "
                  "was not done, and what was in the way.")
+
+# The same of edits, whichever files they were to.
+EDITS_FAIL = ("{} edits in a row have not gone in, and another like them will not either. An edit names "
+              "the file on its first line, then the lines as they are in it now, and then as they should "
+              "be. Read the file and copy them from it, or write the whole file, or say what is in the way.")
+EDITS_FAILED_ENOUGH = ("{} edits in a row have not gone in. Stop calling tools, and answer now: say plainly "
+                       "that it was not done, and what was in the way.")
 
 # The same lines written over and over, with nothing tried in between.
 REWRITES = ("You have now rewritten what you wrote in {} {} times in a row. If what was asked for is in "
@@ -1322,13 +1327,15 @@ class Turn:
             fails, rewrites = stuck.failing(call, result), stuck.rewriting(call, result)
             if fails >= steps.FAILING_OVER or rewrites >= steps.REWRITING_OVER:
                 log[-1]["content"] += "\n\n" + (
-                    FAILED_ENOUGH.format(steps.spoken(call), fails) if fails else
-                    REWRITTEN_ENOUGH.format(stuck.file, rewrites))
+                    REWRITTEN_ENOUGH.format(stuck.file, rewrites) if not fails else
+                    EDITS_FAILED_ENOUGH.format(fails) if kind in ("write", "edit") else
+                    FAILED_ENOUGH.format(steps.spoken(call), fails))
                 final = True
                 continue
             if fails >= steps.FAILING_SAID:
-                log[-1]["content"] += "\n\n" + FAILS.format(
-                    steps.spoken(call), fails, FAILS_EDIT if kind in ("write", "edit") else FAILS_OTHER)
+                log[-1]["content"] += "\n\n" + (
+                    EDITS_FAIL.format(fails) if kind in ("write", "edit") else
+                    FAILS.format(steps.spoken(call), fails))
             elif rewrites and rewrites % steps.REWRITING_EVERY == 0:
                 log[-1]["content"] += "\n\n" + REWRITES.format(stuck.file, rewrites)
 

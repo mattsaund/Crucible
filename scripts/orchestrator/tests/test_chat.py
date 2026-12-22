@@ -461,16 +461,25 @@ class TheCheckBeforeItEnds(unittest.TestCase):
             self.assertEqual(core.ran, [("list", "."), ("read", "index.html"), ("write", "index.html")])
 
     def test_the_same_edit_failing_over_and_over_is_told_and_then_stopped(self):
-        # A word different every time, so none of them is the same call again.
-        tries = [said("EDIT: page.html\n<<<<<<< SEARCH\nold %d" % n) for n in range(12)]
+        # A word different every time, so none of them is the same call again,
+        # and now and then not even a file.
+        tries = [said("EDIT: %s\n<<<<<<< SEARCH\nold %d" % ("Made page.html blue" if n % 2 else "page.html", n))
+                 for n in range(12)]
         bad = {"ok": False, "summary": "a SEARCH block has no ======= line after it", "output": "error: that"}
         core = run(Coming(tries[:chat.steps.FAILING_OVER] + [said("It could not be changed.")], {"edit": bad}),
                    prompt="Make it blue")
         self.assertEqual(len(core.ran), chat.steps.FAILING_OVER)
-        self.assertNotIn("failed 2 times", core.sent[2][-1]["content"])
-        self.assertIn(chat.FAILS.format("EDIT: page.html", 3, chat.FAILS_EDIT), core.sent[3][-1]["content"])
-        self.assertIn(chat.FAILED_ENOUGH.format("EDIT: page.html", 6), core.sent[6][-1]["content"])
+        self.assertNotIn("in a row", core.sent[2][-1]["content"])
+        self.assertIn(chat.EDITS_FAIL.format(3), core.sent[3][-1]["content"])
+        self.assertIn(chat.EDITS_FAILED_ENOUGH.format(6), core.sent[6][-1]["content"])
         self.assertEqual(core.reply, "It could not be changed.")
+
+        # Anything else is counted by what it was at, and told by its name.
+        no = {"ok": False, "summary": "exit 2", "output": "error: exit 2"}
+        core = run(Coming([said("RUN: " + ("make" if n % 2 == 0 else "npm test")) for n in range(5)] +
+                          [said("It does not build.")], {"run": no}))
+        self.assertNotIn(" times now", core.sent[4][-1]["content"])
+        self.assertIn(chat.FAILS.format("RUN: make", 3), core.sent[5][-1]["content"])
 
     def test_no_file_changed_is_said_before_the_prompt_ends(self):
         bad = {"ok": False, "summary": "no such lines", "output": "error: no such lines"}
