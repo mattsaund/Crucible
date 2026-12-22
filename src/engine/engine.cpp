@@ -1265,14 +1265,15 @@ void Engine::release_router_between_routes(const CancelCallback& stale) {
 }
 
 void Engine::clear_for(const ModelParams& params) {
-    // What the API server answers with stays, since the next request is for
-    // it. Its model from the folder goes only for room, when this one's load
-    // needs it. The delegator, when the server answers with that, goes only
-    // when this one needs its room, as for a prompt to it (see
-    // make_room_for).
-    const Config      config  = this->config();
-    const std::string served  = kept_for_server(config);
-    const bool        serving = serves_delegator(config);
+    // What the API server answers with stays, and what it makes embeddings
+    // with, since the next request is for one of them. A model of its from
+    // the folder goes only for room, when this one's load needs it. The
+    // delegator, when the server answers with that, goes only when this one
+    // needs its room, as for a prompt to it (see make_room_for).
+    const Config      config   = this->config();
+    const std::string served   = kept_for_server(config);
+    const std::string embedder = config.server.enabled ? embedder_file(config) : std::string();
+    const bool        serving  = serves_delegator(config);
     // The delegator first, between routes: a turn already under way may be
     // in the middle of one, and is let finish it.
     bool delegating = false;
@@ -1289,8 +1290,9 @@ void Engine::clear_for(const ModelParams& params) {
     // here to save. A model in use stays until it is let go, as for Eject.
     const std::string     keep = params.remote() ? std::string() : params.path;
     const ModelHost::Keep busy = in_use();
-    host_->release_experts([&busy, &keep, &served](const std::string& path) {
-        return (busy && busy(path)) || (!keep.empty() && path == keep) || (!served.empty() && path == served);
+    host_->release_experts([&busy, &keep, &served, &embedder](const std::string& path) {
+        return (busy && busy(path)) || (!keep.empty() && path == keep) || (!served.empty() && path == served)
+            || (!embedder.empty() && path == embedder);
     });
     // And an MLX model's server, unless it is the chosen one's, the API
     // server's, or in use.

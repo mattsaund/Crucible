@@ -1919,6 +1919,49 @@ TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
     CHECK(held_for(rig.snapshot(), "programming"));
 }
 
+TEST(the_model_the_api_server_makes_embeddings_with_stays_when_an_expert_is_picked) {
+    // Only where a model is named. The server keeps two, one it answers with
+    // and one for embeddings, and only the first was kept when an expert was
+    // picked in the box. The next request for an embedding read its file
+    // again.
+    if (test_model().empty()) {
+        return;
+    }
+    TempDir                     models;
+    const std::filesystem::path embedder = models.path() / "embedder.gguf";
+    const std::filesystem::path other    = models.path() / "other.gguf";
+    const ScriptedModel         any{{"Yes"}, {}};
+    CHECK(any.write(embedder));
+    CHECK(any.write(other));
+    for (const bool serving : {true, false}) {
+        Rig rig(script({}),
+                [&](Config& config) {
+                    local_seat(config, "programming", embedder);
+                    local_seat(config, "writing", other);
+                    config.experts["programming"].n_ctx = 2048;
+                    config.experts["writing"].n_ctx     = 2048;
+                    config.server.enabled               = serving;
+                    config.server.port                  = 0;
+                    config.server.embeddings            = embedder.string();
+                },
+                true, paths::runtimes_dir());
+        if (!rig.ready()) {
+            skipped();
+            return;
+        }
+        // In memory for Programming, which has the same file.
+        rig.engine().choose(ExpertId("programming"), true);
+        CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "programming"); }, 60.0));
+        CHECK(held_for(rig.snapshot(), "programming"));
+        // Writing picked. With the server off there is no next request, and
+        // what nobody is using goes as it always did.
+        rig.engine().choose(ExpertId("writing"), true);
+        CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "writing"); }, 60.0));
+        CHECK(held_for(rig.snapshot(), "writing"));
+        CHECK_EQ(held_for(rig.snapshot(), "programming"), serving);
+    }
+}
+
 TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
     // Only where a model is named. With nothing named for it, the API server
     // answers with the delegator, which an expert picked in the box let go,
