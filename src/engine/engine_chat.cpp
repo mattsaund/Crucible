@@ -961,6 +961,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             open.effort              = effort;
             open.thinking            = thinking;
             open.passing             = quick;
+            open.reads_lines         = true;
             open.params              = asked_params;
             OpenChatSink open_sink;
             open_sink.cancel   = sink.cancel;

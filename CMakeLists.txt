@@ -181,6 +181,7 @@ add_library(crucible_core STATIC
     src/llm/model_shape.cpp
     src/llm/reasoning.cpp
     src/llm/response_filter.cpp
+    src/llm/harmony.cpp
     src/llm/turn_end.cpp
     src/tools/web_search.cpp
     src/tools/attachments.cpp
@@ -527,6 +528,7 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_http.cpp
         tests/test_remote.cpp
         tests/test_reasoning.cpp
+        tests/test_harmony.cpp
         tests/test_turn_end.cpp
         tests/test_terminal.cpp
         tests/test_lab.cpp

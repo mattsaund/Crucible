@@ -24,6 +24,8 @@
 #include <vector>
 
 #include "crucible/llm/chat_model.hpp"
+#include "crucible/llm/harmony.hpp"
+#include "crucible/util/text.hpp"
 
 struct llama_model;
 
@@ -41,7 +43,37 @@ struct TurnEnd {
     /// time and half a marker is never shown.
     std::vector<std::string> texts;
 
+    /// Its turns are Harmony's messages, gpt-oss's, whose headers are read as
+    /// they come. A turn of those is also over once it starts somebody else's
+    /// message. See harmony.hpp.
+    bool harmony = false;
+
     bool is(std::int32_t token) const;
+};
+
+/// What of a turn is shown, given the text of each of its tokens as it comes:
+/// whole characters, up to its end of turn, with a broken header made whole.
+class ReplyText {
+public:
+    ReplyText() = default;
+    explicit ReplyText(const TurnEnd& end) : harmony_(end.harmony), stops_(end.texts) {}
+
+    /// What `piece`, one token's text, adds to it. Nothing while what came may
+    /// still turn into something else.
+    std::string feed(std::string_view piece);
+
+    /// What was held back, once nothing more is coming: even half a character,
+    /// and the start of an end that never came. Nothing once it is over.
+    std::string flush();
+
+    /// The turn has ended, though no token of the vocabulary's said so.
+    bool over() const { return stops_.met() || messages_.over(); }
+
+private:
+    bool            harmony_ = false;
+    HarmonyMessages messages_;
+    std::string     pending_;   ///< the bytes of a character not yet whole
+    detail::Stops   stops_;
 };
 
 /// A conversation written as a prompt, with a reply opened at its end or not.

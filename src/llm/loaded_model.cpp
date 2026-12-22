@@ -25,7 +25,6 @@
 
 #include "crucible/llm/sampling.hpp"
 #include "crucible/util/format.hpp"
-#include "crucible/util/text.hpp"
 
 namespace crucible {
 namespace {
@@ -200,6 +199,13 @@ const TurnEnd& LoadedModel::turn_end() const {
         turn_end_ = turn_end_of(model_, [this](const std::vector<ChatMessage>& messages, bool opening) {
             return format_chat(messages, opening);
         });
+        // Its messages are told apart by their markers, so by a vocabulary
+        // that has them.
+        const llama_vocab* vocab  = llama_model_get_vocab(model_);
+        const char*        source = llama_model_chat_template(model_, nullptr);
+        turn_end_->harmony = source != nullptr && detail::is_harmony(source)
+                          && tokenize(vocab, "<|channel|>", /*add_special=*/false).size() == 1
+                          && tokenize(vocab, "<|message|>", /*add_special=*/false).size() == 1;
     }
     return *turn_end_;
 }
@@ -852,8 +858,7 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
     // --- token generation --------------------------------------------------
     const auto output_start = Clock::now();
     const int limit = params.max_tokens > 0 ? params.max_tokens : context_size;
-    std::string pending;  // holds bytes of an unfinished UTF-8 sequence
-    detail::Stops turn(end.texts);   // and the start of what may be its end of turn
+    ReplyText text(end);
 
     for (int produced = 0; produced < limit; ++produced) {
         if (cancel && cancel()) {
@@ -870,14 +875,12 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
             break;
         }
 
-        pending += piece_for(vocab, token);
-        if (const std::string ready = turn.feed(detail::take_complete_utf8(pending));
-            !ready.empty() && on_token) {
+        if (const std::string ready = text.feed(piece_for(vocab, token)); !ready.empty() && on_token) {
             on_token(ready);
         }
 
         ++stats.output_tokens;
-        if (turn.met()) {
+        if (text.over()) {
             break;   // it wrote its end of turn out: see turn_end.hpp
         }
         if (produced + 1 >= limit) {
@@ -894,10 +897,9 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
         cached_.push_back(next);
     }
 
-    // Flush whatever is left, even if it is an incomplete sequence -- the model
-    // is finished, so no more bytes are coming. The start of a marker that
-    // never came is part of what it said, and nothing after a whole one is.
-    if (const std::string left = turn.met() ? std::string() : turn.flush() + pending; !left.empty() && on_token) {
+    // Whatever was held back, even an incomplete character: the model is
+    // finished, so no more bytes are coming.
+    if (const std::string left = text.flush(); !left.empty() && on_token) {
         on_token(left);
     }
     stats.output_ms = ms_since(output_start);

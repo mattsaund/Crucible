@@ -80,6 +80,11 @@ struct OpenChat {
     /// Asked in passing: see ChatRequest::passing.
     bool passing = false;
 
+    /// Whoever asks also reads the lines of Crucible's own protocol, so a call
+    /// to a tool the model was never offered may come as the line that means
+    /// the same. See harmony.hpp. Not for a client, who offered the tools.
+    bool reads_lines = false;
+
     ModelParams params;
 };
 

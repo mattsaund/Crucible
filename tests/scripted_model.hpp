@@ -17,14 +17,24 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ggml.h>
 #include <gguf.h>
+#include <llama.h>
+#include <nlohmann/json.hpp>
+
+#include "crucible/llm/batch_chat.hpp"
+#include "crucible/llm/loaded_model.hpp"
+#include "crucible/llm/model_host.hpp"
+#include "crucible/llm/open_chat.hpp"
+#include "test_helpers.hpp"
 
 /// Gemma 2's chat template, which has no system role, calls the assistant the
 /// model and ends every turn with <end_of_turn>: the one BharatGPT carries
@@ -56,7 +66,8 @@ struct ScriptedModel {
     /// Written to `file`. False, and said, when it could not be.
     bool write(const std::filesystem::path& file) const {
         // The vocabulary: the three every one of these has, a token for each
-        // byte, which is what the prompt is read as, and the script's own.
+        // byte, which is what the prompt is read as, one for a blank, and the
+        // script's own.
         std::vector<std::string>  tokens{"<unk>", "<s>", "</s>"};
         std::vector<std::int32_t> types{2, 3, 3};
         for (int byte = 0; byte < 256; ++byte) {
@@ -78,6 +89,7 @@ struct ScriptedModel {
             }
             return known[text];
         };
+        add(" ");
         std::vector<int> script;
         for (const std::string& text : says) {
             script.push_back(add(text));
@@ -174,3 +186,94 @@ struct ScriptedModel {
         return written;
     }
 };
+
+/// Whether a case that loads a model has a runtime to load one with, which is
+/// where a model is named.
+inline bool can_load() {
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    return named != nullptr && *named != '\0';
+}
+
+/// A model that says what it is told to, loaded, with a folder of its own.
+class Scripted {
+public:
+    explicit Scripted(const ScriptedModel& script, int sequences = 1)
+        : host_((dir_.path() / "llama.log").string()) {
+        const std::filesystem::path file = dir_.path() / "scripted.gguf";
+        if (!script.write(file)) {
+            return;
+        }
+        params.model       = file.string();
+        params.path        = file.string();
+        params.n_ctx       = 512 * sequences;
+        params.sequences   = sequences;
+        params.own_caches  = sequences > 1;
+        params.temperature = 0.0F;
+        params.max_tokens  = 64;
+        std::string error;
+        model = host_.acquire_expert("scripted", params, {}, {}, error);
+        CHECK(model != nullptr);
+        if (model == nullptr) {
+            std::printf("      %s\n", error.c_str());
+        }
+    }
+    ~Scripted() {
+        host_.release_experts();
+        llama_log_set(nullptr, nullptr);
+    }
+    Scripted(const Scripted&)            = delete;
+    Scripted& operator=(const Scripted&) = delete;
+
+    ModelParams  params;
+    LoadedModel* model = nullptr;
+
+    /// What it answers, a piece at a time as it was handed on, asked the
+    /// chat's way.
+    std::vector<std::string> chatted() const {
+        std::vector<std::string>       pieces;
+        ChatSink                       sink;
+        const std::vector<ChatMessage> messages{{"user", "The capital of France?"}};
+        sink.on_text = [&pieces](std::string_view text) { pieces.emplace_back(text); };
+        const ChatResult result = model->chat(ChatRequest{messages, params, ""}, sink);
+        CHECK(result.error.empty());
+        CHECK(!result.stats.hit_limit);
+        return pieces;
+    }
+
+    /// The same through its own template.
+    std::vector<std::string> opened(const std::string& schema = {}) const {
+        std::vector<std::string> pieces;
+        OpenChat                 asked;
+        asked.messages = nlohmann::json::array({{{"role", "user"}, {"content", "The capital of France?"}}});
+        asked.schema   = schema;
+        asked.params   = params;
+        OpenChatSink sink;
+        sink.on_delta = [&pieces](const OpenChatDelta& delta) { pieces.push_back(delta.content); };
+        const OpenChatResult result = model->open_chat(asked, sink);
+        CHECK_EQ(result.error, std::string());
+        CHECK(!result.stats.hit_limit);
+        return pieces;
+    }
+
+    /// And from a batch, as the Bench asks.
+    std::vector<std::string> batched() const {
+        std::vector<std::string> pieces;
+        ChatSink                 sink;
+        sink.on_text = [&pieces](std::string_view text) { pieces.emplace_back(text); };
+        BatchChat batch(*model, 2);
+        CHECK(batch.chat({{"user", "The capital of France?"}}, params, sink).error.empty());
+        return pieces;
+    }
+
+private:
+    TempDir   dir_;
+    ModelHost host_;
+};
+
+inline std::string joined(const std::vector<std::string>& pieces) {
+    std::string whole;
+    for (const std::string& piece : pieces) {
+        whole += piece;
+    }
+    return whole;
+}

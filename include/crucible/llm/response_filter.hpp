@@ -109,4 +109,12 @@ private:
 /// Exposed for the tests; see the comment at the top of this file.
 std::string harmony_call_line(std::string_view recipient, std::string_view body);
 
+namespace detail {
+
+/// Whether `text` starts as one of the protocol's own lines does, "READ:" and
+/// the rest of them.
+bool starts_with_verb(std::string_view text);
+
+}  // namespace detail
+
 }  // namespace crucible

@@ -13,7 +13,7 @@
 #include "crucible/llm/loaded_model.hpp"
 #include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/sampling.hpp"
-#include "crucible/util/text.hpp"
+#include "crucible/llm/turn_end.hpp"
 
 namespace crucible {
 namespace {
@@ -100,8 +100,7 @@ struct BatchChat::Slot {
     bool                     writing  = false;
     int                      output   = -1;  ///< where its logits are in this pass's batch
 
-    std::string    pending;   ///< the bytes of a character not yet whole
-    detail::Stops  turn;      ///< and the start of what may be its end of turn
+    ReplyText      text;
     llama_sampler* chain = nullptr;
 
     Clock::time_point began;
@@ -235,8 +234,7 @@ void BatchChat::run() {
         slot.produced = 0;
         slot.writing  = false;
         slot.limit    = slot.ask.params.max_tokens > 0 ? slot.ask.params.max_tokens : static_cast<int>(room);
-        slot.pending.clear();
-        slot.turn  = detail::Stops(model_.turn_end().texts);
+        slot.text  = ReplyText(model_.turn_end());
         slot.chain = llm::build_sampler_chain(vocab, slot.ask.params, {});
         pick_on_card(slot);
         slot.result.stats.prompt_tokens = static_cast<int>(slot.prompt.size());
@@ -426,14 +424,12 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
             finish(slot);
             continue;
         }
-        slot.pending += piece_for(vocab, token);
-        if (const std::string ready = slot.turn.feed(detail::take_complete_utf8(slot.pending));
-            !ready.empty() && slot.ask.sink.on_text) {
+        if (const std::string ready = slot.text.feed(piece_for(vocab, token)); !ready.empty() && slot.ask.sink.on_text) {
             slot.ask.sink.on_text(ready);
         }
         ++slot.produced;
         ++slot.result.stats.output_tokens;
-        if (slot.turn.met()) {
+        if (slot.text.over()) {
             finish(slot);   // it wrote its end of turn out: see turn_end.hpp
             continue;
         }
@@ -454,10 +450,8 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
 }
 
 void BatchChat::finish(Slot& slot) {
-    // Whatever is left, even half a character: nothing more is coming. And
-    // nothing after its end of turn is any of it.
-    if (const std::string left = slot.turn.met() ? std::string() : slot.turn.flush() + slot.pending;
-        !left.empty() && slot.ask.sink.on_text) {
+    // Whatever is left, even half a character: nothing more is coming.
+    if (const std::string left = slot.text.flush(); !left.empty() && slot.ask.sink.on_text) {
         slot.ask.sink.on_text(left);
     }
     if (slot.writing) {

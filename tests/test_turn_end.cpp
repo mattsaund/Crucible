@@ -5,12 +5,7 @@
 // that marker out in words because its vocabulary has no token for it.
 #include "test_helpers.hpp"
 
-#include <condition_variable>
-#include <mutex>
-
-#include "crucible/llm/batch_chat.hpp"
 #include "crucible/llm/loaded_model.hpp"
-#include "crucible/llm/model_host.hpp"
 #include "crucible/llm/open_chat.hpp"
 #include "crucible/llm/turn_end.hpp"
 #include "crucible/util/format.hpp"
@@ -109,97 +104,6 @@ constexpr const char* kCalling =
     "{{- '<end_of_turn>\\n' -}}"
     "{%- endfor -%}"
     "{%- if add_generation_prompt -%}{{- '<start_of_turn>assistant\\n' -}}{%- endif -%}";
-
-/// Whether a case that loads a model has a runtime to load one with, which is
-/// where a model is named.
-bool can_load() {
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    return named != nullptr && *named != '\0';
-}
-
-/// A model that says what it is told to, loaded, with a folder of its own.
-class Scripted {
-public:
-    explicit Scripted(const ScriptedModel& script, int sequences = 1)
-        : host_((dir_.path() / "llama.log").string()) {
-        const std::filesystem::path file = dir_.path() / "scripted.gguf";
-        if (!script.write(file)) {
-            return;
-        }
-        params.model       = file.string();
-        params.path        = file.string();
-        params.n_ctx       = 512 * sequences;
-        params.sequences   = sequences;
-        params.own_caches  = sequences > 1;
-        params.temperature = 0.0F;
-        params.max_tokens  = 64;
-        std::string error;
-        model = host_.acquire_expert("scripted", params, {}, {}, error);
-        CHECK(model != nullptr);
-        if (model == nullptr) {
-            std::printf("      %s\n", error.c_str());
-        }
-    }
-    ~Scripted() {
-        host_.release_experts();
-        llama_log_set(nullptr, nullptr);
-    }
-    Scripted(const Scripted&)            = delete;
-    Scripted& operator=(const Scripted&) = delete;
-
-    ModelParams  params;
-    LoadedModel* model = nullptr;
-
-    /// What it answers, a piece at a time as it was handed on, asked the
-    /// chat's way.
-    std::vector<std::string> chatted() const {
-        std::vector<std::string>       pieces;
-        ChatSink                       sink;
-        const std::vector<ChatMessage> messages{{"user", "The capital of France?"}};
-        sink.on_text = [&pieces](std::string_view text) { pieces.emplace_back(text); };
-        const ChatResult result = model->chat(ChatRequest{messages, params, ""}, sink);
-        CHECK(result.error.empty());
-        CHECK(!result.stats.hit_limit);
-        return pieces;
-    }
-
-    /// The same through its own template.
-    std::vector<std::string> opened(const std::string& schema = {}) const {
-        std::vector<std::string> pieces;
-        OpenChat                 asked;
-        asked.messages = nlohmann::json::array({{{"role", "user"}, {"content", "The capital of France?"}}});
-        asked.schema   = schema;
-        asked.params   = params;
-        OpenChatSink sink;
-        sink.on_delta = [&pieces](const OpenChatDelta& delta) { pieces.push_back(delta.content); };
-        const OpenChatResult result = model->open_chat(asked, sink);
-        CHECK_EQ(result.error, std::string());
-        CHECK(!result.stats.hit_limit);
-        return pieces;
-    }
-
-    /// And from a batch, as the Bench asks.
-    std::vector<std::string> batched() const {
-        std::vector<std::string> pieces;
-        ChatSink                 sink;
-        sink.on_text = [&pieces](std::string_view text) { pieces.emplace_back(text); };
-        BatchChat batch(*model, 2);
-        CHECK(batch.chat({{"user", "The capital of France?"}}, params, sink).error.empty());
-        return pieces;
-    }
-
-private:
-    TempDir   dir_;
-    ModelHost host_;
-};
-
-std::string joined(const std::vector<std::string>& pieces) {
-    std::string whole;
-    for (const std::string& piece : pieces) {
-        whole += piece;
-    }
-    return whole;
-}
 
 }  // namespace
 

@@ -789,6 +789,29 @@ class OneRound(unittest.TestCase):
         nothing = run(ScriptedCore([said("", output_tokens=0)]))
         self.assertNotIn("reply", nothing.ended)
 
+    def test_a_round_with_no_tools_that_says_nothing_is_asked_for_its_answer(self):
+        # gpt-oss lost its way in a message's header, so all it wrote was
+        # thinking, and a plain chat ended there with nothing to show.
+        lost = said("", output_tokens=12, reasoning="Let's check the monthly page.")
+        nowhere = {"workshop": False, "tools": ""}
+        for searching in (False, True):
+            core = run(ScriptedCore([lost, said("There is no monthly page.")], seat=nowhere), web_search=searching)
+            self.assertEqual(core.sent[1][-1]["content"], chat.NO_ANSWER)
+            self.assertEqual(core.reply, "There is no monthly page.")
+            self.assertTrue(core.ended["remember"])
+        # So is the round that answers once the actions are spent.
+        core = run(ScriptedCore([said("READ: a.txt"), said("READ: b.txt"), lost, said("It is short.")]), actions=1)
+        self.assertEqual(core.offered, [True, True, False, False])
+        self.assertEqual(core.sent[3][-1]["content"], chat.NO_ANSWER)
+        self.assertEqual(core.reply, "It is short.")
+        # A couple of times, and then it is said that there was no answer. One
+        # that ran out of room to think has not lost its way.
+        core = run(ScriptedCore([lost for _ in range(9)], seat=nowhere))
+        self.assertEqual(len(core.sent), chat.NUDGES + 1)
+        self.assertEqual(core.ended["reply"], "(stopped without answering)")
+        core = run(ScriptedCore([said("", hit_limit=True, output_tokens=40)], seat=nowhere))
+        self.assertEqual(len(core.sent), 1)
+
 
 class Routing(unittest.TestCase):
     def test_an_attachment_is_part_of_what_is_routed_and_said_while_it_is_read(self):

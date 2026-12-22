@@ -281,6 +281,9 @@ NOTHING_CHANGED = ("\n\nNo file has been changed by this request: every edit tha
 SAID_NOTHING = ("Your last reply was empty. If there is more to do, do it now with your tools. "
                 "Otherwise tell the person what you did.")
 
+# The same of a round that had no tools, where the answer is all there is to do.
+NO_ANSWER = "Your last reply was empty. Write your answer to the person now."
+
 # A reply that went round in a loop and was stopped.
 REPEATED_ITSELF = ("\n\nYour last reply started repeating itself and was stopped. Write it "
                    "again, plainly and once.")
@@ -1098,7 +1101,18 @@ class Turn:
                 rushing = True
                 continue
             rushing = False
+            # Nothing said and nothing called is no answer, and a thinking
+            # model does it. gpt-oss does when it loses its way in a message's
+            # header, and all that came after it is thinking. Asked a couple of
+            # times to say or do something.
+            silent = (not answer.strip() and not said.get("calls") and not hit_limit
+                      and int(said.get("output_tokens") or 0) > 0 and nudges < NUDGES)
             if final or (not workshop and not searching):
+                if silent:
+                    nudges += 1
+                    log.append({"role": "assistant", "content": answer})
+                    log.append({"role": "user", "content": NO_ANSWER})
+                    continue
                 break
 
             # The call it made in its own format, and otherwise a line in its
@@ -1196,13 +1210,10 @@ class Turn:
                     log.append({"role": "user", "content": steps.nudge_for(parsed)})
                     self.show(reply=earlier)
                     continue
-                # Nothing said and nothing called is not an answer, and a
-                # thinking model does it: asked once to say or do something.
-                if (workshop and not answer.strip() and not final and not hit_limit
-                        and int(said.get("output_tokens") or 0) > 0 and nudges < NUDGES):
+                if silent:
                     nudges += 1
                     log.append({"role": "assistant", "content": answer})
-                    log.append({"role": "user", "content": SAID_NOTHING})
+                    log.append({"role": "user", "content": SAID_NOTHING if workshop else NO_ANSWER})
                     continue
                 # The prompt wanted something made or changed: checked once
                 # more, out of sight, before it ends.

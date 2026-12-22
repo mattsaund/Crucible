@@ -32,6 +32,7 @@
 #include <mtmd.h>
 #endif
 
+#include "crucible/llm/harmony.hpp"
 #include "crucible/llm/response_filter.hpp"
 #include "crucible/llm/sampling.hpp"
 #include "crucible/llm/turn_end.hpp"
@@ -663,6 +664,25 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         const bool writing_one = !calls.empty() && !nlohmann::json::accept(calls.back().arguments);
         return writing_one || !request.schema.empty() ? stops : ends;
     };
+    // gpt-oss's messages, whose headers are read before the parser reads
+    // them: it takes nothing after one it cannot. See harmony.hpp. One dialect
+    // of the format writes its calls in XML and its headers another way, and
+    // is left to its own parser.
+    std::optional<HarmonyMessages> messages;
+    const char* const              source = llama_model_chat_template(model_, nullptr);
+    if (turn_end().harmony && source != nullptr && std::strstr(source, "rfl:parameter") == nullptr) {
+        constexpr std::string_view kOpened = "<|start|>assistant";
+        HarmonyReader              parser;
+        parser.parser = true;
+        parser.lines  = request.reads_lines;
+        for (const common_chat_tool& tool : inputs.tools) {
+            if (request.must_call.empty() || tool.name == request.must_call) {
+                parser.functions.push_back(tool.name);
+            }
+        }
+        messages.emplace(std::move(parser), opening.size() >= kOpened.size()
+                                                && opening.compare(opening.size() - kOpened.size(), kOpened.size(), kOpened) == 0);
+    }
     common_chat_input pending;   ///< what has come and not been read yet
     std::string       said;      ///< all of the answer that was read, as the model wrote it
     if (!closing.empty()) {
@@ -678,17 +698,31 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     }
     bool ended_thinking = false;   ///< a thinking block of the model's own has closed
     shaping.on_piece = [&](std::string_view piece, llama_token token) {
-        pending.append(std::string(piece), token);
-        if (!whole_characters(pending.text)) {
-            return true;
+        bool more = true;
+        if (messages) {
+            const std::string text = messages->feed(piece);
+            more = !messages->over();
+            if (text == piece) {
+                pending.append(text, token);
+            } else if (!text.empty()) {
+                pending.append(common_chat_input_tokenize(vocab, text));   // a header, its markers tokens again
+            }
+        } else {
+            pending.append(std::string(piece), token);
         }
-        bool        more  = true;
+        if (!whole_characters(pending.text)) {
+            return more;
+        }
         std::size_t ready = pending.text.size();
         if (!ends.empty()) {   // for nearly every model there is nothing to watch for
             const std::vector<std::string>& watched = ends_now();
             const std::size_t               first   = detail::first_of(pending.text, watched);
-            more  = first == std::string::npos;
-            ready = more ? detail::sure_of(pending.text, watched) : first;
+            if (first == std::string::npos) {
+                ready = detail::sure_of(pending.text, watched);
+            } else {
+                ready = first;
+                more  = false;
+            }
         }
         const common_chat_input now = pending.substr(0, ready);
         pending = more ? pending.substr(ready) : common_chat_input();
@@ -710,6 +744,11 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         return more;
     };
     const std::string ended = sample_shaped(request.params, shaping, sink.cancel, result.stats);
+    if (messages) {
+        if (const std::string left = messages->flush(); !left.empty()) {
+            pending.append(common_chat_input_tokenize(vocab, left));
+        }
+    }
     said += pending.text;
     try {
         handing.update(session->finish(pending), true);

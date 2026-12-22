@@ -49,6 +49,25 @@ bool TurnEnd::is(std::int32_t token) const {
     return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
 }
 
+std::string ReplyText::feed(std::string_view piece) {
+    if (harmony_) {
+        pending_ += messages_.feed(piece);
+    } else {
+        pending_ += piece;
+    }
+    return stops_.feed(detail::take_complete_utf8(pending_));
+}
+
+std::string ReplyText::flush() {
+    if (stops_.met()) {
+        return {};
+    }
+    if (harmony_) {
+        pending_ += messages_.flush();
+    }
+    return stops_.flush() + std::exchange(pending_, {});
+}
+
 namespace detail {
 namespace {
 
