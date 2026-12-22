@@ -101,6 +101,7 @@ struct BatchChat::Slot {
     int                      output   = -1;  ///< where its logits are in this pass's batch
 
     std::string    pending;   ///< the bytes of a character not yet whole
+    detail::Stops  turn;      ///< and the start of what may be its end of turn
     llama_sampler* chain = nullptr;
 
     Clock::time_point began;
@@ -235,6 +236,7 @@ void BatchChat::run() {
         slot.writing  = false;
         slot.limit    = slot.ask.params.max_tokens > 0 ? slot.ask.params.max_tokens : static_cast<int>(room);
         slot.pending.clear();
+        slot.turn  = detail::Stops(model_.turn_end().texts);
         slot.chain = llm::build_sampler_chain(vocab, slot.ask.params, {});
         pick_on_card(slot);
         slot.result.stats.prompt_tokens = static_cast<int>(slot.prompt.size());
@@ -355,8 +357,9 @@ void BatchChat::run() {
 }
 
 bool BatchChat::pass(llama_batch& batch, std::size_t room) {
-    llama_context*     ctx   = model_.ctx_;
-    const llama_vocab* vocab = llama_model_get_vocab(model_.model_);
+    llama_context*     ctx     = model_.ctx_;
+    const llama_vocab* vocab   = llama_model_get_vocab(model_.model_);
+    const TurnEnd&     end     = model_.turn_end();
     const int          n_batch = std::max(1, static_cast<int>(llama_n_batch(ctx)));
 
     // A token for every slot that is answering, and what room is left for
@@ -419,16 +422,21 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
             slot.wrote                   = Clock::now();
         }
         const llama_token token = llama_sampler_sample(slot.chain, ctx, slot.output);
-        if (llama_vocab_is_eog(vocab, token)) {
+        if (llama_vocab_is_eog(vocab, token) || end.is(token)) {
             finish(slot);
             continue;
         }
         slot.pending += piece_for(vocab, token);
-        if (std::string ready = detail::take_complete_utf8(slot.pending); !ready.empty() && slot.ask.sink.on_text) {
+        if (const std::string ready = slot.turn.feed(detail::take_complete_utf8(slot.pending));
+            !ready.empty() && slot.ask.sink.on_text) {
             slot.ask.sink.on_text(ready);
         }
         ++slot.produced;
         ++slot.result.stats.output_tokens;
+        if (slot.turn.met()) {
+            finish(slot);   // it wrote its end of turn out: see turn_end.hpp
+            continue;
+        }
         if (slot.produced >= slot.limit) {
             slot.result.stats.hit_limit = true;
             finish(slot);
@@ -446,9 +454,11 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
 }
 
 void BatchChat::finish(Slot& slot) {
-    // Whatever is left, even half a character: nothing more is coming.
-    if (!slot.pending.empty() && slot.ask.sink.on_text) {
-        slot.ask.sink.on_text(slot.pending);
+    // Whatever is left, even half a character: nothing more is coming. And
+    // nothing after its end of turn is any of it.
+    if (const std::string left = slot.turn.met() ? std::string() : slot.turn.flush() + slot.pending;
+        !left.empty() && slot.ask.sink.on_text) {
+        slot.ask.sink.on_text(left);
     }
     if (slot.writing) {
         slot.result.stats.output_ms = ms_since(slot.wrote);

@@ -18,6 +18,7 @@
 #include "crucible/config/config.hpp"
 #include "crucible/llm/chat_model.hpp"
 #include "crucible/llm/open_chat.hpp"
+#include "crucible/llm/turn_end.hpp"
 
 // llama.cpp's token type, spelled out so this header does not drag llama.h in.
 using llama_token = std::int32_t;
@@ -128,6 +129,9 @@ public:
                             bool add_assistant_prefix) const;
 
     /// Generate from `prompt`, streaming complete UTF-8 chunks to `on_token`.
+    /// The prompt is text and no turn of anybody's, so what ends the reply is
+    /// what the vocabulary says does and nothing else: a turn is asked for
+    /// with chat(), which also stops where the model's template ends one.
     ///
     /// `grammar` (GBNF) is optional; when given, the sampler cannot leave it.
     /// That is what makes the delegator incapable of naming a subject that does
@@ -241,10 +245,21 @@ private:
                               const std::function<std::string(std::size_t first)>& render,
                               const ModelParams& params, const CancelCallback& cancel, GenerationStats& stats);
 
-    /// The answer, sampled from whatever the context holds now: the second
-    /// half of generate(), shared with chat_with_pictures.
+    /// What ends this model's turns besides the tokens its vocabulary ends a
+    /// reply at, found the first time a turn is asked for and kept. See
+    /// turn_end.hpp.
+    const TurnEnd& turn_end() const;
+
+    /// generate(), stopped at `end` as well.
+    GenerationStats generate_until(const std::string& prompt, const ModelParams& params,
+                                   const TokenCallback& on_token, const CancelCallback& cancel,
+                                   const std::string& grammar, const ProgressCallback& on_reading,
+                                   const TurnEnd& end);
+
+    /// The answer, sampled from whatever the context holds now, up to `end`:
+    /// the second half of generate(), shared with chat_with_pictures.
     void sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
-                const std::string& grammar, GenerationStats& stats);
+                const std::string& grammar, const TurnEnd& end, GenerationStats& stats);
 
     /// generate()'s first half: `prompt` read into the cache from where the
     /// cache already holds it. False when there is nothing to sample from --
@@ -289,6 +304,10 @@ private:
         /// Special tokens written out as their text, the markers the parser
         /// reads, where every other special token is written as nothing.
         std::vector<llama_token> shown;
+
+        /// Tokens the answer ends at besides the vocabulary's own. See
+        /// turn_end.hpp; what ends it as text is on_piece's to see.
+        std::vector<llama_token> stops;
 
         /// Each token's text as it comes, which may end partway through a
         /// character. False ends the answer there.
@@ -415,6 +434,9 @@ private:
 
     /// What reasoning() found, once it has been asked. Under use_.
     mutable std::optional<reasoning::Profile> reasoning_;
+
+    /// What turn_end() found, once it has been asked. Under use_.
+    mutable std::optional<TurnEnd> turn_end_;
 
     /// The context embed() reads in, made the first time it is asked, and
     /// how many tokens it reads at once.

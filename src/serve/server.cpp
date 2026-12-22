@@ -36,6 +36,7 @@
 #include "crucible/serve/tls.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/sha256.hpp"
+#include "crucible/util/text.hpp"
 
 namespace crucible::serve {
 namespace {
@@ -649,60 +650,6 @@ std::string read_text(const json& body, Ask& ask, std::string& param) {
 }
 
 // --- an answer, written ---------------------------------------------------------
-
-/// Watches the answer for a stop sequence as it streams: hands on what
-/// cannot be the start of one, holds back what still might be, and says when
-/// one has been met -- which ends the answer before it.
-class Stops {
-public:
-    explicit Stops(std::vector<std::string> words) : words_(std::move(words)) {}
-
-    /// What of `chunk`, with whatever was held back, is safe to pass on.
-    std::string feed(std::string_view chunk) {
-        if (met_) {
-            return {};
-        }
-        held_ += chunk;
-        if (words_.empty()) {
-            return std::exchange(held_, {});
-        }
-        std::size_t first = std::string::npos;
-        for (const std::string& word : words_) {
-            first = std::min(first, held_.find(word));
-        }
-        if (first != std::string::npos) {
-            met_ = true;
-            std::string out = held_.substr(0, first);
-            held_.clear();
-            return out;
-        }
-        // Held back: the longest end of what came that one of the words
-        // starts with. A word starts on a character's first byte, so what is
-        // passed on always ends on a whole character.
-        std::size_t keep = 0;
-        for (const std::string& word : words_) {
-            for (std::size_t length = std::min(word.size() - 1, held_.size()); length > keep; --length) {
-                if (held_.compare(held_.size() - length, length, word, 0, length) == 0) {
-                    keep = length;
-                    break;
-                }
-            }
-        }
-        std::string out = held_.substr(0, held_.size() - keep);
-        held_.erase(0, held_.size() - keep);
-        return out;
-    }
-
-    /// What was held back, once nothing more is coming.
-    std::string flush() { return met_ ? std::string() : std::exchange(held_, {}); }
-
-    bool met() const { return met_; }
-
-private:
-    std::vector<std::string> words_;
-    std::string              held_;
-    bool                     met_ = false;
-};
 
 json usage_json(const Answer& answer) {
     return json{{"prompt_tokens", answer.prompt_tokens},
@@ -1439,7 +1386,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
         }
 
         // --- all at once ---------------------------------------------------
-        Stops       stops(job->shape.stops);
+        detail::Stops stops(job->shape.stops);
         std::string content;
         std::string reasoning;
         Calls       calls;
@@ -1527,7 +1474,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
             std::string          id;
             std::int64_t         created = 0;
             std::string          model;
-            Stops                stops;
+            detail::Stops        stops;
             Record               record;
             Clock::time_point    began;
             bool                 opened = false;
@@ -1552,7 +1499,7 @@ struct Server::Impl : std::enable_shared_from_this<Server::Impl> {
             }
         };
         auto writer      = std::make_shared<Writer>(Writer{job, chat, id, created, model,
-                                                           Stops(job->shape.stops), record, began});
+                                                           detail::Stops(job->shape.stops), record, began});
         Impl* const self = this;
 
         res.set_header("Cache-Control", "no-cache");

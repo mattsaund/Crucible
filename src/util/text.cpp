@@ -202,5 +202,46 @@ bool ends_in_loop(std::string_view text, std::size_t span, int times, std::size_
     return false;
 }
 
-}  // namespace crucible::detail
+std::size_t first_of(std::string_view text, const std::vector<std::string>& words) {
+    std::size_t first = std::string_view::npos;
+    for (const std::string& word : words) {
+        first = std::min(first, word.empty() ? first : text.find(word));
+    }
+    return first;
+}
 
+std::size_t sure_of(std::string_view text, const std::vector<std::string>& words) {
+    std::size_t keep = 0;
+    for (const std::string& word : words) {
+        const std::string_view whole = word;
+        for (std::size_t length = whole.empty() ? 0 : std::min(whole.size() - 1, text.size()); length > keep;
+             --length) {
+            if (text.substr(text.size() - length) == whole.substr(0, length)) {
+                keep = length;
+                break;
+            }
+        }
+    }
+    return text.size() - keep;
+}
+
+std::string Stops::feed(std::string_view chunk) {
+    if (met_) {
+        return {};
+    }
+    if (words_.empty()) {
+        return std::string(chunk);
+    }
+    held_ += chunk;
+    if (const std::size_t first = first_of(held_, words_); first != std::string::npos) {
+        met_ = true;
+        held_.resize(first);
+        return std::exchange(held_, {});
+    }
+    const std::size_t sure = sure_of(held_, words_);
+    std::string       out  = held_.substr(0, sure);
+    held_.erase(0, sure);
+    return out;
+}
+
+}  // namespace crucible::detail

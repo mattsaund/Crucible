@@ -29,6 +29,7 @@
 #include "crucible/llm/spend.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/subprocess.hpp"
+#include "scripted_model.hpp"
 
 namespace {
 
@@ -1687,6 +1688,61 @@ TEST(a_conversation_too_long_for_the_context_is_trimmed_or_refused_as_set) {
         CHECK(has(turn.reply, " of 128000 tokens. Raise \"Context\" in Settings, Generation, or start a new chat."));
         CHECK_EQ(rig.snapshot().status, std::string("context full"));
         CHECK(rig.requests().empty());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Models on this machine that say what they are told to
+
+TEST(a_local_experts_turn_ends_where_it_writes_its_end_of_turn_out) {
+    // Only where a model is named, for the runtime there is there. The expert
+    // and the delegator are scripts (scripted_model.hpp) that end a turn with
+    // a marker their vocabulary has no token for, and go on to ask themselves
+    // the next question. BharatGPT's replies to three prompts were 18,000
+    // characters each, every one stopped by hand.
+    if (test_model().empty()) {
+        return;
+    }
+    TempDir                     made;
+    const std::filesystem::path expert    = made.path() / "expert.gguf";
+    const std::filesystem::path delegator = made.path() / "delegator.gguf";
+    ScriptedModel               script;
+    script.says          = {"Paris", ".", "<end", "_of", "_turn", ">\n", "And", " of", " Spain", "?"};
+    script.chat_template = kGemma2Template;
+    CHECK(script.write(expert));
+    script.says = {"Capital", " of", " France", "<end", "_of", "_turn", ">", " And", " Spain"};
+    CHECK(script.write(delegator));
+    Rig rig(json{{"replies", json::array()}},
+            [&](Config& config) {
+                local_seat(config, "programming", expert);
+                config.experts["programming"].n_ctx      = 2048;
+                config.experts["programming"].max_tokens = 64;
+                config.router.model                      = delegator.string();
+            },
+            /*with_project=*/false, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("What is the capital of France?", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Paris."));
+
+    // What the delegator writes is a turn of its own, here a chat's name.
+    rig.engine().choose(std::nullopt, false);
+    rig.engine().name_session("one", {}, "Question: What is the capital of France?\nAnswer: Paris.");
+    std::vector<Engine::SessionName> names;
+    CHECK(eventually(
+        [&] {
+            for (Engine::SessionName& name : rig.engine().take_session_names()) {
+                names.push_back(std::move(name));
+            }
+            return !names.empty();
+        },
+        60.0));
+    CHECK(!names.empty() && names.front().name == "Capital of France");
+    if (!names.empty()) {
+        std::printf("      named: %s\n", names.front().name.c_str());
     }
 }
 

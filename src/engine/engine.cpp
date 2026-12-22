@@ -1737,9 +1737,10 @@ nlohmann::json Engine::serve(const std::string& method, const nlohmann::json& pa
         }
         std::string    reply;
         ResponseFilter filter;   // a thinking block or a harmony channel is not the answer
-        model->generate(model->format_chat(messages, true), asked,
-                        [&](std::string_view chunk) { reply += filter.feed(chunk).answer; },
-                        cancel);
+        ChatSink       sink;
+        sink.on_text = [&](std::string_view chunk) { reply += filter.feed(chunk).answer; };
+        sink.cancel  = cancel;
+        model->chat(ChatRequest{messages, asked, {}}, sink);
         reply += filter.flush().answer;
         return json{{"text", reply}};
     }

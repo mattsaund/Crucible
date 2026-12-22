@@ -2,8 +2,11 @@
 // Small text helpers that are worth testing on their own.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace crucible::detail {
 
@@ -62,5 +65,36 @@ std::string powershell_literal(std::string_view text);
 /// is caught, however short its period.
 bool ends_in_loop(std::string_view text, std::size_t span = 160, int times = 8,
                   std::size_t window = 16384);
+
+/// Where the first of `words` to come in `text` starts, or npos.
+std::size_t first_of(std::string_view text, const std::vector<std::string>& words);
+
+/// How much of `text`, from its start, no more of it can turn into one of
+/// `words`: all of it but the longest end that one of them starts with. A
+/// word starts on a character's first byte, so this ends on a whole one.
+std::size_t sure_of(std::string_view text, const std::vector<std::string>& words);
+
+/// Watches text for one of a few words as it streams: hands on what cannot be
+/// the start of one, holds back what still might be, and says when one has
+/// been met, which ends the text before it. A request's stop sequences, and
+/// a model's end of turn that comes spelled out (see llm/turn_end.hpp).
+class Stops {
+public:
+    Stops() = default;
+    explicit Stops(std::vector<std::string> words) : words_(std::move(words)) {}
+
+    /// What of `chunk`, with whatever was held back, is safe to pass on.
+    std::string feed(std::string_view chunk);
+
+    /// What was held back, once nothing more is coming.
+    std::string flush() { return met_ ? std::string() : std::exchange(held_, {}); }
+
+    bool met() const { return met_; }
+
+private:
+    std::vector<std::string> words_;
+    std::string              held_;
+    bool                     met_ = false;
+};
 
 }  // namespace crucible::detail

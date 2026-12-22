@@ -34,6 +34,7 @@
 
 #include "crucible/llm/response_filter.hpp"
 #include "crucible/llm/sampling.hpp"
+#include "crucible/llm/turn_end.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/text.hpp"
 
@@ -645,11 +646,25 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     shaping.thinking = detail::inside_thinking(opening, shaping.think_open, shaping.think_close);
 
     // The answer, read as it comes. A piece is read once it ends on a whole
-    // character; the template's own stops end the answer before them.
+    // character; the template's own stops end the answer before them, and so
+    // does its end of turn where the vocabulary has no token for that (see
+    // turn_end.hpp). What may be the start of one waits for the next piece,
+    // or half of it had been shown by the time the rest came.
     Handing                        handing(sink);
     const std::vector<std::string> stops = session->additional_stops();
-    common_chat_input              pending;
-    std::string                    said;   ///< all of the answer, as the model wrote it
+    std::vector<std::string>       ends  = turn_end().texts;
+    ends.insert(ends.end(), stops.begin(), stops.end());
+    shaping.stops = turn_end().tokens;
+    // The end of turn is text like any other in a call the model is still
+    // writing, a file about chat templates say, and in an answer that must be
+    // JSON. Those end where their grammar says they do.
+    const auto ends_now = [&]() -> const std::vector<std::string>& {
+        const std::vector<common_chat_tool_call>& calls = handing.shown().tool_calls;
+        const bool writing_one = !calls.empty() && !nlohmann::json::accept(calls.back().arguments);
+        return writing_one || !request.schema.empty() ? stops : ends;
+    };
+    common_chat_input pending;   ///< what has come and not been read yet
+    std::string       said;      ///< all of the answer that was read, as the model wrote it
     if (!closing.empty()) {
         // The parser reads the reply from the template's opening, which
         // leaves the block open: the end the prompt gave it is read first,
@@ -667,32 +682,31 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         if (!whole_characters(pending.text)) {
             return true;
         }
-        bool              more   = true;
-        const std::size_t before = said.size();
-        said += pending.text;
+        bool        more  = true;
+        std::size_t ready = pending.text.size();
+        if (!ends.empty()) {   // for nearly every model there is nothing to watch for
+            const std::vector<std::string>& watched = ends_now();
+            const std::size_t               first   = detail::first_of(pending.text, watched);
+            more  = first == std::string::npos;
+            ready = more ? detail::sure_of(pending.text, watched) : first;
+        }
+        const common_chat_input now = pending.substr(0, ready);
+        pending = more ? pending.substr(ready) : common_chat_input();
+        if (now.empty()) {
+            return more;
+        }
+        said += now.text;
         for (const std::string& close : shaping.think_close) {
-            if (!ended_thinking && arrived(said, pending.text.size(), close)) {
+            if (!ended_thinking && arrived(said, now.text.size(), close)) {
                 ended_thinking = true;
                 handing.thought();   // an empty block's end too, which leaves no reasoning
             }
         }
-        std::size_t first = std::string::npos;
-        for (const std::string& stop : stops) {
-            if (!stop.empty()) {
-                first = std::min(first, said.find(stop, before > stop.size() ? before - stop.size() : 0));
-            }
-        }
-        if (first != std::string::npos) {
-            more = false;
-            pending.truncate(first > before ? first - before : 0);
-            said.resize(std::max(first, before));
-        }
         try {
-            handing.update(session->feed(pending), false);
+            handing.update(session->feed(now), false);
         } catch (const std::exception&) {
             // Not readable yet: read again with what comes next.
         }
-        pending = common_chat_input();
         return more;
     };
     const std::string ended = sample_shaped(request.params, shaping, sink.cancel, result.stats);
@@ -830,7 +844,8 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
                 token = choice.data[choice.selected].id;
             }
         }
-        if (llama_vocab_is_eog(vocab, token)) {
+        if (llama_vocab_is_eog(vocab, token)
+            || std::find(shaping.stops.begin(), shaping.stops.end(), token) != shaping.stops.end()) {
             break;
         }
         llama_sampler_accept(chain.sampler, token);
@@ -874,11 +889,11 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
         }
 
         ++stats.output_tokens;
-        if (produced + 1 >= limit) {
-            stats.hit_limit = true;
-        }
         if (shaping.on_piece && !shaping.on_piece(piece, token)) {
             break;   // a stop: the token is not read into the cache
+        }
+        if (produced + 1 >= limit) {
+            stats.hit_limit = true;
         }
         llama_token next  = token;
         llama_batch batch = llama_batch_get_one(&next, 1);

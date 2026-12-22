@@ -38,6 +38,7 @@
 #include "crucible/serve/tls.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/http.hpp"
+#include "scripted_model.hpp"
 
 namespace {
 
@@ -2274,6 +2275,44 @@ TEST(a_reply_its_template_opens_with_thinking_is_answered_at_once_when_none_is_a
     CHECK(told.reasoning.empty());
     CHECK(clean(told.content));
     CHECK_EQ(told.content, content);
+}
+
+TEST(a_reply_that_writes_its_end_of_turn_out_ends_there_for_a_client_too) {
+    // Only where a model is named, for the runtime there is there. The one
+    // answering is a script (scripted_model.hpp): it ends its turn with a
+    // marker its vocabulary has no token for, as BharatGPT does, and goes on
+    // to ask itself the next question. A client is sent the answer, and no
+    // part of the marker, whole or a piece at a time.
+    if (test_model().empty()) {
+        return;
+    }
+    const std::filesystem::path runtimes = paths::runtimes_dir();
+    TempDir                     made;
+    const std::filesystem::path file = made.path() / "scripted.gguf";
+    ScriptedModel               script;
+    script.says          = {"Paris", ".", "<end", "_of", "_turn", ">\n", "And", " of", " Spain", "?"};
+    script.chat_template = kGemma2Template;
+    CHECK(script.write(file));
+    const Serving serving(runtimes, file);
+    if (!serving.ready) {
+        return;
+    }
+    const std::string url = serving.base + "/v1/chat/completions";
+    json asked{{"messages", json::array({json{{"role", "user"}, {"content", "The capital of France?"}}})},
+               {"temperature", 0},
+               {"max_tokens", 64}};
+    const Reply reply = answered(url, asked);
+    CHECK_EQ(message_of(reply).value("content", ""), "Paris.");
+    CHECK_EQ(finish_of(reply), "stop");
+
+    asked["stream"] = true;
+    const Events events = stream(url, asked);
+    const Told   told   = told_by(events);
+    CHECK_EQ(told.content, "Paris.");
+    CHECK_EQ(told.finish, "stop");
+    for (const json& event : events.data) {
+        CHECK(event.dump().find("<end") == std::string::npos);
+    }
 }
 
 TEST(the_engine_serves_a_real_model) {

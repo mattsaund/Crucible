@@ -164,8 +164,8 @@ ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
     }
     ChatResult result;
     passing_     = request.passing;
-    result.stats = generate(chat_prompt(request, request.messages), request.params, sink.on_text, sink.cancel, {},
-                            sink.on_reading);
+    result.stats = generate_until(chat_prompt(request, request.messages), request.params, sink.on_text, sink.cancel,
+                                  {}, sink.on_reading, turn_end());
     return result;
 }
 
@@ -192,6 +192,16 @@ reasoning::Profile LoadedModel::reasoning() const {
         reasoning_       = reasoning::from_template(tmpl != nullptr ? std::string(tmpl) : std::string());
     }
     return *reasoning_;
+}
+
+const TurnEnd& LoadedModel::turn_end() const {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    if (!turn_end_) {
+        turn_end_ = turn_end_of(model_, [this](const std::vector<ChatMessage>& messages, bool opening) {
+            return format_chat(messages, opening);
+        });
+    }
+    return *turn_end_;
 }
 
 std::string LoadedModel::format_chat(const std::vector<ChatMessage>& messages,
@@ -695,11 +705,18 @@ GenerationStats LoadedModel::generate(const std::string& prompt,
                                       const CancelCallback& cancel,
                                       const std::string& grammar,
                                       const ProgressCallback& on_reading) {
+    return generate_until(prompt, params, on_token, cancel, grammar, on_reading, {});
+}
+
+GenerationStats LoadedModel::generate_until(const std::string& prompt, const ModelParams& params,
+                                            const TokenCallback& on_token, const CancelCallback& cancel,
+                                            const std::string& grammar, const ProgressCallback& on_reading,
+                                            const TurnEnd& end) {
     const std::lock_guard<std::recursive_mutex> lock(use_);
     GenerationStats stats;
     const detail::Aborting aborting(ctx_, cancel);
     if (read_prompt(prompt, params, cancel, stats, on_reading)) {
-        sample(params, on_token, cancel, grammar, stats);
+        sample(params, on_token, cancel, grammar, end, stats);
     }
     return stats;
 }
@@ -823,7 +840,7 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
 }
 
 void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
-                         const std::string& grammar, GenerationStats& stats) {
+                         const std::string& grammar, const TurnEnd& end, GenerationStats& stats) {
     const llama_vocab* vocab = llama_model_get_vocab(model_);
     const int context_size = static_cast<int>(llama_n_ctx(ctx_));
     llama_sampler* chain = llm::build_sampler_chain(vocab, params, grammar);
@@ -836,6 +853,7 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
     const auto output_start = Clock::now();
     const int limit = params.max_tokens > 0 ? params.max_tokens : context_size;
     std::string pending;  // holds bytes of an unfinished UTF-8 sequence
+    detail::Stops turn(end.texts);   // and the start of what may be its end of turn
 
     for (int produced = 0; produced < limit; ++produced) {
         if (cancel && cancel()) {
@@ -848,17 +866,20 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
         // accept advances the grammar twice and empties its stack, which
         // surfaces as "Unexpected empty grammar stack after accepting piece".
         const llama_token token = llama_sampler_sample(chain, ctx_, -1);
-        if (llama_vocab_is_eog(vocab, token)) {
+        if (llama_vocab_is_eog(vocab, token) || end.is(token)) {
             break;
         }
 
         pending += piece_for(vocab, token);
-        if (std::string ready = detail::take_complete_utf8(pending);
+        if (const std::string ready = turn.feed(detail::take_complete_utf8(pending));
             !ready.empty() && on_token) {
             on_token(ready);
         }
 
         ++stats.output_tokens;
+        if (turn.met()) {
+            break;   // it wrote its end of turn out: see turn_end.hpp
+        }
         if (produced + 1 >= limit) {
             stats.hit_limit = true;
         }
@@ -874,9 +895,10 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
     }
 
     // Flush whatever is left, even if it is an incomplete sequence -- the model
-    // is finished, so no more bytes are coming.
-    if (!pending.empty() && on_token) {
-        on_token(pending);
+    // is finished, so no more bytes are coming. The start of a marker that
+    // never came is part of what it said, and nothing after a whole one is.
+    if (const std::string left = turn.met() ? std::string() : turn.flush() + pending; !left.empty() && on_token) {
+        on_token(left);
     }
     stats.output_ms = ms_since(output_start);
 }
@@ -921,7 +943,7 @@ ChatResult LoadedModel::chat_with_pictures(const ChatRequest& request, const Cha
     if (!result.error.empty() || result.stats.canceled) {
         return result;
     }
-    sample(request.params, sink.on_text, sink.cancel, {}, result.stats);
+    sample(request.params, sink.on_text, sink.cancel, {}, turn_end(), result.stats);
     // What the context now holds starts with pictures, which no later prompt
     // of text can share: the next turn starts over too.
     forget();
