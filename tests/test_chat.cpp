@@ -18,6 +18,7 @@
 #include "test_helpers.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -25,6 +26,7 @@
 #include <thread>
 
 #include "crucible/engine/engine.hpp"
+#include "crucible/lab/pyenv.hpp"
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/llm/spend.hpp"
 #include "crucible/util/format.hpp"
@@ -134,6 +136,20 @@ private:
     std::string previous_;
     bool        had_ = false;
 };
+
+#if !defined(_WIN32)   // MLX does not run there, and is not asked for
+/// Crucible's own Python in the data folder in use, with
+/// scripted_mlx_server.py in it for MLX.
+void bring_mlx_stand_in(const std::string& python) {
+    const std::filesystem::path package = lab::pyenv::root() / "stand-in" / "mlx_lm";
+    write_file(package / "__init__.py", "");
+    write_file(package / "server.py",
+               read_file(std::filesystem::path(CRUCIBLE_SOURCE_DIR) / "tests" / "scripted_mlx_server.py"));
+    write_file(lab::pyenv::python(), "#!/bin/sh\nPYTHONPATH='" + package.parent_path().string() + "' exec '" + python
+                                         + "' \"$@\"\n");
+    std::filesystem::permissions(lab::pyenv::python(), std::filesystem::perms::owner_all);
+}
+#endif
 
 /// scripted_provider.py, running for as long as this lives.
 class ScriptedServer {
@@ -338,6 +354,7 @@ public:
     /// Throw from the next wake that finds the engine as `when` says, in the
     /// middle of whatever it was doing: what llama.cpp does at a file it
     /// cannot make sense of, with no file that does it on every machine.
+    /// `when` is asked on the engine's own threads, which wait for it.
     void throw_when(std::function<bool(const Snapshot&)> when) {
         const std::lock_guard<std::mutex> lock(seen_mutex_);
         throw_when_ = std::move(when);
@@ -351,9 +368,15 @@ public:
 
 private:
     void woken() {
-        const Snapshot now = state_.snapshot();
+        const Snapshot                       now = state_.snapshot();
+        std::function<bool(const Snapshot&)> when;
+        {
+            const std::lock_guard<std::mutex> lock(seen_mutex_);
+            when = throw_when_;
+        }
+        const bool throwing = when && when(now);
         const std::lock_guard<std::mutex> lock(seen_mutex_);
-        if (throw_when_ && throw_when_(now)) {
+        if (throwing) {
             throw_when_ = {};
             throw std::runtime_error("missing tensor");
         }
@@ -2000,6 +2023,69 @@ TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
     CHECK_EQ(turn.reply, std::string("Programming here."));
     CHECK(!eventually([&rig] { return !delegating(rig.snapshot()); }, 1.5));
 }
+
+#if !defined(_WIN32)
+TEST(an_mlx_expert_picked_in_the_box_is_not_stopped_for_the_choice_before_it) {
+    // What tidies the models up as a turn ends stops MLX's server unless it
+    // is the box's expert's. It read which expert that was and then waited
+    // for the models' lock, so one picked while it waited was stopped for
+    // the choice before it, the moment its server was up.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Tiny-MLX";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "model.safetensors", "weights");
+    const auto starts = [&folder] {
+        const std::string log = read_file(folder / "starts.txt");
+        return std::count(log.begin(), log.end(), '\n');
+    };
+    std::atomic<bool> up{false};
+    std::atomic<bool> go_on{false};
+    Rig rig(script({reply("One."), reply("Two."), reply("Three.")}), [&folder](Config& config) {
+        local_seat(config, "programming", folder);
+        bring_mlx_stand_in(test_python());
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto here  = [&rig] { return held_for(rig.snapshot(), "programming"); };
+    const auto asked = [&rig] { return rig.ask("What does the readme say?", ExpertId("writing")).reply; };
+
+    // Picked, it is brought up. Nobody's choice any more, it goes.
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually(here, 60.0));
+    if (!here()) {
+        std::printf("      %s\n", rig.snapshot().status.c_str());
+        return;
+    }
+    CHECK_EQ(starts(), 1);
+    rig.engine().choose(std::nullopt, false);
+    CHECK(eventually([&here] { return !here(); }, 30.0));
+
+    // Picked again, and held with the models' lock as its server comes up.
+    // Taken back while it is, a turn ends, and what tidies up after it waits
+    // for that lock. Then it is picked once more.
+    rig.throw_when([&up, &go_on](const Snapshot& now) {
+        if (held_for(now, "programming") && !up.exchange(true)) {
+            eventually([&go_on] { return go_on.load(); }, 30.0);
+        }
+        return false;
+    });
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually([&up] { return up.load(); }, 60.0));
+    rig.engine().choose(std::nullopt, false);
+    CHECK_EQ(asked(), std::string("One."));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    rig.engine().choose(ExpertId("programming"), false);
+    go_on = true;
+    // It is there after that turn, and after one that ended with it chosen.
+    // A turn is begun once what tidies up after the last is done.
+    CHECK_EQ(asked(), std::string("Two."));
+    CHECK_EQ(asked(), std::string("Three."));
+    CHECK(here());
+    CHECK_EQ(starts(), 2);
+}
+#endif
 
 TEST(a_load_that_throws_is_a_load_that_failed_and_leaves_nothing_drawn_as_loading) {
     // llama.cpp says some of what is wrong with a file by throwing. The seat
