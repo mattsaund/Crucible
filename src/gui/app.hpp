@@ -142,7 +142,18 @@ private:
     void housekeeping();
 
     /// Write the conversation to the project's history, if anything changed.
+    /// A prompt still running is written too, now and then, as one that was
+    /// cut off (Turn::interrupted): from its first moment, and as it does
+    /// things.
     void persist_session();
+
+    /// The same, for a conversation about to leave the screen: with what its
+    /// last prompt made on the shelf, looked for here if that is not in yet.
+    void put_away_session();
+
+    /// The same, as Crucible closes: a prompt still running is written as far
+    /// as it has got. Before the engine is stopped, which would end it.
+    void persist_at_close();
 
     /// Fold in the worked examples the delegator wrote for new seats.
     void absorb_written_examples();
@@ -286,6 +297,18 @@ private:
     /// change after it finished, and that is a change to save as much as a
     /// new turn is.
     std::uint64_t persisted_revision_ = 0;
+    /// Something kept with the turns has changed since: the shelf.
+    bool          unsaved_ = false;
+
+    /// The prompt running now, as it was last saved. A session is written
+    /// whole, so not for every word of a reply: a couple of seconds apart when
+    /// it has done something, longer when it has only talked.
+    struct RunningKept {
+        std::uint64_t                         revision = 0;
+        std::size_t                           actions  = 0;
+        std::chrono::steady_clock::time_point at{};
+    };
+    RunningKept running_kept_;
 
     // The shelf (see shelf.hpp): when the prompt running now began, so what
     // it made can be found when it ends; how many of its actions have been
@@ -294,9 +317,24 @@ private:
     std::size_t   made_actions_   = 0;
     std::uint64_t shelf_revision_ = 0;
 
-    /// Look for what the prompt running now has made since it began, and put
-    /// it on the shelf. `finished` says the prompt is over.
-    void gather_made(bool finished);
+    /// A look for what the prompt running now has made since it began, on a
+    /// worker: it walks the whole folder, and in a large project that held
+    /// the window up after every action. Shared with the worker, and left to
+    /// it when the conversation leaves the screen before it is done.
+    struct Gathering {
+        std::mutex                      mutex;
+        bool                            looking = false;
+        bool                            again    = false;   ///< more was made while it looked
+        std::filesystem::file_time_type since{};
+        std::optional<std::vector<std::string>> found;      ///< not on the shelf yet
+    };
+    std::shared_ptr<Gathering> gathering_ = std::make_shared<Gathering>();
+
+    /// Ask for a look, and put what the last one found on the shelf.
+    void gather_made();
+    void shelve_found();
+    void shelve(const std::vector<std::string>& made);
+
     std::string save_error_;   ///< the last save that failed, said once
 
     /// A rebuild of Crucible's own source, when somebody asks for one. See

@@ -63,8 +63,9 @@ public:
     Setup(const Setup&)            = delete;
     Setup& operator=(const Setup&) = delete;
 
-    /// Fetch whatever is missing, on a thread of its own. Nothing happens when
-    /// nothing is, or one is already running. CRUCIBLE_NO_SETUP=1 turns it off,
+    /// Look for whatever is missing and fetch it, on a thread of its own: it
+    /// returns at once, and items() fills in when it has looked. Nothing
+    /// happens when one is already running. CRUCIBLE_NO_SETUP=1 turns it off,
     /// for a test harness that brings its own.
     void start();
 
@@ -90,6 +91,8 @@ public:
     std::vector<Item> items() const;
 
 private:
+    /// Work out what is missing, into items_. False when nothing is.
+    bool look();
     void run();
     void update(std::size_t index, Item::State state, std::string detail, float progress);
 

@@ -12,11 +12,13 @@
 
 #include <ctime>
 #include <fstream>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
 #include "crucible/api/surface.hpp"
 #include "crucible/config/config.hpp"
+#include "crucible/lab/pyenv.hpp"
 #include "crucible/lab/recipe.hpp"
 #include "crucible/routing/expert.hpp"
 
@@ -191,6 +193,46 @@ TEST(a_surface_with_no_window_does_not_update_itself) {
     CHECK(reply["ok"] == false);
     CHECK(reply.value("error", std::string{}).find("cannot update itself") != std::string::npos);
     CHECK(ask(surface, R"({"id":1,"method":"update.progress"})")["result"]["phase"] == "idle");
+}
+
+TEST(an_action_with_something_slow_in_it_leaves_that_for_another_thread) {
+    // Deleting the training environment is tens of thousands of files. What
+    // the window's thread does is decide; the rest is handed back to it, and
+    // the answer with it.
+    const TempDir        temp;
+    const ScopedDataHome scoped(temp.path());
+    const std::filesystem::path kept = lab::pyenv::root() / "venv" / "lib";
+    std::filesystem::create_directories(kept);
+    std::ofstream(kept / "torch.so") << "gigabytes";
+
+    api::Surface        surface = bare();
+    const api::Prepared asked   = surface.prepare(R"({"id":7,"method":"trainer.remove"})");
+    CHECK(!asked.background);
+    api::Surface::Started started = surface.start(asked);
+    CHECK(started.text.empty());
+    CHECK(static_cast<bool>(started.rest));
+    CHECK(std::filesystem::exists(kept / "torch.so"));
+
+    std::string answer;
+    std::thread([&] { answer = started.rest(); }).join();
+    const json reply = json::parse(answer, nullptr, false);
+    CHECK_EQ(reply["id"].get<int>(), 7);
+    CHECK(reply["ok"] == true);
+    CHECK(reply["result"]["removed"] == true);
+    CHECK(!std::filesystem::exists(lab::pyenv::root()));
+
+    // Asked in one piece, it is done in one piece; and an action with nothing
+    // slow in it has nothing left over.
+    CHECK(ask(surface, R"({"id":8,"method":"trainer.remove"})")["ok"] == true);
+    started = surface.start(surface.prepare(R"({"id":9,"method":"runtime.progress"})"));
+    CHECK(!started.text.empty());
+    CHECK(!started.rest);
+
+    // What waits on the network is a lookup, which never has the window's
+    // thread at all.
+    for (const char* const method : {"llama.check", "mlx.check", "llama.remove", "shelf.archive"}) {
+        CHECK(surface.prepare(json{{"id", 1}, {"method", method}}.dump()).background);
+    }
 }
 
 TEST(an_unknown_method_names_itself_in_the_refusal) {

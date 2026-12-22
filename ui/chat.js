@@ -43,26 +43,38 @@ function turnWho(turn) {
 /// how far along, a load or the prompt read, and turns where nothing does.
 /// Read from the program's state rather than the turn's, since an expert can
 /// hand the turn to another partway through.
+///
+/// The ring is there for as long as the turn is, whatever is going on in it:
+/// one that came and went with each step was a light flickering.
+let stepWhose = '';
 function liveWho(turn) {
   const s = state.snapshot;
   const id = s.mood === 'routing' ? '' : s.linked || (turn.route && turn.route.expert) || '';
   const expert = id ? (s.experts || []).find((e) => e.id === id) : null;
-  const doing = s.busy ? s.activity || null : null;
+  // The reply itself is the one step the program does not name.
+  const now = !s.busy ? null : s.activity || (s.mood === 'talking' ? { label: 'Answering' } : null);
+  const seat = expert ? expert.phase === 'loading' : s.delegator_progress !== undefined;
+  const far = !seat ? (now && typeof now.progress === 'number' ? now.progress : -1)
+    : expert ? expert.progress : s.delegator_progress;
   // A load comes first: nothing else happens on that seat until it is in.
-  const loadingSince = { label: 'Loading', since: doing && doing.since };
+  // Held still, since some steps are over in a twentieth of a second (see
+  // steadily): the last one stays until the next has lasted, and so does its
+  // ring, which turns for as long as the turn does.
+  const step = seat ? { label: 'Loading', since: now && now.since, far } : now ? Object.assign({ far }, now) : null;
+  // Not over from one that has the turn to the next: what the delegator was
+  // doing is not what the expert it chose is.
+  const whose = `${s.session || ''}|${(s.turns || []).length}|${id}`;
+  if (stepWhose !== whose || !s.busy) sayAfresh('step');
+  stepWhose = whose;
+  const doing = steadily('step', step ? `${step.label}|${step.detail || ''}` : '', step);
+  const going = s.busy ? ring(doing && doing.far >= 0 ? doing.far : -1) : '';
   if (!expert) {
     const problem = s.delegator_problem || '';
     const tip = problem ? `${(s.delegator || {}).model}: ${problem}\nRouting on keywords` : 'Choosing an expert';
-    // Its load as a figure while it loads, and turning while it chooses.
-    const loading = s.delegator_progress !== undefined;
-    return `<div class="who live" title="${escape(tip)}"><span class="seat">◆ Delegator</span>${
-      ring(loading ? s.delegator_progress : -1)}${readout(loading ? loadingSince : doing)}</div>`;
+    return `<div class="who live" title="${escape(tip)}"><span class="seat">◆ Delegator</span>${going}${readout(doing)}</div>`;
   }
-  const loading = expert.phase === 'loading';
-  const measured = doing && typeof doing.progress === 'number' && doing.progress >= 0;
   return `<div class="who live" title="${escape(expert.model || '')}"><span class="seat">◆ ${escape(expert.name)}</span>${
-    loading ? ring(expert.progress) : doing ? ring(measured ? doing.progress : -1) : ''}${
-    readout(loading ? loadingSince : doing)}${
+    going}${readout(doing)}${
     expert.provider ? `<span class="answered">answered by ${escape(expert.provider)}</span>` : ''}</div>`;
 }
 
@@ -124,7 +136,8 @@ function turnMeta(turn) {
   if (turn.tokens_per_second > 0) bits.push(`${turn.tokens_per_second.toFixed(1)} tok/s`);
   if (turn.prompt_tokens > 0) bits.push(`${compact(turn.prompt_tokens)} in`);
   if (turn.output_tokens > 0) bits.push(`${compact(turn.output_tokens)} out`);
-  if (turn.canceled) bits.push('stopped');
+  if (turn.interrupted) bits.push('interrupted');
+  else if (turn.canceled) bits.push('stopped');
   return bits.length ? `<div class="meta">${apart(...bits.map(escape))}</div>` : '';
 }
 
@@ -271,6 +284,41 @@ function turnView(turn, index, busy, where) {
       live ? liveTail() : ''}${turnMeta(turn)}`;
 }
 
+/// What a conversation is made of, a piece at a time: between them, every face
+/// and size a turn is written in.
+const FIRST_USES = ['**bold**', '*italic*', '***both***', '`code`', '# One', '## Two', '### Three',
+  '| a | b |\n|---|---|\n| 1 | 2 |', '```python\n# a note\ndef f(x): return "text"\n```',
+  '$x$', '$x^2$', '$\\frac{a}{b}$', '$\\sum_{i=0}^{n} i$', 'a \u2192 b \u2713', '\u{1F600}'];
+
+/// The fonts a conversation is written in, found before one is opened.
+///
+/// The first time a face is wanted at a size, the window asks the system for
+/// it. With a couple of thousand fonts installed that is several milliseconds
+/// each time, and a chat with a formula in it wants dozens: they all landed
+/// in the frame that first opened one, which stood still for a sixth of a
+/// second. So they are asked for here, one between one frame and the next,
+/// as soon as the window is up and before there is anything to hold up.
+function warmFonts() {
+  const pieces = [turnView({ prompt: 'a', reply: 'b', reasoning: 'c', output_tokens: 1, tokens_per_second: 1,
+    actions: [{ summary: 'wrote a.txt  +1', body: '+ a', language: 'a.diff' }] }, -1, false),
+  ...FIRST_USES.map((text) => `<div class="body md">${markdown(text)}</div>`)];
+  const holder = document.createElement('div');
+  holder.className = 'turn';
+  holder.setAttribute('aria-hidden', 'true');
+  holder.style.cssText = 'position:absolute;visibility:hidden;left:0;top:0;width:600px;height:0;overflow:hidden';
+  document.body.appendChild(holder);
+  const next = () => {
+    if (!pieces.length) {
+      holder.remove();
+      return;
+    }
+    holder.innerHTML = pieces.shift();
+    void holder.offsetHeight;   // laid out now, and never drawn
+    setTimeout(next, 24);
+  };
+  next();
+}
+
 /// The markup for every turn, remembered.
 ///
 /// A finished turn is the same string forever, and producing it means running
@@ -280,6 +328,18 @@ function turnView(turn, index, busy, where) {
 /// The signature also goes on the element as data-sig, which is what lets the
 /// patcher skip the subtree without looking inside.
 const turnCache = new Map();
+
+/// What the draw under way has asked for. Past TURNS_KEPT kept, the others go
+/// when it ends. Emptied whole instead, a conversation with more turns than
+/// that on screen was made again from the start for every push.
+const TURNS_KEPT = 400;
+let turnsAsked = new Set();
+afterDraw.push(() => {
+  if (turnCache.size > TURNS_KEPT && turnsAsked.size) {
+    for (const key of turnCache.keys()) if (!turnsAsked.has(key)) turnCache.delete(key);
+  }
+  turnsAsked = new Set();
+});
 
 /// Turns already on screen, by where they are drawn: "key|signature" of
 /// each, read off the page after every draw. A turn here is sent to the
@@ -292,8 +352,9 @@ const turnsShown = { transcript: new Set(), 'test-talk': new Set() };
 /// they hold about this many characters -- several screens -- or are this
 /// many turns. Those before them are drawn as the reader scrolls up to them,
 /// so opening a long conversation, or coming back to Chat, costs what is
-/// near its end rather than all of it: three hundred turns took seconds.
-const DRAWN_AT_ONCE = { chars: 40000, turns: 40 };
+/// near its end rather than all of it: three hundred turns took seconds, and
+/// forty thousand characters a seventh of one, with the window standing still.
+const DRAWN_AT_ONCE = { chars: 16000, turns: 24 };
 
 /// Where a stretch of `turns` drawn at once starts, when it ends before `end`.
 function drawnFrom(turns, end) {
@@ -343,8 +404,9 @@ function turnsView(turns, from, where) {
     // and is told apart by what is in it.
     const content = turn.rev ? `r${turn.rev}` : `${(turn.attachments || []).length}|${turn.prompt.length}|${
       turn.reply.length}|${(turn.reasoning || '').length}|${(turn.actions || []).length}|${
-      turn.failed}|${turn.canceled}|${turn.output_tokens}`;
+      turn.failed}|${turn.canceled}|${turn.interrupted || ''}|${turn.output_tokens}`;
     const signature = `${thoughtKey(index)}|${busy}|${thoughtsOpen.has(thoughtKey(index))}|${content}|${names}`;
+    turnsAsked.add(signature);
     if (shown.has(`t${index}|${signature}`)) {
       out.push(`<div class="turn" data-key="t${index}" data-sig="${escape(signature)}" data-stub></div>`);
       continue;
@@ -352,7 +414,6 @@ function turnsView(turns, from, where) {
     let html = turnCache.get(signature);
     if (html === undefined) {
       html = turnView(turn, index, busy);
-      if (turnCache.size > 400) turnCache.clear();
       turnCache.set(signature, html);
     }
     out.push(`<div class="turn" data-key="t${index}" data-sig="${escape(signature)}">${html}</div>`);
@@ -718,14 +779,28 @@ function routePicker(mode) {
       target ? `Everything goes to ${label}` : trouble || 'The delegator picks the expert', !target && !!trouble)}${menu}</div>`;
 }
 
+/// The two controls that follow the model, as last drawn for one whose levels
+/// are known. They stay as they were while another's are looked up: taken
+/// away for that quarter of a second, the box under the conversation jumped
+/// each time an expert was picked.
+const picked = { effort: null, think: null };
+
+/// What every expert's model here takes, asked for ahead of its being
+/// picked, a moment after the window is up. Not a provider's, which is a
+/// request to somebody's server for a menu nobody has opened.
+function readAheadProfiles() {
+  for (const e of pickableExperts()) if (!e.provider) profileOf(e.id);
+}
+
 /// How hard it thinks: the levels the chosen expert's model takes, or with
 /// the delegator, the whole scale for the box's own setting. Nothing for a
 /// model that takes no effort.
 function effortPicker(mode) {
   const target = routeTarget();
   const profile = profileOf(target);
+  if (!profile && picked.effort !== null) return picked.effort;
   const levels = profile ? profile.levels || [] : [];
-  if (target && profile && !levels.length) return '';
+  if (target && profile && !levels.length) return (picked.effort = '');
   const box = state.snapshot.reasoning_effort || '';
   // The expert's own, when it has one; the box's otherwise, which it gets
   // as the nearest level it takes.
@@ -743,8 +818,10 @@ function effortPicker(mode) {
       ${levels.map((value) => menuItem('effort-pick', value, EFFORT_NAMES[value] || value, '', own === value
           || (!!own && !levels.includes(own) && nearestLevel(levels, own) === value))).join('')}
     </div>` : '';
-  return `<div class="menu-wrap">${pickerButton('effort', mode, PICK.effort, profile ? label : 'Effort',
-      target ? '' : 'For every expert')}${menu}</div>`;
+  const button = (state_) => `<div class="menu-wrap">${pickerButton('effort', mode, PICK.effort, profile ? label : 'Effort',
+      target ? '' : 'For every expert')}${state_}</div>`;
+  if (profile) picked.effort = button('');
+  return button(menu);
 }
 
 /// Whether it thinks: a switch for a model whose thinking can be switched,
@@ -752,12 +829,13 @@ function effortPicker(mode) {
 function thinkingSwitch() {
   const target = routeTarget();
   const profile = profileOf(target);
-  if (!profile || profile.thinking === 'none' || !profile.thinking) return '';
+  if (!profile && picked.think !== null) return picked.think;
+  if (!profile || profile.thinking === 'none' || !profile.thinking) return (picked.think = '');
   const on = thinkingOn(target, profile);
   const held = profile.thinking === 'always';
-  return `<button type="button" class="picker think${on ? ' on' : ''}" data-act="thinking-toggle"
+  return (picked.think = `<button type="button" class="picker think${on ? ' on' : ''}" data-act="thinking-toggle"
       aria-pressed="${on}"${held ? ' disabled' : ''} title="${held ? 'Always thinks' : on ? 'Thinking on' : 'Thinking off'}">${
-      on ? PICK.think : PICK.unthink}<span class="label">${on ? 'Thinking' : 'No thinking'}</span></button>`;
+      on ? PICK.think : PICK.unthink}<span class="label">${on ? 'Thinking' : 'No thinking'}</span></button>`);
 }
 
 actions['route-menu']  = () => toggleMenu('route');
@@ -871,6 +949,10 @@ function composerView() {
 function conversationView() {
   const s = state.snapshot;
   const turns = s.turns || [];
+  // Nothing on screen is nowhere in a conversation: the same one opened again
+  // starts from its end, as any does. Remembered through a new chat, how far
+  // back it had been read brought all of it back at once.
+  if (!turns.length) transcriptWindow.session = null;
   return (turns.length ? turnsView(turns, 0) : readiness()) + (s.pending_edit ? pendingEdit(s.pending_edit) : '');
 }
 
@@ -1007,7 +1089,28 @@ function growComposer(box) {
 actions['composer-grow'] = (box) => {
   keepDraft(box.value);
   growComposer(box);
+  if (box.value.trim()) loadForTyping();
 };
+
+/// Whoever will read the next prompt, loaded while it is being typed: the
+/// expert the box is set to, or the delegator. Nothing is loaded for a window
+/// that was only opened, since the card may be wanted for something else, but
+/// somebody typing here is about to ask for one, and the seconds it takes are
+/// spent on the typing rather than after it. Once for each prompt.
+let typingLoaded = '';
+function loadForTyping() {
+  const s = state.snapshot;
+  const target = routeTarget();
+  const key = `${target}|${s.session || ''}|${(s.turns || []).length}`;
+  if (typingLoaded === key || s.busy) return;
+  typingLoaded = key;
+  // A provider's model is a request away, one whose file is gone would only
+  // say so, and one in memory is there already.
+  const seat = (s.experts || []).find((e) => e.id === target);
+  const here = (s.local_models || []).some((m) => (seat ? m.seat === target && !m.delegator : m.delegator));
+  if (here || (seat && (seat.provider || seat.phase === 'missing'))) return;
+  call('route.pick', { expert: target, load: true }).catch(() => {});
+}
 
 actions.opener = (chip) => {
   const box = document.getElementById('prompt');
@@ -1054,12 +1157,14 @@ actions.copy = (button) => {
 
 actions.jump = () => { keepAtBottom('transcript', true); showJump(); };
 
-/// Scrolled up to within a screen of the first turn drawn, the turns before
+/// Scrolled up to within two screens of the first turn drawn, the turns before
 /// it are drawn too, and the one that was first stays where it was on
 /// screen (see DRAWN_AT_ONCE).
 actions['transcript-scroll'] = (box) => {
   const w = transcriptWindow;
-  if (w.from === 0 || w.growing || box.scrollTop > box.clientHeight) return;
+  // From two screens away, so that what is added is above what is being read
+  // and not at the edge of it.
+  if (w.session === null || w.from === 0 || w.growing || box.scrollTop > box.clientHeight * 2) return;
   const first = box.firstElementChild;
   w.growing = first ? { key: first.getAttribute('data-key'), top: first.getBoundingClientRect().top } : {};
   w.from = drawnFrom(state.snapshot.turns || [], w.from);

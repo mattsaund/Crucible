@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <optional>
 
 #include "crucible/llm/prices.hpp"
@@ -125,6 +126,7 @@ Prepared Surface::prepare(std::string_view request) {
     }
     const auto        named = parsed.find("method");
     const std::string name  = named != parsed.end() && named->is_string() ? named->get<std::string>() : std::string();
+    prepared.name           = name;
 
     if (name.empty()) {
         impl->answered = text_of(fail(impl->id, "no method named"));
@@ -159,36 +161,58 @@ Prepared Surface::prepare(std::string_view request) {
     return prepared;
 }
 
-std::string Surface::run(const Prepared& prepared) {
+namespace {
+
+/// What `work` says, or why it could not. "Never throws" is a promise about
+/// the surface, and the methods are written to keep it themselves -- but they
+/// call a JSON library that throws on a wrong type and a filesystem library
+/// that throws on a vanished directory, and the caller on the other side of
+/// this is a webview that would rather have a sentence.
+template <typename Work>
+Reply contained(std::string_view name, const Work& work) {
+    try {
+        return work();
+    } catch (const std::exception& e) {
+        return bad(std::string(name) + " failed: " + e.what());
+    } catch (...) {
+        return bad(std::string(name) + " failed");
+    }
+}
+
+std::string answer(const json& id, Reply reply) {
+    return text_of(reply.error.empty() ? ok(id, std::move(reply.result)) : fail(id, std::move(reply.error)));
+}
+
+}  // namespace
+
+Surface::Started Surface::start(const Prepared& prepared) {
     if (!prepared.impl) {
-        return text_of(fail(nullptr, "not a request object"));
+        return {text_of(fail(nullptr, "not a request object")), nullptr};
     }
     const Prepared::Impl& call = *prepared.impl;
     if (!call.answered.empty()) {
-        return call.answered;
+        return {call.answered, nullptr};
     }
     if (call.resend) {
         page_turns_->resend();
-        return text_of(ok(call.id, json::object()));
+        return {text_of(ok(call.id, json::object())), nullptr};
     }
+    Reply reply = contained(call.method->name, [&] {
+        return call.method->lookup != nullptr ? call.method->lookup(call.params, call.scene)
+                                              : call.method->action(call.params, host_);
+    });
+    if (!reply.rest) {
+        return {answer(call.id, std::move(reply)), nullptr};
+    }
+    // The request goes along: what is left is run after this has returned.
+    return {{}, [impl = prepared.impl, rest = std::move(reply.rest)] {
+                return answer(impl->id, contained(impl->method->name, rest));
+            }};
+}
 
-    // "Never throws" is a promise about this function, and the methods are
-    // written to keep it themselves -- but they call a JSON library that
-    // throws on a wrong type and a filesystem library that throws on a
-    // vanished directory, and the caller on the other side of this is a
-    // webview that would rather have a sentence.
-    Reply reply;
-    try {
-        reply = call.method->lookup != nullptr
-                    ? call.method->lookup(call.params, call.scene)
-                    : call.method->action(call.params, host_);
-    } catch (const std::exception& e) {
-        reply = bad(std::string(call.method->name) + " failed: " + e.what());
-    } catch (...) {
-        reply = bad(std::string(call.method->name) + " failed");
-    }
-    return text_of(reply.error.empty() ? ok(call.id, std::move(reply.result))
-                                       : fail(call.id, std::move(reply.error)));
+std::string Surface::run(const Prepared& prepared) {
+    Started started = start(prepared);
+    return started.rest ? started.rest() : std::move(started.text);
 }
 
 std::string Surface::handle(std::string_view request) {

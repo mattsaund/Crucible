@@ -77,6 +77,9 @@ struct OpenChat {
     /// model's own default. Only where the template can switch it.
     std::string thinking;
 
+    /// Asked in passing: see ChatRequest::passing.
+    bool passing = false;
+
     ModelParams params;
 };
 

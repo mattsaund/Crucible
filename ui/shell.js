@@ -170,9 +170,6 @@ function topView() {
   // so that the tabs do not move under the pointer going from one to another.
   const unseen = chat ? '' : ' unseen';
   const away = chat ? '' : ' tabindex="-1"';
-  // What the program last said, in every view. Hovered, the last few things.
-  const saying = statusLine();
-  const lately = state.error || (s.notices || []).slice(-6).join('\n') || saying;
   const tabs = TABS.map(([view, label, tip]) =>
     `<button data-act="view" data-view="${view}" title="${tip}"
              aria-current="${state.view === view}">${label}</button>`).join('');
@@ -189,9 +186,16 @@ function topView() {
   // words: the seat's, the delegator's, or turning where nothing measures it,
   // as when it waits for memory. A load chosen from the box under the
   // conversation as much as one for a reply.
-  const loading = !state.error && s.mood === 'loading';
-  const seat = loading ? (s.experts || []).find((e) => e.phase === 'loading') : null;
-  const figure = seat ? seat.progress : loading && s.delegator_progress !== undefined ? s.delegator_progress : -1;
+  const now = { text: statusLine(), loading: !state.error && s.mood === 'loading' };
+  const seat = now.loading ? (s.experts || []).find((e) => e.phase === 'loading') : null;
+  now.figure = seat ? seat.progress : now.loading && s.delegator_progress !== undefined ? s.delegator_progress : -1;
+  // What the program last said, in every view. While a prompt is worked it
+  // changes with every step, and is held still long enough to be read (see
+  // steadily). Anything else, an error above all, is said at once.
+  if (!s.busy || state.error || s.mood === 'error') sayAfresh('top');
+  const { text: saying, loading, figure } = steadily('top', now.text, now);
+  // Hovered, the last few things.
+  const lately = state.error || (s.notices || []).slice(-6).join('\n') || saying;
   return `
     <button class="icon${unseen}" data-act="fold" aria-expanded="${sideShown()}"${away}
             title="Show or hide the side menu" aria-label="Show or hide the side menu">${ICONS.fold}</button>
@@ -692,7 +696,11 @@ function firstSnapshot() {
   });
 }
 
+/// Whether the window has pushed a state yet.
+let pushed = false;
+
 window.crucibleSnapshot = (snapshot) => {
+  pushed = true;
   // The large parts the window left out as the same as last time: an edit
   // waiting, a benchmark run (api::PageParts). The page keeps the ones it has.
   for (const key of snapshot.same || []) {
@@ -767,8 +775,13 @@ function start() {
       firstSnapshot(), call('config'), call('prefs').catch(() => ({}))]);
     remember.saved = prefs && typeof prefs === 'object' ? prefs : {};
     recall();
-    state.snapshot = snapshot;
+    // Unless a push came while this was on its way: it is the newer.
+    if (!pushed) state.snapshot = snapshot;
     state.config = config;
+    // Once the window is drawn: the fonts a chat will want, and then what the
+    // menus will want to know.
+    setTimeout(warmFonts, 120);
+    setTimeout(readAheadProfiles, 1200);
     trustWatch();
     // The expert the box was left on, told to the engine now rather than
     // with the first prompt: until then it took the delegator to be wanted.

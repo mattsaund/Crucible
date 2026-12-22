@@ -128,6 +128,12 @@ struct Turn {
     bool                   streaming = false;
     bool                   canceled = false;
     bool                   failed    = false;
+
+    /// Crucible went away before this was finished: a crash, or a window
+    /// closed over it. Read back from its session, where a turn is kept this
+    /// way for as long as it runs; `canceled` is set with it. See
+    /// SessionStore::save.
+    bool                   interrupted = false;
     double                 tokens_per_second = 0.0;
     int                    prompt_tokens     = 0;
     int                    output_tokens     = 0;

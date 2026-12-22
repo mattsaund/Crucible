@@ -92,19 +92,27 @@ struct SessionSummary {
 /// One whose folder is gone is left out: it could not be opened again.
 std::vector<SessionSummary> recent_chats(std::size_t limit);
 
+/// What an expert is given of a conversation: each question that was answered,
+/// with its answer. A failed or stopped one is left out, since a transcript of
+/// those teaches it that not answering is a thing that happens here. One cut
+/// off by Crucible going away had nobody's say in it, so what was asked and
+/// the things it had done are there, for whoever says "go on": not what it
+/// was in the middle of saying.
+std::vector<ChatMessage> history_of(const TurnList& turns);
+
 /// Reading and writing one project's sessions.
 ///
 /// Saving is whole-file and synchronous. Sessions are small -- a long one is a
-/// few hundred kilobytes -- and doing it after each completed turn means a
-/// crash costs at most the turn in flight.
+/// few hundred kilobytes -- and doing it after each completed turn, and as one
+/// still running does things, means a crash costs a few seconds of a reply.
 class SessionStore {
 public:
     explicit SessionStore(Project project);
 
     const Project& project() const { return project_; }
 
-    /// Start recording a new session. Nothing is written until the first turn
-    /// completes, so merely opening Crucible does not litter the history.
+    /// Start recording a new session. Nothing is written until something is
+    /// asked, so merely opening Crucible does not litter the history.
     void begin_new_session();
 
     /// Adopt an existing session id, so further turns append to it. Used by
@@ -129,8 +137,10 @@ public:
     /// away.
     bool rename(const std::string& id, const std::string& name, std::string& error) const;
 
-    /// Write the current session. Turns still streaming are skipped: a
-    /// half-finished reply is not something to resume into.
+    /// Write the current session. A turn still running is written as one that
+    /// was cut off (Turn::interrupted), with what it has said and done: if
+    /// nothing is saved after this, that is what it was. A failed turn that did
+    /// nothing is left out.
     bool save(const std::vector<Turn>& turns, const TokenUsage& usage, std::string& error);
     bool save(const TurnList& turns, const TokenUsage& usage, std::string& error);
 

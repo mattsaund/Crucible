@@ -346,6 +346,11 @@ private:
     /// call without it.
     void make_room_for(const ModelParams& expert, const std::function<void()>& waiting = {});
     void do_apply_config(Config config);
+
+    /// Work out which cards each model goes on, from what each has free, and
+    /// keep it in the configuration. On the worker's thread, which is the
+    /// only one that changes the configuration.
+    void plan_cards();
     void do_write_examples(const ExpertId& id);
 
     /// The model file of the expert chosen in the box (see choose()), when

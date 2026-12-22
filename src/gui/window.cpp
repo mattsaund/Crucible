@@ -32,6 +32,9 @@
 #if defined(CRUCIBLE_PAGE_PROBE)
 #include <fstream>
 #include <iterator>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 #include <memory>
 #include <mutex>
@@ -46,6 +49,7 @@
 #  include <unistd.h>
 #endif
 
+#include "crucible/util/log.hpp"
 #include "crucible/util/platform.hpp"
 #include "crucible/util/subprocess.hpp"
 
@@ -80,6 +84,9 @@ extern const unsigned int  kMarkSvg_size;
 #include "closing.hpp"
 #include "dialogs.hpp"
 #include "drops.hpp"
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include "webkit_env.hpp"
+#endif
 #endif
 
 #if defined(CRUCIBLE_HAS_WEB_INDEX)
@@ -158,6 +165,22 @@ std::string mark_data_uri() {
         return {};
     }
     return "<style>:root{--font:" + css_string(family) + ",var(--system-font)}</style>";
+}
+
+/// The machine's own fonts, by the names this system knows them by.
+///
+/// The page's own list goes through every platform's: a name that is not here
+/// is looked for all the same, at every size and weight it is wanted in, and
+/// where a couple of thousand fonts are installed that is milliseconds each
+/// time. On Linux only the generic names are ever here, so only those are
+/// asked for.
+[[maybe_unused]] std::string font_system() {
+#if defined(_WIN32) || defined(__APPLE__)
+    return {};
+#else
+    return "<style>:root{--system-font:system-ui,sans-serif;--system-code:monospace}"
+           ".katex{font-family:KaTeX_Main,serif}</style>";
+#endif
 }
 
 #if defined(CRUCIBLE_HAS_WEBVIEW) && defined(CRUCIBLE_HAS_WEB_INDEX)
@@ -333,7 +356,15 @@ int App::run() {
     gtk_window_set_default_icon_name("crucible");
 #endif
 
+    const long making = log::since_start();
     webview::webview view(/*debug=*/false, nullptr);
+    log::note("start: window made in " + std::to_string(log::since_start() - making) + " ms, by "
+              + std::to_string(log::since_start()) + " ms");
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (const auto window = view.window(), page = view.widget(); window.ok() && page.ok()) {
+        page_is_the_window(window.value(), page.value(), "#08080A");   // style.css, --ink
+    }
+#endif
     view.set_title("Crucible");
     view.set_size(1180, 760, WEBVIEW_HINT_NONE);
     view_.store(&view);
@@ -414,6 +445,7 @@ int App::run() {
             // was when something changed.
             std::string snapshot;
             try {
+                const log::Watch watch("the page's state");
                 snapshot = surface->page_snapshot(/*grown=*/true);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "snapshot failed: %s\n", e.what());
@@ -450,8 +482,26 @@ int App::run() {
                   api::Prepared call =
                       surface->prepare(request.is_string() ? request.get<std::string>()
                                                            : std::string());
+                  // Answered from a worker, once what is slow about it is done.
+                  // The page awaits it like any other call and the window
+                  // goes on drawing in the meantime.
+                  const auto on_a_worker = [this, &view, gate, id](std::function<std::string()> work) {
+                      workers_.post([&view, gate, id, work = std::move(work)] {
+                          const std::string reply = json(work()).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                          const std::lock_guard<std::mutex> lock(gate->mutex);
+                          if (gate->open) {
+                              view.resolve(id, 0, reply);
+                          }
+                      });
+                  };
                   if (!call.background) {
-                      view.resolve(id, 0, json(surface->run(call)).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+                      const log::Watch watch(call.name);
+                      api::Surface::Started started = surface->start(call);
+                      if (started.rest) {
+                          on_a_worker(std::move(started.rest));
+                      } else {
+                          view.resolve(id, 0, json(started.text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+                      }
                       // An action may have changed something only the
                       // session knows -- a folder now waiting to be trusted,
                       // a seat taken away -- and nothing else would say so.
@@ -462,15 +512,7 @@ int App::run() {
                       return;
                   }
                   // A lookup: slow, and touching nothing of the session's.
-                  // The page awaits it like any other call and the window
-                  // goes on drawing in the meantime.
-                  workers_.post([&view, surface, gate, id, call = std::move(call)] {
-                      const std::string reply = json(surface->run(call)).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-                      const std::lock_guard<std::mutex> lock(gate->mutex);
-                      if (gate->open) {
-                          view.resolve(id, 0, reply);
-                      }
-                  });
+                  on_a_worker([surface, call = std::move(call)] { return surface->run(call); });
               },
               nullptr);
 
@@ -481,6 +523,10 @@ int App::run() {
               [&view, &pusher, gate, token](const std::string& id, const std::string& arguments, void*) {
                   view.resolve(id, 0, "null");
                   if (gate->open && argument(arguments, 0) == token) {
+                      if (static bool first = true; first) {
+                          first = false;
+                          log::note("start: drawn by " + std::to_string(log::since_start()) + " ms");
+                      }
                       pusher.landed();
                   }
               },
@@ -775,6 +821,11 @@ int App::run() {
     // frame's cost can be measured in the real window on the real document.
     std::atomic<bool> probing{true};
     std::thread       probe;
+#if defined(__linux__)
+    // And a debugger may look at it from outside, to see what a slow frame is
+    // doing.
+    ::prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
     if (const char* folder = std::getenv("CRUCIBLE_PAGE_PROBE"); folder != nullptr && *folder != '\0') {
         const std::filesystem::path dir(folder);
         if (const char* size = std::getenv("CRUCIBLE_PAGE_PROBE_SIZE"); size != nullptr) {
@@ -837,7 +888,7 @@ int App::run() {
     // is asking the machine for a monospace and taking whatever it has, which
     // on three platforms is three different faces and none of them this one.
     std::string page(reinterpret_cast<const char*>(web::kPageHtml), web::kPageHtml_size);
-    const std::string faces = font_faces() + font_choice(config_.ui.font);
+    const std::string faces = font_faces() + font_system() + font_choice(config_.ui.font);
     if (const std::size_t at = page.find("</head>"); at != std::string::npos && !faces.empty()) {
         page.insert(at, faces);
     }
@@ -869,6 +920,11 @@ int App::run() {
     {
         const std::lock_guard<std::mutex> lock(gate->mutex);
         gate->open = false;
+    }
+    try {
+        persist_at_close();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "saving failed: %s\n", e.what());
     }
     engine_->stop();
     // No shell outlives the window it was opened in.

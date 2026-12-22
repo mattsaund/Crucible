@@ -935,7 +935,7 @@ TEST(a_load_is_a_ring_with_the_figure_in_it_beside_the_name) {
     // And choosing with nothing to load, a ring turning beside it.
     const std::string deciding = live_header(page().eval(
         "(() => { const was = [state.snapshot.mood, state.snapshot.delegator_progress];"
-        " state.snapshot.mood = 'routing'; delete state.snapshot.delegator_progress;"
+        " state.snapshot.mood = 'routing'; delete state.snapshot.delegator_progress; sayAfresh('step');"
         " const out = views.chat(); state.snapshot.mood = was[0]; state.snapshot.delegator_progress = was[1];"
         " return out; })()"));
     CHECK(deciding.find("◆ Delegator") != std::string::npos);
@@ -948,7 +948,54 @@ TEST(a_load_is_a_ring_with_the_figure_in_it_beside_the_name) {
         " const out = views.chat(); state.snapshot.linked = was; return out; })()"));
     CHECK(away.find("◆ Claude") != std::string::npos);
     CHECK(away.find("answered by Anthropic") != std::string::npos);
-    CHECK(away.find("class=\"ring\"") == std::string::npos);
+    // Its ring turns for as long as the turn is going, with nothing to say.
+    CHECK(away.find("animateTransform") != std::string::npos);
+}
+
+TEST(what_a_turn_is_doing_holds_still_long_enough_to_be_read) {
+    // Each call is one draw: what was going on, and when in milliseconds.
+    const auto said = [](const char* key, int now) {
+        return page().eval("String(steadily('test', '" + std::string(key) + "', '" + std::string(key) + "' || null, "
+                           + std::to_string(now) + "))");
+    };
+    page().eval("sayAfresh('test')");
+    CHECK_EQ(said("reading", 1000), "reading");   // the first at once
+    // Steps that are over before they could be read are never said.
+    CHECK_EQ(said("calling", 1050), "reading");
+    CHECK_EQ(said("reading", 1100), "reading");
+    CHECK_EQ(said("thinking", 1150), "reading");
+    CHECK_EQ(said("thinking", 1400), "reading");
+    CHECK_EQ(said("thinking", 1460), "thinking");
+    // Nothing going on, between one step and the next: the last one stays.
+    CHECK_EQ(said("", 2000), "thinking");
+    CHECK_EQ(said("", 2500), "thinking");
+    CHECK_EQ(said("writing", 2600), "thinking");
+    CHECK_EQ(said("writing", 2730), "writing");
+    // And goes when nothing follows it.
+    CHECK_EQ(said("", 4000), "writing");
+    CHECK_EQ(said("", 4901), "null");
+    // What is being said is the newest of it, so a count goes on counting.
+    CHECK_EQ(page().eval("sayAfresh('test'), steadily('test', 'k', 1, 0), String(steadily('test', 'k', 2, 5))"), "2");
+    page().eval("sayAfresh('test')");
+}
+
+TEST(the_ring_and_the_words_stay_between_the_steps_of_a_turn) {
+    // A round is over and the next has not begun: the snapshot names nothing
+    // going on, and the line above the reply is as it was.
+    const std::string between = page().eval(
+        "(() => { const s = state.snapshot, a = s.activity, seat = s.experts.find((e) => e.id === 'physics'), p = seat.phase;"
+        " seat.phase = 'active'; sayAfresh('step'); s.activity = {kind: 'think', label: 'Thinking', since: Date.now()};"
+        " views.chat(); s.activity = null; const out = views.chat(); s.activity = a; seat.phase = p; return out; })()");
+    CHECK(live_header(between).find(">Thinking<") != std::string::npos);
+    CHECK(live_header(between).find("class=\"ring\"") != std::string::npos);
+    page().eval("sayAfresh('step')");
+    // The reply arriving is a step too, though the program names none for it:
+    // the line had nothing beside the name until the next one began.
+    const std::string answering = page().eval(
+        "(() => { const s = state.snapshot, was = [s.activity, s.mood], seat = s.experts.find((e) => e.id === 'physics'), p = seat.phase;"
+        " seat.phase = 'active'; sayAfresh('step'); s.activity = null; s.mood = 'talking'; const out = views.chat();"
+        " [s.activity, s.mood] = was; seat.phase = p; sayAfresh('step'); return out; })()");
+    CHECK(live_header(answering).find(">Answering<") != std::string::npos);
 }
 
 TEST(a_live_turn_says_loading_beside_the_name_while_its_seat_loads) {
@@ -973,7 +1020,7 @@ TEST(a_live_turn_says_loading_beside_the_name_while_its_seat_loads) {
     CHECK(choosing.find("animateTransform") != std::string::npos);
     // And the delegator loading, 42%: that, before it chooses.
     const std::string delegator = live_header(page().eval(
-        "(() => { const s = state.snapshot, was = [s.mood, s.activity]; s.mood = 'routing';"
+        "(() => { const s = state.snapshot, was = [s.mood, s.activity]; s.mood = 'routing'; sayAfresh('step');"
         " s.activity = {kind: 'route', label: 'Choosing an expert', since: Date.now()};"
         " const out = views.chat(); [s.mood, s.activity] = was; return out; })()"));
     CHECK(delegator.find(">Loading<") != std::string::npos);
@@ -2067,12 +2114,47 @@ TEST(the_box_has_who_answers_how_hard_it_thinks_auto_and_an_arrow) {
     CHECK(claude.find("data-act=\"thinking-toggle\"") != std::string::npos);
     CHECK(claude.find("title=\"Always thinks\"") == std::string::npos);
     CHECK(claude.find(">Thinking<") != std::string::npos);
+    // Its levels not known yet, while they are looked up: the menu and the
+    // switch stay as they were for the last one, rather than leave the box and
+    // come back a quarter of a second later.
+    const std::string asking = page().eval(
+        "(function () { state.route = 'physics'; var ask = call; call = function () { return new Promise(function () {}); };"
+        " delete profiles[profileKey('physics')]; delete profileAsked[profileKey('physics')];"
+        " var out = views.chat(); state.route = ''; call = ask; return out; })()");
+    CHECK(asking.find("data-act=\"thinking-toggle\"") != std::string::npos);
+    CHECK(asking.find("data-act=\"effort-menu\"") != std::string::npos);
+    CHECK(asking.find(">Thinking<") != std::string::npos);
     // A model with neither: no menu and no switch.
     const std::string plain = page().eval(std::string(chosen) + "({levels: [], standard: '', thinking: 'none'}, null)");
     CHECK(plain.find("data-act=\"effort-menu\"") == std::string::npos);
     CHECK(plain.find("data-act=\"thinking-toggle\"") == std::string::npos);
     CHECK_EQ(drawn(std::string(chosen) + "({levels: ['low', 'high'], standard: 'low', thinking: 'optional'}, 'effort:chat')"),
              "ok");
+
+    // The first word typed loads whoever will read it, once for each prompt:
+    // not a model that is in memory, one whose file is gone, or a provider's.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var was = state.snapshot, ask = call, grow = growComposer, asked = [];
+      growComposer = function () {};
+      call = function (name, params) { asked.push(name + ':' + params.expert + ':' + params.load); return Promise.resolve({}); };
+      var type = function (text, target, more) {
+        state.route = target;
+        state.snapshot = Object.assign({}, was, { busy: false, local_models: [], turns: was.turns.slice() }, more || {});
+        actions['composer-grow']({ value: text, style: {}, scrollHeight: 20 });
+      };
+      typingLoaded = '';
+      type(' ', 'physics');
+      type('w', 'physics');
+      type('wh', 'physics');
+      type('w', '');
+      type('w', 'physics', { session: 'b', busy: true });
+      type('w', 'physics', { session: 'c', local_models: [{ seat: 'physics' }] });
+      type('w', '', { session: 'd', local_models: [{ delegator: true }] });
+      type('w', 'claude', { session: 'e' });
+      type('w', 'physics', { session: 'f', local_models: [{ seat: 'physics', delegator: true }] });
+      call = ask; growComposer = grow; state.snapshot = was; state.route = ''; typingLoaded = ''; keepDraft('');
+      return asked.join(' '); })())JS"),
+             "route.pick:physics:true route.pick::true route.pick:physics:true");
 
     // A seat chosen in the menu is where a prompt goes; one that has lost its
     // model sends prompts back to the delegator.
@@ -2141,7 +2223,7 @@ TEST(a_turn_still_arriving_says_what_it_is_doing_and_shows_what_it_writes) {
     const char* const with =
         "(function (activity) { var s = state.snapshot, a = s.activity, b = s.busy,"
         " seat = s.experts.find(function (e) { return e.id === 'physics'; }),"
-        " phase = seat.phase; s.activity = activity; s.busy = true; seat.phase = 'active';"
+        " phase = seat.phase; s.activity = activity; s.busy = true; seat.phase = 'active'; sayAfresh('step');"
         " var out = views.chat(); s.activity = a; s.busy = b; seat.phase = phase; return out; })";
     // Reading a long prompt, and how far through, beside the expert's name:
     // the figure in the ring, and the time it has taken.
@@ -5028,9 +5110,9 @@ TEST(the_page_keeps_a_part_the_window_left_out_as_the_same) {
 }
 
 TEST(a_long_conversation_is_drawn_from_its_end_and_further_back_as_it_is_scrolled) {
-    // Three hundred turns of two thousand characters: the newest twenty are
-    // drawn, and twenty more once the reader scrolls up to the first of them.
-    // A conversation of a few turns is drawn whole.
+    // Three hundred turns of two thousand characters: the newest eight are
+    // drawn, and eight more once the reader scrolls up toward the first of
+    // them. A conversation of a few turns is drawn whole.
     CHECK_EQ(page().eval(R"JS((function () {
       var was = state.snapshot, keepRender = render, turns = [];
       render = function () {};
@@ -5049,7 +5131,54 @@ TEST(a_long_conversation_is_drawn_from_its_end_and_further_back_as_it_is_scrolle
       var short = count(turnsView(state.snapshot.turns, 0));
       state.snapshot = was; render = keepRender; transcriptWindow.session = null; transcriptWindow.growing = null;
       return [count(opened), first, count(further), short].join(','); })())JS"),
-             std::string("20,280,40,3"));
+             std::string("8,292,16,3"));
+}
+
+TEST(a_long_conversation_opened_again_is_drawn_from_its_end_again) {
+    // Put away and opened again, it was drawn from its first turn: the scroll
+    // of an empty transcript had said the reader was at the top of it.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var was = state.snapshot, keepRender = render, turns = [];
+      render = function () {};
+      for (var i = 0; i < 100; i++) {
+        turns.push({ prompt: 'q' + i, reply: 'r' + i + ' ' + new Array(2001).join('x'), streaming: false,
+                     rev: 9000 + i, actions: [] });
+      }
+      var count = function () { return (views.chat().match(/<div class="turn"/g) || []).length; };
+      var show = function (list) { state.snapshot = Object.assign({}, was, { turns: list, session: 'again', busy: false }); };
+      transcriptWindow.session = null;
+      show(turns);
+      var opened = count();
+      show([]);
+      views.chat();
+      actions['transcript-scroll']({ scrollTop: 0, clientHeight: 600, firstElementChild: null });
+      show(turns);
+      var again = count();
+      state.snapshot = was; render = keepRender; transcriptWindow.session = null; transcriptWindow.growing = null;
+      return opened + ',' + again; })())JS"),
+             std::string("8,8"));
+}
+
+TEST(a_conversation_longer_than_the_turns_kept_is_not_made_again_for_each_draw) {
+    // Five hundred turns on screen at once. Each draw keeps what it asked for,
+    // so the next has all of it: emptied past four hundred, every push made
+    // the whole conversation again.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var was = state.snapshot, turns = [], keep = turnView, made = 0;
+      turnView = function (turn) { made += 1; return '<p>' + turn.prompt + '</p>'; };
+      turnCache.clear();
+      for (var i = 0; i < 500; i++) turns.push({ prompt: 'q' + i, reply: 'r', streaming: false, rev: 11000 + i, actions: [] });
+      state.snapshot = Object.assign({}, was, { turns: turns, session: 'five', busy: false });
+      transcriptWindow.session = 'five'; transcriptWindow.from = 0; transcriptWindow.count = 500;
+      var draw = function () { turnsView(turns, 0); for (var i = 0; i < afterDraw.length; i++) try { afterDraw[i](); } catch (e) {} };
+      turnsShown.transcript.clear();
+      draw();
+      var first = made;
+      turnsShown.transcript.clear();
+      draw();
+      turnView = keep; turnCache.clear(); state.snapshot = was; transcriptWindow.session = null;
+      return first + ',' + made; })())JS"),
+             std::string("500,500"));
 }
 
 TEST(a_reply_arriving_is_drawn_a_block_at_a_time) {

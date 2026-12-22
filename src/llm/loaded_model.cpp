@@ -163,6 +163,7 @@ ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
         return chat_with_pictures(request, sink);
     }
     ChatResult result;
+    passing_     = request.passing;
     result.stats = generate(chat_prompt(request, request.messages), request.params, sink.on_text, sink.cancel, {},
                             sink.on_reading);
     return result;
@@ -315,13 +316,11 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
     llama_memory_t memory = llama_get_memory(ctx_);
 
     const std::size_t common = detail::reusable_prefix(cached_, tokens);
-    // After a decode that did not finish, only the checkpoint is the truth:
-    // the state is put back as it was there, whatever else would do.
+    // After a decode that did not finish, only a checkpoint is the truth: the
+    // state is put back as it was there, whatever else would do.
     if (std::exchange(rewind_, false)) {
-        if (common > 0 && checkpoint_.tokens == cached_.size() && checkpoint_.tokens <= common
-            && put_back(ctx_, checkpoint_.state, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
-            && llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(checkpoint_.tokens), -1)) {
-            return checkpoint_.tokens;
+        if (const std::size_t held = back_to_checkpoint(common); held > 0) {
+            return held;
         }
         llama_memory_clear(memory, true);
         forget();
@@ -345,19 +344,16 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
         const auto at = static_cast<llama_pos>(common);
         if (holds_window_before(common) && llama_memory_seq_rm(memory, 0, at, -1) && reads_on_from(common)) {
             cached_.resize(common);
-            if (checkpoint_.tokens > common) {
-                checkpoint_ = {};
+            while (!checkpoints_.empty() && checkpoints_.back().tokens > common) {
+                checkpoints_.pop_back();
             }
             return common;
         }
-        // Where a cut alone cannot do it, the checkpoint puts back what the
-        // cut cannot, as it stood at the end of the last prompt, and only what
-        // came after that is read again.
-        if (checkpoint_.tokens > 0 && checkpoint_.tokens <= common
-            && put_back(ctx_, checkpoint_.state, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
-            && llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(checkpoint_.tokens), -1)) {
-            cached_.resize(checkpoint_.tokens);
-            return checkpoint_.tokens;
+        // Where a cut alone cannot do it, a checkpoint puts back what the cut
+        // cannot, as it stood when it was taken, and only what came after
+        // that is read again.
+        if (const std::size_t held = back_to_checkpoint(common); held > 0) {
+            return held;
         }
     }
 
@@ -382,22 +378,59 @@ bool LoadedModel::reads_on_from(std::size_t position) const {
     return next == static_cast<llama_pos>(position) && (position == 0 || holds_window_before(position));
 }
 
+bool LoadedModel::needs_checkpoints() const {
+    return window_cache_ || llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
+}
+
+namespace {
+/// How many checkpoints are kept, and how much of the machine's memory they
+/// may take before there are only two of them. A recurrent state is a few
+/// megabytes on a small model and a hundred or so on a large one, and a large
+/// model's window more than that.
+constexpr std::size_t kCheckpoints     = 4;
+constexpr std::size_t kCheckpointBytes = std::size_t{768} << 20U;
+}  // namespace
+
 void LoadedModel::keep_checkpoint() {
-    checkpoint_ = {};
-    if (!window_cache_ && !llama_model_is_recurrent(model_) && !llama_model_is_hybrid(model_)) {
-        return;   // a cut rewinds the whole cache to anywhere
+    if (!needs_checkpoints() || cached_.empty()
+        || (!checkpoints_.empty() && checkpoints_.back().tokens == cached_.size())) {
+        return;   // a cut rewinds it to anywhere, or it is kept here already
     }
     std::vector<std::uint8_t> state = state_of(ctx_, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-    if (!state.empty()) {
-        checkpoint_.tokens = cached_.size();
-        checkpoint_.state  = std::move(state);
+    if (state.empty()) {
+        return;
     }
+    checkpoints_.push_back({cached_.size(), std::move(state)});
+    std::size_t held = 0;
+    for (const Checkpoint& one : checkpoints_) {
+        held += one.state.size();
+    }
+    while (checkpoints_.size() > kCheckpoints || (checkpoints_.size() > 2 && held > kCheckpointBytes)) {
+        held -= checkpoints_[1].state.size();
+        checkpoints_.erase(checkpoints_.begin() + 1);
+    }
+}
+
+std::size_t LoadedModel::back_to_checkpoint(std::size_t position) {
+    while (!checkpoints_.empty() && checkpoints_.back().tokens > position) {
+        checkpoints_.pop_back();
+    }
+    if (checkpoints_.empty()) {
+        return 0;
+    }
+    const Checkpoint& last = checkpoints_.back();
+    if (!put_back(ctx_, last.state, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+        || !llama_memory_seq_rm(llama_get_memory(ctx_), 0, static_cast<llama_pos>(last.tokens), -1)) {
+        return 0;
+    }
+    cached_.resize(last.tokens);
+    return last.tokens;
 }
 
 void LoadedModel::forget() {
     cached_.clear();
-    checkpoint_ = {};
-    rewind_     = false;
+    checkpoints_.clear();
+    rewind_ = false;
 }
 
 void LoadedModel::keep_what_was_read() {
@@ -420,8 +453,8 @@ void LoadedModel::keep_what_was_read() {
     // a window written over cannot be read again. Either goes back to the
     // checkpoint taken near the end of the prompt, and the next round reads
     // on from there; with none, the model starts over.
-    if (checkpoint_.tokens > 0 && checkpoint_.tokens <= cached_.size() && !checkpoint_.state.empty()) {
-        cached_.resize(checkpoint_.tokens);
+    if (!checkpoints_.empty() && checkpoints_.back().tokens <= cached_.size()) {
+        cached_.resize(checkpoints_.back().tokens);
         rewind_ = true;
     } else {
         forget();
@@ -675,6 +708,10 @@ namespace {
 /// How far before the end of a prompt the checkpoint of a cache that cannot be
 /// cut is taken: more than any template's opening of a reply.
 constexpr std::size_t kCheckpointBack = 32;
+
+/// How much two prompts have to open with alike for where they part to be
+/// worth a checkpoint of its own.
+constexpr std::size_t kSharedOpening = 256;
 }  // namespace
 
 std::vector<llama_token> LoadedModel::prompt_tokens(const std::string& prompt) const {
@@ -707,7 +744,9 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
     // conversation resends its whole history each turn and all but the newest
     // exchange of it is identical, so on a large expert this is most of the
     // wait before the first token. See LoadedModel::cached_.
-    const std::size_t reused = reuse_prefix(tokens);
+    const std::size_t shared  = detail::reusable_prefix(cached_, tokens);
+    const std::size_t reused  = reuse_prefix(tokens);
+    const bool        passing = std::exchange(passing_, false);
     stats.prompt_reused = static_cast<int>(reused);
 
     // --- prompt ingestion --------------------------------------------------
@@ -723,10 +762,29 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
     // have), so a checkpoint at the very end was one token past what the next
     // prompt shared, and every round read the whole conversation again. It is
     // taken a little before the end instead.
-    const bool        checkpointed = window_cache_ || llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
-    const std::size_t mark         = checkpointed && tokens.size() > reused + kCheckpointBack
-                                         ? tokens.size() - kCheckpointBack
-                                         : tokens.size();
+    //
+    // With less than that to read, or a question asked in passing at the end
+    // of it, which the next prompt will not have, it is taken before any of
+    // that is read. And where this prompt parted from the last one with
+    // nothing nearer to go back to, as a new chat does after what they all
+    // open with, the next is likely to part as well.
+    std::vector<std::size_t> marks;
+    if (needs_checkpoints()) {
+        const std::size_t last   = !passing && tokens.size() > reused + kCheckpointBack
+                                       ? tokens.size() - kCheckpointBack
+                                       : reused;
+        const std::size_t parted = shared >= kSharedOpening ? shared - kCheckpointBack : 0;
+        if (last == reused) {
+            keep_checkpoint();
+        }
+        if (parted > reused && parted < last) {
+            marks.push_back(parted);
+        }
+        if (last > reused) {
+            marks.push_back(last);
+        }
+    }
+    std::size_t next_mark = 0;
     for (std::size_t offset = reused; offset < tokens.size();) {
         if (cancel && cancel()) {
             // Between two decodes, nothing is half read: the cache holds what
@@ -737,7 +795,7 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
             stats.prompt_ms = ms_since(prompt_start);
             return false;
         }
-        const std::size_t until = offset < mark ? mark : tokens.size();
+        const std::size_t until = next_mark < marks.size() ? marks[next_mark] : tokens.size();
         const int count = static_cast<int>(
             std::min<std::size_t>(static_cast<std::size_t>(batch_size), until - offset));
         llama_batch batch = llama_batch_get_one(tokens.data() + offset, count);
@@ -755,12 +813,10 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
         if (on_reading && tokens.size() - reused > static_cast<std::size_t>(batch_size)) {
             on_reading(static_cast<float>(offset - reused) / static_cast<float>(tokens.size() - reused));
         }
-        if (offset == mark && mark < tokens.size()) {
+        if (next_mark < marks.size() && offset == marks[next_mark]) {
             keep_checkpoint();
+            ++next_mark;
         }
-    }
-    if (mark == tokens.size()) {
-        keep_checkpoint();
     }
     stats.prompt_ms = ms_since(prompt_start);
     return true;

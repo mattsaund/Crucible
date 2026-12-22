@@ -960,6 +960,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                                                                             : std::string();
             open.effort              = effort;
             open.thinking            = thinking;
+            open.passing             = quick;
             open.params              = asked_params;
             OpenChatSink open_sink;
             open_sink.cancel   = sink.cancel;
@@ -1003,7 +1004,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                 calls.push_back(json{{"id", call.id}, {"name", call.name}, {"arguments", call.arguments}});
             }
         } else {
-            outcome = model.chat(ChatRequest{messages, asked_params, effort, thinking}, sink);
+            outcome = model.chat(ChatRequest{messages, asked_params, effort, thinking, quick}, sink);
         }
         const GenerationStats& pass = outcome.stats;
 

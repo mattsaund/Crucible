@@ -591,6 +591,10 @@ FetchContent_Declare(llama
 
 FetchContent_MakeAvailable(llama)
 
+# Weights are read by a loader of Crucible's own, where this llama.cpp lets it.
+include(${CMAKE_CURRENT_LIST_DIR}/CrucibleLlama.cmake)
+crucible_take_weight_loading("${llama_SOURCE_DIR}" CRUCIBLE_OWN_WEIGHTS)
+
 # llama, ggml, ggml-base and every backend module, stripped of their version
 # suffixes. Safe in the monolithic build too, where all of them are static
 # archives and there is nothing to strip.

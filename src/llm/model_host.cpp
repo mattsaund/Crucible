@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -56,9 +57,11 @@
 #include "crucible/config/gpu_policy.hpp"
 #include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/sampling.hpp"
+#include "crucible/llm/weights.hpp"
 #include "crucible/runtime/devices.hpp"
 #include "crucible/runtime/registry.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/log.hpp"
 #include "crucible/util/resources.hpp"
 
 namespace crucible {
@@ -68,10 +71,8 @@ namespace {
 // --- llama.cpp logging -----------------------------------------------------
 // llama.cpp writes progress and diagnostics to stderr by default. In a
 // windowed program that goes nowhere anybody will look, so everything is diverted
-// to a file. The callback is global and can fire from llama.cpp's own threads,
-// hence the mutex.
-std::mutex   g_log_mutex;
-std::ofstream g_log_stream;
+// to Crucible's log (util/log.hpp). The callback is global and can fire from
+// llama.cpp's own threads.
 
 /// The errors llama.cpp has reported on this thread since a load began: what
 /// a failed load says went wrong, which its return value does not. A few,
@@ -98,10 +99,6 @@ void log_to_file(ggml_log_level level, const char* text, void* /*user_data*/) {
         return;
     }
     skipping = false;
-    const std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (!g_log_stream.is_open()) {
-        return;
-    }
     const char* tag = "info ";
     switch (level) {
         case GGML_LOG_LEVEL_ERROR: tag = "error"; break;
@@ -109,8 +106,7 @@ void log_to_file(ggml_log_level level, const char* text, void* /*user_data*/) {
         case GGML_LOG_LEVEL_DEBUG: tag = "debug"; break;
         default: break;
     }
-    g_log_stream << tag << " | " << text;
-    g_log_stream.flush();
+    log::piece(tag, text);
 }
 
 /// Why a load failed, in llama.cpp's words: its "error loading model" line
@@ -560,7 +556,10 @@ double reload_seconds(const LoadedModel& model) {
         const auto index = static_cast<std::size_t>(card.index);
         if (index < model.on_cards().size()) {
             const double gbps = card.link_gbps > 0.0 ? card.link_gbps : kUnknownLinkGbps;
-            seconds += static_cast<double>(model.on_cards()[index]) / 1e9 / gbps;
+            const double one  = static_cast<double>(model.on_cards()[index]) / 1e9 / gbps;
+            // All at once by Crucible's loader, one after another by
+            // llama.cpp's.
+            seconds = weights::available() ? std::max(seconds, one) : seconds + one;
         }
     }
     std::error_code ec;
@@ -699,7 +698,35 @@ private:
 
 }  // namespace
 
+namespace {
+
+/// Whether Crucible reads the weights of this load itself, which fills every
+/// card at once and asks the disk for several pieces at a time. Only for a
+/// model that is all on the cards. One that leaves layers to the processor is
+/// mapped, so that they are the page cache's copy and not one of their own.
+bool reads_itself(const ModelParams& params, const std::vector<ComputeDevice>& gpus) {
+    // The way back, for a machine it does not suit and for timing one against
+    // the other.
+    static const bool plain = [] {
+        const char* const set = std::getenv("CRUCIBLE_PLAIN_LOADS");
+        return set != nullptr && *set != '\0' && std::string_view(set) != "0";
+    }();
+    if (plain || !weights::available() || params.on_processor || gpus.empty() || params.split_mode == "row") {
+        return false;
+    }
+    if (params.n_gpu_layers < 0) {
+        return true;
+    }
+    const auto layers = static_cast<int>(params.path.empty() ? 0 : read_model_shape(params.path).layers);
+    return layers > 0 && params.n_gpu_layers > layers;
+}
+
+}  // namespace
+
 FileRead reading_for(const ModelParams& params, const std::vector<ComputeDevice>& gpus, double cached) {
+    if (reads_itself(params, gpus)) {
+        return FileRead::Own;
+    }
     if (!params.on_processor && direct_io_safe(gpus) && reads_faster_direct(params, gpus, cached)) {
         return FileRead::Direct;
     }
@@ -1116,9 +1143,7 @@ bool divided(const ModelParams& params, const GpuConfig& gpu) {
 
 /// A line of Crucible's own in the llama.cpp log, where a load's other
 /// decisions are.
-void note(const std::string& line) {
-    log_to_file(GGML_LOG_LEVEL_INFO, ("crucible: " + line + "\n").c_str(), nullptr);
-}
+void note(const std::string& line) { log::note(line); }
 
 /// `params` divided over `cards` as refresh_gpu_split divides it over the
 /// cards as they are: for the cards as they would be, with memory given back
@@ -1258,18 +1283,7 @@ int roomiest_context(int n_ctx, int most, std::uint32_t trained, const std::func
 // ---------------------------------------------------------------------------
 
 ModelHost::ModelHost(std::filesystem::path log_path) {
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(log_path.parent_path(), ec);
-        const std::lock_guard<std::mutex> lock(g_log_mutex);
-        // Emptied, then written at its end. stderr is reopened onto the same
-        // file below, appending, and a stream writing from an offset of its
-        // own wrote over whatever stderr had added since: mtmd's lines about
-        // the last picture, gone by the next model load.
-        g_log_stream.open(log_path, std::ios::out | std::ios::trunc);
-        g_log_stream.close();
-        g_log_stream.open(log_path, std::ios::out | std::ios::app);
-    }
+    log::open(log_path);
     // Install the diversion before backend init so even startup chatter about
     // devices and backends goes to the file rather than to a terminal nobody has open.
     llama_log_set(log_to_file, nullptr);
@@ -1303,11 +1317,7 @@ ModelHost::~ModelHost() {
     experts_.clear();
     router_.reset();
     llama_backend_free();
-
-    const std::lock_guard<std::mutex> lock(g_log_mutex);
-    if (g_log_stream.is_open()) {
-        g_log_stream.close();
-    }
+    log::close();
 }
 
 std::uint64_t ModelHost::resident_bytes() const {
@@ -1731,9 +1741,17 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     // full-size copy of every model in RAM long after it was uploaded -- and
     // reads it faster when it is not cached already. A model on the
     // processor is mapped, and works from the page cache's copy.
-    const FileRead file_read = reading_for(params, gpus, cached_share(params.path));
+    const double   cached    = cached_share(params.path);
+    const FileRead file_read = reading_for(params, gpus, cached);
     if (file_read == FileRead::Direct) {
         model_params.load_mode = LLAMA_LOAD_MODE_DIRECT_IO;
+    }
+    std::optional<weights::Loader> own;
+    if (file_read == FileRead::Own) {
+        model_params.load_mode = LLAMA_LOAD_MODE_NONE;
+        own.emplace(params.path, cached >= 0.5,
+                    [&bridge](float done) { progress_trampoline(done, &bridge); },
+                    [&cancel] { return cancel && cancel(); });
     }
     // A file to be mapped that is not cached is read in ahead of the
     // mapping, by several readers at once. Gone, and its readers stopped,
@@ -1747,6 +1765,15 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     t_errors.clear();
     llama_model* model = llama_model_load_from_file(params.path.c_str(), model_params);
     prefetch.reset();
+    const std::string sent = own ? own->said() : std::string();
+    if (model == nullptr && own && own->used()) {
+        if (!own->error().empty()) {
+            error = own->error();
+            return nullptr;
+        }
+        bridge.canceled = bridge.canceled || (cancel && cancel());
+    }
+    own.reset();
     if (model == nullptr) {
         // Stopped on purpose is not a failure, and must not be reported as one:
         // "could not load, turn off GPU-only compute" is bad advice to give
@@ -1876,11 +1903,12 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
         return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count());
     };
     const auto done = std::chrono::steady_clock::now();
-    const char* weights = file_read == FileRead::Direct       ? "read directly"
-                        : file_read == FileRead::Prefetched ? "mapped, read ahead"
-                                                            : "mapped";
+    const std::string how = !sent.empty()                       ? sent
+                          : file_read == FileRead::Direct     ? "read directly"
+                          : file_read == FileRead::Prefetched ? "mapped, read ahead"
+                                                              : "mapped";
     note(std::filesystem::path(params.path).filename().string() + ": planned in " + ms(began, loading)
-         + " ms, weights in " + ms(loading, weighed) + " ms (" + weights + "), context in "
+         + " ms, weights in " + ms(loading, weighed) + " ms (" + how + "), context in "
          + ms(weighed, contexted) + " ms, projector in " + ms(contexted, done) + " ms");
     return loaded;
 }

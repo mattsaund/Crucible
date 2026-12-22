@@ -78,6 +78,9 @@ json turn_head(const Turn& turn) {
         {"load_ms",           turn.load_ms},
         {"rev",               turn.revision},
     };
+    if (turn.interrupted) {
+        out["interrupted"] = true;
+    }
     if (turn.route) {
         // How the decision was reached, not just what it was. "the delegator
         // chose this, 100%" and "nothing chose it, this is the fallback" are

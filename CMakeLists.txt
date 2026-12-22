@@ -121,6 +121,7 @@ endif()
 add_library(crucible_core STATIC
     # util: small standalone helpers with no Crucible dependencies
     src/util/text.cpp
+    src/util/log.cpp
     src/util/format.cpp
     src/util/gguf.cpp
     src/util/diff.cpp
@@ -210,6 +211,7 @@ add_library(crucible_core STATIC
     src/llm/mlx_delegator.cpp
     src/llm/mlx_server.cpp
     src/llm/model_host.cpp
+    src/llm/weights.cpp
 
     # engine: the delegation loop and the state the UI reads
     src/engine/overflow.cpp
@@ -261,6 +263,11 @@ target_include_directories(crucible_core SYSTEM PRIVATE "${llama_SOURCE_DIR}/src
 if(TARGET mtmd)
     target_link_libraries(crucible_core PRIVATE mtmd)
     target_compile_definitions(crucible_core PRIVATE CRUCIBLE_HAS_MTMD)
+endif()
+# Every card is loaded at once, where the llama.cpp fetched could be told to
+# hand its weights over. See cmake/CrucibleLlama.cmake.
+if(CRUCIBLE_OWN_WEIGHTS)
+    target_compile_definitions(crucible_core PRIVATE CRUCIBLE_OWN_WEIGHTS)
 endif()
 # ShellExecuteW: opening a program Crucible made as the person's own, not as
 # a child of Crucible's. See src/tools/apps.cpp. GDI and CoreText: the fonts
@@ -511,6 +518,7 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_config.cpp
         tests/test_devices.cpp
         tests/test_runtime.cpp
+        tests/test_weights.cpp
         tests/test_session.cpp
         tests/test_transcript_edits.cpp
         tests/test_overflow.cpp

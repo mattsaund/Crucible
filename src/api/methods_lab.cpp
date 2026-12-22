@@ -275,13 +275,16 @@ Reply lab_delete(const json& params, Host& host) {
             return bad("it is training: stop the run first");
         }
     }
-    std::error_code ec;
-    std::filesystem::remove_all(lab::recipe_file(recipe).parent_path(), ec);
-    if (ec) {
-        return bad("could not remove it: " + ec.message());
-    }
-    host.say((recipe.name.empty() ? recipe.id : recipe.name) + " was deleted");
-    return good();
+    // Its training data and every checkpoint: gigabytes.
+    return later([&host, recipe] {
+        std::error_code ec;
+        std::filesystem::remove_all(lab::recipe_file(recipe).parent_path(), ec);
+        if (ec) {
+            return bad("could not remove it: " + ec.message());
+        }
+        host.say((recipe.name.empty() ? recipe.id : recipe.name) + " was deleted");
+        return good();
+    });
 }
 
 /// A model trained somewhere else, pointed at rather than retrained.

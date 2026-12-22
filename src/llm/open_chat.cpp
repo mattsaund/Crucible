@@ -566,6 +566,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         if (sink.on_start) {
             sink.on_start();
         }
+        passing_ = request.passing;
         if (!read_tokens(std::move(tokens), request.params, sink.cancel, result.stats, sink.on_reading)) {
             if (!result.stats.canceled) {
                 result.error = "the model could not read the prompt";

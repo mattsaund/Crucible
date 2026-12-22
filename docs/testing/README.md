@@ -34,6 +34,13 @@ from the page cache first, on Linux. crucible-soak is Linux only and prints a
 line per turn with the memory, threads and files the process holds after it,
 so a leak is a column that climbs and a hang a turn that never ends.
 
+The window writes its own times to `crucible.log` too. It says how long each
+part of the start took, how each model loaded (how much went to which card, and
+how fast), and what held the window up: anything on its thread for more than
+80 ms is a line that starts with `slow:`. `CRUCIBLE_SLOW_MS=16` sets another
+limit. `CRUCIBLE_PLAIN_LOADS=1` loads models the way llama.cpp does by itself,
+to compare the two.
+
 Time a model on the cards it would really use, and the before and after in
 the same conditions: the same card, the same temperature, nothing else on
 the processor. A card held at its limit slows itself down, and two cards
@@ -150,7 +157,8 @@ on a data folder the way the last release left it:
 |---|---|
 | a conversation, turn by turn | `~/.local/share/crucible/projects/<project>/sessions/*.json` |
 | what a failed EDIT tried | its action above the reply, opened |
-| logs | `~/.local/share/crucible/crucible.log`, `crash.log` |
+| logs | `~/.local/share/crucible/crucible.log`, `crucible.previous.log` (the run before), `crash.log` |
+| what each round of a prompt was sent and said | the file `CRUCIBLE_TRACE` names, a line of JSON a round |
 | chats' folders | `~/.crucible/Scratchpad` |
 | settings | `~/.config/crucible/config.json` |
 

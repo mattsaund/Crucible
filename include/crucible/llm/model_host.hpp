@@ -345,6 +345,7 @@ enum class FileRead {
     Mapped,      ///< mapped, as llama.cpp does unless asked otherwise
     Prefetched,  ///< mapped, with readers bringing the file into the page cache beside the load
     Direct,      ///< llama.cpp's direct I/O: no mapping, and past the page cache on Linux
+    Own,         ///< read by Crucible, for every card at once (see llm/weights.hpp)
 };
 
 /// How a load of `params` on `gpus` reads its file, `cached` of which the

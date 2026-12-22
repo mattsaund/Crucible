@@ -89,6 +89,105 @@ TEST(a_write_body_is_taken_from_a_fence_a_sentinel_or_the_rest) {
     CHECK_EQ(body("WRITE: a.txt\n```\nabc\n```\nThen run it:\n```bash\nnode a.js\n```\n"), std::string("abc"));
 }
 
+TEST(an_edit_that_is_the_whole_file_again_is_taken_as_one) {
+    const TempDir dir;
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    const std::string page = "<h1>Budget</h1>\n<form></form>\n<table></table>\n<p>One</p>\n";
+    { std::ofstream(dir.path() / "index.html") << page; }
+    tools::ToolCall call;
+    call.kind     = tools::ToolKind::Edit;
+    call.argument = "index.html";
+
+    // Most of the file is there, with the change in it.
+    std::string error;
+    call.content = "```html\n<h1 class=\"blue\">Budget</h1>\n<form></form>\n<table></table>\n<p>One</p>\n```\n";
+    std::optional<std::string> after = tools::edited_contents(call, settings, error);
+    CHECK(after.has_value());
+    CHECK_EQ(after.value_or(""), std::string("<h1 class=\"blue\">Budget</h1>\n<form></form>\n<table></table>\n<p>One</p>\n"));
+    CHECK_EQ(error, std::string());
+
+    // A part of one says nothing about where it goes, and two blocks nothing
+    // about which of them it is.
+    for (const char* body : {"```html\n<h1 class=\"blue\">Budget</h1>\n```\n",
+                             "```html\n<h1>Budget</h1>\n<form></form>\n<table></table>\n```\nor\n```\n<p>One</p>\n```\n",
+                             "<h1>Budget</h1>\n<form></form>\n<table></table>\n<p>One</p>\n"}) {
+        call.content = body;
+        CHECK(!tools::edited_contents(call, settings, error).has_value());
+        CHECK(error.find("SEARCH/REPLACE") != std::string::npos);
+    }
+
+    // A file that is not there yet is made of it.
+    call.argument = "new.css";
+    call.content  = "```css\nh1 { color: blue; }\n```\n";
+    CHECK_EQ(tools::edited_contents(call, settings, error).value_or(""), std::string("h1 { color: blue; }\n"));
+}
+
+TEST(an_edit_with_its_markers_a_little_off_is_still_read) {
+    std::string error;
+    // "<<<<<<< REPLACE" where the ======= goes, and the block's fence closing it.
+    std::vector<tools::EditBlock> blocks = tools::parse_edit_blocks(
+        "<<<<<<< SEARCH  \n<b>1</b>\n<<<<<<< REPLACE  \n<b>2</b>\n```  \nADD: a class to it.\n", error);
+    CHECK_EQ(error, std::string());
+    CHECK_EQ(blocks.size(), std::size_t{1});
+    CHECK_EQ(blocks[0].search, std::string("<b>1</b>"));
+    CHECK_EQ(blocks[0].replace, std::string("<b>2</b>"));
+
+    // With the last marker there, the same.
+    blocks = tools::parse_edit_blocks("<<<<<<< SEARCH\na\n<<<<<<< REPLACE\nb\n>>>>>>> REPLACE\n", error);
+    CHECK_EQ(blocks.size(), std::size_t{1});
+    CHECK_EQ(blocks[0].replace, std::string("b"));
+
+    // Nothing says where the new lines end: refused, not guessed at. Nor is it
+    // when a fence is the start of one, or there are more than one.
+    for (const char* body : {"<<<<<<< SEARCH\na\n=======\nb\nThat makes it b.\n",
+                             "<<<<<<< SEARCH\na\n=======\nb\n```js\nc\n",
+                             "<<<<<<< SEARCH\na\n=======\n```\nb\n```\nThat makes it b.\n"}) {
+        CHECK(tools::parse_edit_blocks(body, error).empty());
+        CHECK(error.find(">>>>>>> REPLACE") != std::string::npos);
+    }
+}
+
+TEST(two_files_in_one_reply_are_not_written_into_the_first) {
+    const auto read = [](const char* reply) {
+        const std::optional<tools::ToolCall> call = tools::parse_tool_call(reply, "");
+        return call ? call->argument + "|" + call->content + "|" + call->unrun : std::string("<none>");
+    };
+    // As LFM2 writes them when it is asked for two: the first file held the
+    // second one's call and all of it, since the fences pair up just as well.
+    CHECK_EQ(read("WRITE: a.py\n```\nx = 1\n```\n\nWRITE: poem.md\n```\nRoses\n```\n"),
+             std::string("a.py|x = 1|WRITE: poem.md"));
+    CHECK_EQ(read("WRITE: a.py\n```\nx = 1\n```\nAnd the poem:\n\nWRITE: poem.md\n```markdown\nRoses\n```\n"),
+             std::string("a.py|x = 1|WRITE: poem.md"));
+    // With only its name over the second, which is no call until it has a verb.
+    CHECK_EQ(read("WRITE: a.py\n```\nx = 1\n```\n\nREADME.md\n```\nIt is x.\n```\n"),
+             std::string("a.py|x = 1|WRITE: README.md"));
+    CHECK_EQ(read("WRITE: a.py\n```\nx = 1\n```\n\n**README.md**:\n\n```\nIt is x.\n```\n"),
+             std::string("a.py|x = 1|WRITE: README.md"));
+    // With nothing over the second at all, and with a block in the code's own
+    // comment, which is the code's.
+    CHECK_EQ(read("WRITE: a.py\n```python\nx = 1\n```\n\n```\nRoses\n```\n"), std::string("a.py|x = 1|"));
+    CHECK_EQ(read("WRITE: a.py\n```\ndef f():\n    \"\"\"Use:\n\n    ```\n    f()\n    ```\n    \"\"\"\n```\nDone.\n"),
+             std::string("a.py|def f():\n    \"\"\"Use:\n\n    ```\n    f()\n    ```\n    \"\"\"|"));
+    // A command to try it with, and what it should print.
+    CHECK_EQ(read("WRITE: a.py\n```\nprint(1)\n```\nRUN: python a.py\n```\n1\n```\n"),
+             std::string("a.py|print(1)|RUN: python a.py"));
+    // The first a file with a block of its own in it, all of which is its.
+    CHECK_EQ(read("WRITE: README.md\n```\n# Haiku\n```\nRed leaves\n```\nWarm.\n```\nWRITE: a.py\n```\nx\n```\n"),
+             std::string("README.md|# Haiku\n```\nRed leaves\n```\nWarm.|WRITE: a.py"));
+    // The first one's last fence left off.
+    CHECK_EQ(read("WRITE: a.py\n```\nx = 1\n\nWRITE: b.py\n```\ny = 2\n```\n"),
+             std::string("a.py|x = 1\n|WRITE: b.py"));
+
+    // Still one file: a README that shows a file's name in a block of its own,
+    // or heads a block with one, and a note among its lines.
+    CHECK_EQ(read("WRITE: README.md\n```\nIt writes:\n```\nout.txt\n```\nThat is all.\n```\n"),
+             std::string("README.md|It writes:\n```\nout.txt\n```\nThat is all.|"));
+    CHECK_EQ(read("WRITE: README.md\n```\n# Use\n```\nnpm start\n```\nNOTE: needs Node.\n```\n"),
+             std::string("README.md|# Use\n```\nnpm start\n```\nNOTE: needs Node.|"));
+}
+
 TEST(a_reply_that_says_something_is_answering_not_calling_a_tool) {
     // Same rule the search tool follows. The reasoning channel is only read
     // when there is nothing for the user, or a programming expert showing you

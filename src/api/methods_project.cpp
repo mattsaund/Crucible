@@ -140,13 +140,17 @@ Reply shelf_download(const json& params, Host& host) {
     if (file.empty() || !std::filesystem::is_regular_file(file, ec)) {
         return bad(path + " is not there any more");
     }
-    const std::filesystem::path target = shelf::download_target(file.filename().string());
-    std::filesystem::create_directories(target.parent_path(), ec);
-    if (!std::filesystem::copy_file(file, target, ec) || ec) {
-        return bad("could not save it to " + format::short_path(target.parent_path())
-                   + (ec ? ": " + ec.message() : std::string()));
-    }
-    return good(json{{"saved", format::short_path(target)}});
+    // A film, or a folder's worth of pictures in one file, takes a while.
+    return later([file] {
+        const std::filesystem::path target = shelf::download_target(file.filename().string());
+        std::error_code             made;
+        std::filesystem::create_directories(target.parent_path(), made);
+        if (!std::filesystem::copy_file(file, target, made) || made) {
+            return bad("could not save it to " + format::short_path(target.parent_path())
+                       + (made ? ": " + made.message() : std::string()));
+        }
+        return good(json{{"saved", format::short_path(target)}});
+    });
 }
 
 // --- looking at one, and keeping the build ---------------------------------------

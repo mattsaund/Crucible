@@ -9,6 +9,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +27,13 @@ using json = nlohmann::json;
 struct Reply {
     json        result;
     std::string error;   ///< empty when it worked
+
+    /// What is left of an action that has something slow in it: a copy to
+    /// make, gigabytes to delete. The action looks at the session and decides,
+    /// on the session's thread; this is run after it, on any other, and what
+    /// it says is the answer. All it may touch of the session is what is safe
+    /// from any thread: Host::say and Host::wake. See Surface::start.
+    std::function<Reply()> rest = nullptr;
 };
 
 inline Reply good(json result = json::object()) {
@@ -35,6 +43,11 @@ inline Reply good(json result = json::object()) {
 inline Reply bad(std::string why) {
     // Never empty, because empty is how success is spelled.
     return Reply{nullptr, why.empty() ? std::string("it did not work") : std::move(why)};
+}
+
+/// The action has decided, and `rest` does it.
+inline Reply later(std::function<Reply()> rest) {
+    return Reply{nullptr, {}, std::move(rest)};
 }
 
 /// What a lookup is allowed to know about the session: a copy, taken on the

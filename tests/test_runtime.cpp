@@ -14,6 +14,7 @@
 #include "crucible/lab/mlx_runtime.hpp"
 #include "crucible/lab/pyenv.hpp"
 #include "crucible/llm/model_host.hpp"
+#include "crucible/llm/weights.hpp"
 #include "crucible/runtime/llama_versions.hpp"
 #include "crucible/util/gguf.hpp"
 #include "crucible/runtime/builder.hpp"
@@ -392,6 +393,24 @@ TEST(a_cold_file_is_read_the_fastest_way_this_system_has) {
     card.memory_total = card.memory_free = 8ULL << 30;
     card.link_gbps    = 31.5;   // sixteen lanes, faster than any disk
     std::vector<ComputeDevice> gpus{card};
+
+    // All of it on the cards, it is Crucible's to read, cold or not, over any
+    // link and any backend. Not one on the processor.
+    if (weights::available()) {
+        CHECK(reading_for(params, gpus, 0.0) == FileRead::Own);
+        CHECK(reading_for(params, gpus, 0.9) == FileRead::Own);
+        CHECK(reading_for(params, gpus, -1.0) == FileRead::Own);
+        params.on_processor = true;
+        CHECK(reading_for(params, gpus, 0.0) != FileRead::Own);
+        params.on_processor = false;
+        params.split_mode   = "row";
+        CHECK(reading_for(params, gpus, 0.0) != FileRead::Own);
+        params.split_mode = "layer";
+        CHECK(reading_for(params, {}, 0.0) != FileRead::Own);
+    }
+
+    // With some of its layers left to the processor, it is llama.cpp's.
+    params.n_gpu_layers = 3;
 
     // Cold, over a fast link, it is mapped, with readers ahead of it wherever
     // a mapped load reads the file from one thread. Windows reads it ahead

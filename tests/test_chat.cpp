@@ -592,7 +592,7 @@ TEST(a_turn_reads_a_file_and_answers_from_what_it_read) {
         return;
     }
     write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
-    const Turn turn = rig.ask("What is the code word in notes.txt?");
+    const Turn turn = rig.ask("What is the code word?");
 
     // The protocol line comes off; the prose before it stays, a paragraph
     // above the answer.
@@ -618,6 +618,28 @@ TEST(a_turn_reads_a_file_and_answers_from_what_it_read) {
                                     "read notes.txt", "Programming is answering", ""}));
 }
 
+TEST(a_file_the_prompt_names_is_read_before_the_expert_is_asked) {
+    Rig rig(script({reply("It is PERIWINKLE.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
+    const Turn turn = rig.ask("What is the code word in notes.txt?");
+    CHECK_EQ(turn.reply, std::string("It is PERIWINKLE."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    if (!turn.actions.empty()) {
+        CHECK(turn.actions[0].summary.rfind("read notes.txt", 0) == 0);
+    }
+    const std::vector<json> requests = rig.requests();
+    CHECK_EQ(requests.size(), std::size_t{1});
+    const json& messages = requests.at(0)["messages"];
+    CHECK_EQ(messages.size(), std::size_t{4});
+    CHECK_EQ(text_of(messages[1]), std::string("What is the code word in notes.txt?"));
+    CHECK_EQ(text_of(messages[2]), std::string("READ: notes.txt"));
+    CHECK(has(text_of(messages[3]), "The code word is PERIWINKLE."));
+}
+
 TEST(a_turn_is_not_run_the_same_call_again_and_a_second_time_answers_with_no_tools_offered) {
     Rig rig(script({reply("READ: notes.txt"), reply("READ: notes.txt"), reply("READ: notes.txt"),
                     reply("Done.")}));
@@ -626,7 +648,7 @@ TEST(a_turn_is_not_run_the_same_call_again_and_a_second_time_answers_with_no_too
         return;
     }
     write_file(rig.project() / "notes.txt", "one line\n");
-    const Turn turn = rig.ask("Read notes.txt.");
+    const Turn turn = rig.ask("Read the notes.");
     CHECK_EQ(turn.actions.size(), std::size_t{1});
     CHECK_EQ(turn.reply, std::string("Done."));
     const std::vector<json> requests = rig.requests();
@@ -773,7 +795,8 @@ TEST(an_edit_that_would_not_apply_is_run_rather_than_asked_about) {
                               [&](const Snapshot& now) { asked = asked || now.pending_edit != nullptr; });
     CHECK(!asked);
     CHECK_EQ(read_file(rig.project() / "notes.txt"), std::string("one line\n"));
-    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    // The file it names, read first, and the edit.
+    CHECK_EQ(turn.actions.size(), std::size_t{2});
     CHECK_EQ(turn.reply, std::string("The line was not in notes.txt, so nothing changed."));
 }
 
@@ -998,7 +1021,7 @@ TEST(a_provider_that_fails_fails_the_turn_and_it_is_not_remembered) {
         skipped();
         return;
     }
-    const Turn failed = rig.ask("Hello.");
+    const Turn failed = rig.ask("Hello.", "programming");
     CHECK(failed.failed);
     CHECK(has(failed.reply, "the scripted server fell over"));
     CHECK(has(failed.reply, "Scripted is having trouble (HTTP 500)"));
@@ -1008,6 +1031,23 @@ TEST(a_provider_that_fails_fails_the_turn_and_it_is_not_remembered) {
     const Turn next = rig.ask("Hello again.");
     CHECK_EQ(next.reply, std::string("Fine now."));
     CHECK_EQ(rig.requests().at(1)["messages"].size(), std::size_t{2});
+}
+
+TEST(a_provider_that_fails_hands_a_prompt_sent_to_nobody_by_name_to_the_next_expert) {
+    Rig rig(script({json{{"status", 500}, {"error", "the scripted server fell over"}},
+                    reply("Fine now.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("Hello.");
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Fine now."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    if (!turn.actions.empty()) {
+        CHECK(has(turn.actions[0].summary, " could not answer, so "));
+        CHECK(has(turn.actions[0].body, "the scripted server fell over"));
+    }
 }
 
 TEST(an_answer_cut_short_keeps_what_came_and_says_why) {

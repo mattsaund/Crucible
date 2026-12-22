@@ -396,6 +396,91 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
     llama_log_set(nullptr, nullptr);
 }
 
+TEST(what_is_asked_in_passing_and_a_new_chat_leave_the_next_prompt_its_place) {
+    // Only where a model is named, as above. One whose cache cannot be cut, as
+    // LFM2's and Qwen 3.8's cannot, goes back only to where a checkpoint was
+    // taken. There was one, the last prompt's, so after the round that asks
+    // what the next step is the whole conversation was read again.
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    if (named == nullptr || *named == '\0') {
+        return;
+    }
+    TempDir dir;
+    ModelHost host(dir.path() / "llama.log");
+    ModelParams params;
+    params.model       = named;
+    params.path        = named;
+    params.n_ctx       = 4096;
+    params.temperature = 0.0F;
+    params.max_tokens  = 24;
+    std::string  error;
+    LoadedModel* model = host.acquire_expert("passing", params, {}, {}, error);
+    CHECK(model != nullptr);
+    if (model == nullptr) {
+        std::printf("      %s\n", error.c_str());
+        return;
+    }
+    const auto ask = [&params](LoadedModel& from, const std::vector<ChatMessage>& messages, bool passing,
+                               std::string& said) {
+        said.clear();
+        ChatSink sink;
+        sink.on_text = [&said](std::string_view text) { said += text; };
+        return from.chat(ChatRequest{messages, params, "", {}, passing}, sink).stats;
+    };
+    std::string rules = "You answer questions about this list of fruit:";
+    for (int i = 0; i < 120; ++i) {
+        rules += i == 60 ? " The code word is kumquat." : " apple, pear, plum, fig,";
+    }
+    std::vector<ChatMessage> talk{{"system", rules}, {"user", "Which fruit comes first?"}};
+    std::string reply;
+    ask(*model, talk, false, reply);
+    talk.push_back({"assistant", reply});
+    talk.push_back({"user", "Right. And which comes after it?"});
+    std::vector<ChatMessage> aside = talk;
+    aside.back().content += "\n\nBefore you go on, say in one line what is left to do, and nothing else.";
+    std::string ignored;
+    ask(*model, aside, true, ignored);
+
+    // The conversation goes on without the question, from where it was asked.
+    std::string           after;
+    const GenerationStats next = ask(*model, talk, false, after);
+    CHECK(next.prompt_tokens > 500);
+    CHECK(next.prompt_reused + 64 >= next.prompt_tokens);
+
+    // Two more chats under the same rules. The first of them parts from this
+    // one after the rules, and the second is read from there.
+    ask(*model, {{"system", rules}, {"user", "Name the last fruit."}}, false, ignored);
+    std::string           third;
+    const std::vector<ChatMessage> other{{"system", rules}, {"user", "What is the code word?"}};
+    const GenerationStats again = ask(*model, other, false, third);
+    CHECK(again.prompt_reused + 96 >= again.prompt_tokens);
+
+    // With nothing asked in between, the conversation says the same. Only
+    // where the same pieces were read, one after another: a prompt read in
+    // others comes out a little different in the last places, and a close
+    // choice between two words then goes the other way.
+    host.release_experts();
+    LoadedModel* fresh = host.acquire_expert("passing", params, {}, {}, error);
+    CHECK(fresh != nullptr);
+    if (fresh != nullptr) {
+        ask(*fresh, {talk[0], talk[1]}, false, ignored);
+        std::string plain;
+        if (ask(*fresh, talk, false, plain).prompt_reused == next.prompt_reused) {
+            CHECK_EQ(after, plain);
+        }
+    }
+    // And a chat read on from the rules knows what is in them, if one read
+    // from cold does.
+    host.release_experts();
+    fresh = host.acquire_expert("passing", params, {}, {}, error);
+    if (fresh != nullptr) {
+        std::string cold;
+        CHECK_EQ(ask(*fresh, other, false, cold).prompt_reused, 0);
+        CHECK(cold.find("kumquat") == std::string::npos || third.find("kumquat") != std::string::npos);
+    }
+    llama_log_set(nullptr, nullptr);
+}
+
 namespace {
 
 /// A question about a list of fruit long enough to be at least `tokens`

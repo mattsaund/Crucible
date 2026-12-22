@@ -86,6 +86,12 @@ struct ChatRequest {
     /// Whether a model that can think or not should: "on", "off", or empty
     /// for its own default. Not sent to a model that cannot be switched.
     std::string_view thinking = {};
+
+    /// The last message ends in a question that is not part of the
+    /// conversation: what the next step is, asked in passing. The next prompt
+    /// parts from this one where it began, so a model whose cache cannot be cut
+    /// keeps its place there.
+    bool passing = false;
 };
 
 /// Where an answer goes as it arrives.

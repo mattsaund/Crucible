@@ -326,9 +326,17 @@ private:
     /// window before it is held. What going on from the end of cached_ takes.
     bool reads_on_from(std::size_t position) const;
 
-    /// Take checkpoint_ where the cache stands now, when it is one a cut
-    /// cannot rewind: a window cache, or a recurrent model's state.
+    /// Whether a cut cannot rewind this model's cache to anywhere: a window
+    /// cache, or a recurrent model's state.
+    bool needs_checkpoints() const;
+
+    /// Take a checkpoint where the cache stands now, when it needs them.
     void keep_checkpoint();
+
+    /// Put the cache back as it was at the newest checkpoint no further than
+    /// `position`, letting go of those that are. How much of cached_ it holds
+    /// then, or 0 with nothing done when there is none to go back to.
+    std::size_t back_to_checkpoint(std::size_t position);
 
     /// Read `tokens` from `from` to `to` into the cache, a batch at a time.
     /// False when a decode failed or `cancel` said stop.
@@ -347,15 +355,15 @@ private:
                     std::vector<float>& scores, const CancelCallback& cancel);
 
     /// The cache's bookkeeping is no longer the truth: cached_ and
-    /// checkpoint_ go, and the next prompt starts from cold.
+    /// checkpoints_ go, and the next prompt starts from cold.
     void forget();
 
     /// After a decode that did not finish, Stop or a round cut short among the
     /// reasons: the cache still holds what cached_ says it does, everything
     /// read before it, and the next round reads on from there rather than from
     /// the start. A long conversation was read again whole after every cut.
-    /// Where the cache cannot be cut back to that, it goes back to
-    /// checkpoint_, or starts over.
+    /// Where the cache cannot be cut back to that, it goes back to the last
+    /// checkpoint, or starts over.
     void keep_what_was_read();
 
     llama_model*   model_ = nullptr;
@@ -446,19 +454,31 @@ private:
 
     /// The part of the cache a cut cannot rewind -- a recurrent state, a
     /// sliding window -- as it stood after the first `tokens` of cached_: the
-    /// end of the last prompt, which is where a conversation's next turn
-    /// usually parts from the last one. A reasoning model's history drops the
+    /// end of a prompt, which is where a conversation's next turn usually
+    /// parts from the last one. A reasoning model's history drops the
     /// thinking it did there, and a window cache has long since let go of
-    /// those positions by the time the reply is done. Empty when there is
-    /// nothing a cut cannot put back.
+    /// those positions by the time the reply is done.
     struct Checkpoint {
         std::size_t               tokens = 0;
         std::vector<std::uint8_t> state;
     };
-    Checkpoint checkpoint_;
 
-    /// What the memory holds past checkpoint_ is not to be trusted: a decode
-    /// that did not finish may have half changed a recurrent state, or
+    /// The places the cache can be put back to, each further on than the one
+    /// before. None when there is nothing a cut cannot put back.
+    ///
+    /// More than the last prompt's: with only that one, a question asked in
+    /// passing (ChatRequest::passing) left the next prompt nowhere to go back
+    /// to, and it was read again from its start, every time a next step was
+    /// chosen. The first of them is where one conversation parted from
+    /// another, the end of what every chat with this expert opens with, and
+    /// is let go last. See keep_checkpoint.
+    std::vector<Checkpoint> checkpoints_;
+
+    /// The prompt about to be read ends in a question asked in passing.
+    bool passing_ = false;
+
+    /// What the memory holds past the last checkpoint is not to be trusted: a
+    /// decode that did not finish may have half changed a recurrent state, or
     /// written over a window. cached_ ends at the checkpoint, and the next
     /// prompt is read on from it once it is put back. See keep_what_was_read.
     bool rewind_ = false;

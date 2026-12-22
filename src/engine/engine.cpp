@@ -38,6 +38,7 @@
 #include "crucible/runtime/registry.hpp"
 #include "crucible/session/store.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/log.hpp"
 
 namespace crucible {
 namespace {
@@ -679,13 +680,30 @@ void Engine::restore_history(std::vector<ChatMessage> history) {
     history_ = std::move(history);
 }
 
+void Engine::plan_cards() {
+    // Worked out on a copy, with nothing held. Asking every card what it is
+    // and what it has free takes most of a second the first time, since each
+    // makes its context then, and the window reads the configuration for
+    // everything it draws: it stood still until the last card had answered.
+    // Only this thread changes config_, so the copy is still what it was when
+    // it is put back.
+    Config planned = config();
+    apply_gpu_policy(planned);
+    host_->set_gpu_config(planned.gpu);
+    const std::lock_guard<std::mutex> lock(config_mutex_);
+    config_ = std::move(planned);
+}
+
 void Engine::run() {
     // Constructing the host loads the runtimes, so nothing before this point
     // knows what hardware exists -- which is why the GPU policy is applied
     // here rather than when the config was parsed.
     {
         const std::lock_guard<std::mutex> host(host_mutex_);
+        const long began = log::since_start();
         host_ = std::make_unique<ModelHost>(paths::log_file());
+        log::note("start: runtimes in " + std::to_string(log::since_start() - began) + " ms, by "
+                  + std::to_string(log::since_start()) + " ms");
     }
     host_ready_.store(true, std::memory_order_release);
 
@@ -702,12 +720,11 @@ void Engine::run() {
                               : "no runtime: install one in Settings, Runtimes");
     }
 
+    // Every load re-plans its own split from live memory, and the host is
+    // where that happens. See refresh_gpu_split.
+    plan_cards();
     {
         const std::lock_guard<std::mutex> lock(config_mutex_);
-        apply_gpu_policy(config_);
-        // Every load re-plans its own split from live memory, and the host is
-        // where that happens. See refresh_gpu_split.
-        host_->set_gpu_config(config_.gpu);
         hub_.adopt(config_);
     }
 
@@ -752,9 +769,7 @@ void Engine::run() {
 
                 // The device list is exactly what just changed, and the split
                 // was worked out from the old one.
-                const std::lock_guard<std::mutex> lock(config_mutex_);
-                apply_gpu_policy(config_);
-                host_->set_gpu_config(config_.gpu);
+                plan_cards();
             }
 
             // Not loaded again here: the next prompt loads it, on the new

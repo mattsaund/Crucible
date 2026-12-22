@@ -9,6 +9,7 @@ file should have been, and what to tell a model whose reply nearly called a
 tool and did not.
 """
 
+import hashlib
 import os
 import re
 import shlex
@@ -363,6 +364,247 @@ class Repeats:
 
 CYCLE_WINDOW = 8     # actions looked at
 CYCLE_DISTINCT = 3   # at most this many distinct ones
+
+
+# --- the files a request names -----------------------------------------------------
+#
+# Asked for squares.py and then README.md, an expert made the first, described
+# the second, and said all of it was done when it was asked. Whether a file is
+# there is not a matter of opinion, so it is looked up and the expert is told.
+
+FILE_KINDS = ("md|txt|rst|py|js|mjs|cjs|ts|tsx|jsx|html?|css|scss|json|ya?ml|toml|ini|cfg|csv|tsv|xml|svg|"
+              "png|jpe?g|gif|webp|pdf|docx|xlsx|pptx|odt|sh|bat|ps1|c|h|cc|cpp|hpp|cs|java|kt|go|rs|rb|php|"
+              "lua|sql|swift|tex|ipynb")
+FILE_NAMED = re.compile(r"(?<![\w/.@:~$-])((?:[\w-]+/)*[\w-][\w.-]*\.(?:%s))(?![\w/-]|\.\w)" % FILE_KINDS,
+                        re.IGNORECASE)
+# Libraries and runtimes spelled the way a file is.
+NOT_FILES = frozenset(("node.js", "next.js", "vue.js", "nuxt.js", "react.js", "express.js", "three.js",
+                       "d3.js", "chart.js", "p5.js", "discord.js", "alpine.js", "ember.js", "backbone.js"))
+# Folders with nothing in them that anybody asked for by name.
+PASSED_BY = frozenset((".git", "node_modules", "__pycache__", ".venv", "venv"))
+LOOKED_THROUGH = 20000    # files and folders, before it is given up as not known
+
+
+def files_named(prompt):
+    """The files `prompt` names, once each and in its order."""
+    found = []
+    for match in FILE_NAMED.finditer(prompt or ""):
+        name = match.group(1)
+        if name.lower() not in NOT_FILES and name not in found:
+            found.append(name)
+    return found
+
+
+def look_for(root, names):
+    """Where each of `names` is in the project, as {name: its path from the
+    root}: at that path, or else the one file called that in any folder of it.
+    "" where the project has no such file, and None where that cannot be told:
+    there is more than one, or the project is too large to look all through."""
+    if not root:
+        return {name: None for name in names}
+    found = {name: name if os.path.exists(os.path.join(root, name)) else "" for name in names}
+    lost = {os.path.basename(name).lower() for name in names if not found[name]}
+    if not lost:
+        return found
+    seen, there = 0, {}
+    for folder, folders, files in os.walk(root):
+        folders[:] = [f for f in folders if f not in PASSED_BY]
+        seen += len(folders) + len(files)
+        if seen > LOOKED_THROUGH:
+            return {name: path or None for name, path in found.items()}
+        for one in files:
+            if one.lower() in lost:
+                there.setdefault(one.lower(), []).append(os.path.relpath(os.path.join(folder, one), root))
+    for name, path in found.items():
+        paths = there.get(os.path.basename(name).lower(), []) if not path else []
+        if paths:
+            found[name] = paths[0].replace(os.sep, "/") if len(paths) == 1 else None
+    return found
+
+
+PICTURE = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|ico|tiff?)$", re.IGNORECASE)
+
+
+def is_text(path):
+    """Whether a file reads as text, by its name and how it starts."""
+    if PICTURE.search(path):
+        return False
+    with open(path, "rb") as file:
+        return b"\0" not in file.read(4096)
+
+
+def not_there(root, names):
+    """Which of `names` the project has no file for. None of them when that
+    cannot be told."""
+    return [name for name, path in look_for(root, names).items() if path == ""]
+
+
+# --- a file replaced without a look at it -------------------------------------------
+#
+# WRITE replaces a file whole. An expert asked for a blue heading wrote a page
+# of its own over the one that was there, form, table and all, having never
+# opened it. So the first WRITE over a file nobody has looked at shows what is
+# in it instead, and the next one goes through.
+
+KNOWN_SHARE = 0.5    # of a file's lines in what replaces it: it was seen somewhere
+
+
+class Known:
+    """The files one request has seen inside, by reading or by changing them."""
+
+    def __init__(self, root=""):
+        self.root = root
+        self.files = set()
+
+    def saw(self, path):
+        self.files.add(os.path.normpath(project_path(path, self.root)))
+
+    def ran(self, call, result):
+        """`call` was run."""
+        if not result.get("ok", True):
+            return
+        read = read_of(call, self.root)
+        for path in ([read[0]] if read is not None else []) + list(result.get("changed") or []):
+            self.saw(path)
+
+    def unseen(self, call):
+        """The file a WRITE would replace that this request has not looked at,
+        or "". One most of whose lines are in what is to be written was seen
+        somewhere, in what came with the prompt or an earlier one."""
+        path = project_path(call.get("argument") or "", self.root)
+        if call.get("kind") != "write" or not self.root or not path or os.path.normpath(path) in self.files:
+            return ""
+        try:
+            where = os.path.join(self.root, path)
+            if not os.path.isfile(where):
+                return ""
+            if os.path.getsize(where) > STATE_BYTES:
+                return path
+            with open(where, encoding="utf-8", errors="replace") as file:
+                there = [one.strip() for one in file if one.strip()]
+        except (OSError, ValueError):
+            return ""
+        coming = {one.strip() for one in (call.get("content") or "").splitlines()}
+        return path if sum(one in coming for one in there) < KNOWN_SHARE * len(there) else ""
+
+
+def first_lines(text, lines, limit):
+    """The first `lines` lines of `text`, or as many as `limit` characters
+    hold, saying how many were left out."""
+    said = text.rstrip().split("\n")
+    kept, size = [], 0
+    for one in said[:lines]:
+        size += len(one) + 1
+        if size > limit:
+            break
+        kept.append(one)
+    left = len(said) - len(kept)
+    return "\n".join(kept) + ("\n  (and %d more)" % left if left else "")
+
+
+# --- undoing and redoing -----------------------------------------------------------
+#
+# The other way round and round: an edit, the edit that undoes it, and the first
+# one again. Each changes a file, so it reads as progress, and a small expert
+# once rewrote the same two lines sixty times until its actions ran out. What
+# gives it away is where the file ends up: as it has been before in the same
+# prompt, twice running. Once is an approach that was tried and taken back out,
+# and what follows that is something new.
+
+STATE_BYTES = 4 << 20    # the largest file looked at
+
+
+class States:
+    """What each file a prompt has changed has been since it began, and how many
+    changes in a row have only put one back."""
+
+    def __init__(self, root=""):
+        self.root = root
+        self.seen = {}
+        self.back = 0
+
+    def changed(self, paths):
+        """`paths` were just changed. How many changes in a row, this one among
+        them, have left every file they touched as it had already been."""
+        if not paths:
+            return 0
+        been = True
+        for path in paths:
+            state = self.state(path)
+            states = self.seen.setdefault(path, set())
+            been = been and state is not None and state in states
+            states.add(state)
+        self.back = self.back + 1 if been else 0
+        return self.back
+
+    def state(self, path):
+        """What is in the file now, as a mark to know it by. None when it cannot
+        be read, or is too large to be read for this."""
+        try:
+            where = os.path.join(self.root, path)
+            if os.path.getsize(where) > STATE_BYTES:
+                return None
+            with open(where, "rb") as file:
+                return hashlib.sha1(file.read(), usedforsecurity=False).hexdigest()
+        except (OSError, ValueError):
+            return None
+
+
+# --- the same thing failing, and the same file changing ------------------------------
+#
+# Each try is a word or two off the last one, so it is not the same call again. An
+# expert sent an edit with no ======= in it thirty-eight times, two seconds each, and
+# said at the end that it had been made. Another changed one line of a page, and the
+# same line again, twenty-eight times. Both are told, and in the end stopped.
+
+FAILING_SAID = 3      # failures of one thing before it is told
+FAILING_OVER = 6      # and before that is enough
+CHANGING_EVERY = 6    # changes running to one file, each time it is told
+CHANGING_OVER = 18    # and before that is enough
+
+
+class Stuck:
+    """How often what a call was at has failed since anything changed, and how
+    many changes running have been to one file with nothing tried in between."""
+
+    def __init__(self):
+        self.failures = {}
+        self.file = ""
+        self.changes = 0
+
+    def clear(self):
+        """Another expert has it, and has done none of this."""
+        self.failures = {}
+        self.file = ""
+        self.changes = 0
+
+    def failing(self, call, result):
+        """`call` was run. How many times what it was at has failed now, or 0:
+        it worked, or it names nothing to be at."""
+        at = (call.get("argument") or "").strip()
+        if result.get("changed"):
+            self.failures = {}
+        if not at or result.get("ok", True):
+            self.failures.pop((call.get("kind", ""), at), None)
+            return 0
+        key = (call.get("kind", ""), at)
+        self.failures[key] = self.failures.get(key, 0) + 1
+        return self.failures[key]
+
+    def changing(self, call, result):
+        """`call` was run. How many changes running have been to the file it
+        changed, or 0 when it changed none, or more than one. Looking at the
+        file, or failing to change it, does not begin the count again. Running
+        something does: changing and trying is how work gets done."""
+        changed = result.get("changed") or []
+        if len(changed) == 1 and call.get("kind", "") in ("edit", "write"):
+            self.changes = self.changes + 1 if changed[0] == self.file else 1
+            self.file = changed[0]
+            return self.changes
+        if changed or call.get("kind", "") not in ("edit", "write", "read", "find", "list"):
+            self.file = ""
+            self.changes = 0
+        return 0
 
 
 class Cycles:

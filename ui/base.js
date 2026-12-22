@@ -424,6 +424,56 @@ function draw() {
   }
 }
 
+// --- words that hold still ---------------------------------------------------------
+
+/// What each place that says what is going on is saying, by place.
+const saying = {};
+
+/// How long a thing said stays at least, how long a new one has to last
+/// before it is said, and how long the last one stays when nothing has taken
+/// its place. In milliseconds.
+const SAID_AT_LEAST = 450;
+const SAID_AFTER = 120;
+const SAID_ON = 900;
+
+/// `value`, called `key`, as `place` should say it now: the same thing for
+/// long enough to be read.
+///
+/// A prompt goes through a dozen steps, and some of them last a twentieth of
+/// a second: a file listed, a round begun. Said as they came they flickered,
+/// each gone before it could be read, with nothing at all in between. So one
+/// that is over before it would be read is never said, one that is said
+/// stays a moment, and between two the last one stays. An empty `key` is
+/// nothing going on. The value of the thing being said is always the newest,
+/// so that what counts up goes on counting.
+function steadily(place, key, value, now = Date.now()) {
+  const was = saying[place];
+  if (!was || (!was.key && key)) {
+    saying[place] = { key, value, at: now, next: null, due: 0 };
+    return value;
+  }
+  if (was.key === key) {
+    was.value = value;
+    was.next = null;
+    return value;
+  }
+  if (!was.next || was.next.key !== key) was.next = { key, at: now };
+  const due = Math.max(was.at + SAID_AT_LEAST, was.next.at + (key ? SAID_AFTER : SAID_ON));
+  if (now >= due) {
+    saying[place] = { key, value, at: now, next: null, due: 0 };
+    return value;
+  }
+  // Drawn again when it is time, in case nothing else asks.
+  if (was.due !== due) {
+    was.due = due;
+    if (typeof setTimeout === 'function') setTimeout(render, due - now + 1);
+  }
+  return was.value;
+}
+
+/// Say nothing in `place`, and the next thing at once: another turn.
+function sayAfresh(place) { delete saying[place]; }
+
 // --- the Font setting ------------------------------------------------------------
 
 /// A family name as a CSS string, quotes and backslashes escaped.

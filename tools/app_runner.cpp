@@ -830,6 +830,11 @@ int main(int argc, char** argv) {
     std::optional<Handing> handing(std::in_place);
 #endif
     webview::webview view(/*debug=*/false, nullptr);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (const auto window = view.window(), page = view.widget(); window.ok() && page.ok()) {
+        crucible::gui::page_is_the_window(window.value(), page.value(), nullptr);
+    }
+#endif
 #if defined(WEBVIEW_COCOA)
     handing.reset();
 #endif

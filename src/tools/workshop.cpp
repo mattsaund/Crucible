@@ -41,6 +41,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <optional>
@@ -50,6 +51,7 @@
 #include <thread>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <utility>
 
 #include "crucible/tools/computer.hpp"
@@ -236,11 +238,13 @@ bool is_fence(const std::string& line) {
     return trimmed.rfind("```", 0) == 0 || trimmed.rfind("~~~", 0) == 0;
 }
 
-/// The fence a line is: its character and how many of it, and whether
-/// anything follows -- a language, "```bash" -- or it is bare.
+/// The fence a line is: its character and how many of it, how far in it
+/// starts, and whether anything follows -- a language, "```bash" -- or it is
+/// bare.
 struct Fence {
     char        mark   = '\0';
     std::size_t length = 0;
+    std::size_t indent = 0;
     bool        bare   = false;
 };
 
@@ -257,6 +261,7 @@ Fence fence_of(const std::string& line) {
     if (run >= 3) {
         fence.mark   = trimmed.front();
         fence.length = run;
+        fence.indent = line.find(trimmed.front());
         fence.bare   = run == trimmed.size();
     }
     return fence;
@@ -309,19 +314,95 @@ Marker marker_of(const std::string& line) {
     if (first == '=' && word.empty()) {
         return Marker::Divider;
     }
+    // "<<<<<<< REPLACE" over the new lines, where ======= belongs.
+    if (first == '<' && (word == "replace" || word == "updated")) {
+        return Marker::Divider;
+    }
     if (first == '>' && (word == "replace" || word == "updated")) {
         return Marker::Replace;
     }
     return Marker::None;
 }
 
+/// Whether a file called `path` has fenced blocks of its own in it as a rule:
+/// Markdown, or words with no format named.
+bool holds_fences(const std::string& path) {
+    const std::string kind = format::to_lower(std::filesystem::path(path).extension().string());
+    return kind.empty() || kind == ".md" || kind == ".markdown" || kind == ".mdx" || kind == ".rst"
+        || kind == ".txt" || kind == ".adoc";
+}
+
+/// The file a line is only the name of, as a model heads the next one:
+/// "README.md", "**README.md**", "### `README.md`:". Empty for any other line.
+std::string only_a_name(const std::string& line) {
+    std::string name = trim(line);
+    const std::size_t from = name.find_first_not_of("#*`- \t");
+    const std::size_t to   = name.find_last_not_of("*`: \t");
+    if (from == std::string::npos || to == std::string::npos || to < from) {
+        return {};
+    }
+    name = name.substr(from, to - from + 1);
+    const std::size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot == 0 || name.size() - dot < 2 || name.size() - dot > 9
+        || !plausible_path(name)) {
+        return {};
+    }
+    return std::all_of(name.begin() + static_cast<std::ptrdiff_t>(dot) + 1, name.end(),
+                       [](unsigned char c) { return std::isalnum(c) != 0; })
+                   && std::isalpha(static_cast<unsigned char>(name[dot + 1])) != 0
+               ? name
+               : std::string();
+}
+
+/// The next line with anything on it, from `at`. Past the end when there is none.
+std::size_t next_said(const std::vector<std::string>& lines, std::size_t at) {
+    while (at < lines.size() && trim(lines[at]).empty()) {
+        ++at;
+    }
+    return at;
+}
+
+/// Whether what follows a closing fence is another call: the next file, or a
+/// command to try this one with. `from` is the line after that fence, and only
+/// what comes before the next one is looked at.
+bool another_call(const std::vector<std::string>& lines, std::size_t from) {
+    const std::size_t first = next_said(lines, from);
+    for (std::size_t at = first; at < lines.size() && fence_of(lines[at]).length == 0; ++at) {
+        std::string argument;
+        std::string shell;
+        switch (verb_of(lines[at], argument, shell)) {
+        case ToolKind::Write:
+        case ToolKind::Edit:
+            if (plausible_path(argument)) {
+                return true;
+            }
+            break;
+        case ToolKind::Run:
+        case ToolKind::Python:
+        case ToolKind::Read:
+        case ToolKind::List:
+        case ToolKind::Start:
+        case ToolKind::Render:
+        case ToolKind::Screenshot:
+            if (at == first) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
 /// Collect a verb's body, starting at `index` (the line after the verb).
+/// `blocks` says the file may have fenced blocks of its own: see holds_fences.
 ///
 /// Three shapes are accepted, because models produce all three whatever they
 /// are told: a ``` fence, an explicit `<<<`/`>>>` pair, and -- when neither is
 /// there -- everything up to the next verb or the end. The fence is first
 /// because it is what a model reaches for by reflex.
-std::string collect_body(const std::vector<std::string>& lines, std::size_t& index) {
+std::string collect_body(const std::vector<std::string>& lines, std::size_t& index, bool blocks) {
     while (index < lines.size() && trim(lines[index]).empty()) {
         ++index;
     }
@@ -348,12 +429,37 @@ std::string collect_body(const std::vector<std::string>& lines, std::size_t& ind
         // an odd one out is the body's end. With none left over the body has
         // no end of its own and runs to the end of the reply, as GPT OSS
         // writes one, leaving its last fence off.
+        //
+        // Unless another call comes after it. Two files in one reply have as
+        // many fences as one with a block inside, and the second was written
+        // into the first, call and all: LFM2 does it whenever it is asked for
+        // two, and then spent its rounds taking it out again.
+        //
+        // And code has no block of its own but in a comment, which is set in
+        // from where the code starts. A fence no further in than the one it
+        // opened with ends it, whatever the reply goes on to show.
         std::vector<std::size_t> loose;
+        std::optional<std::size_t> ended;
         int inside = 0;
         for (std::size_t at = index; at < lines.size(); ++at) {
             const Fence fence = fence_of(lines[at]);
             if (fence.length == 0 || fence.mark != open.mark) {
                 continue;
+            }
+            if (inside == 0 && loose.size() % 2 == 0) {
+                // Its own closing fence left off, and the next file's opening
+                // here: the body was over before the line that names that.
+                std::size_t before = at;
+                while (before > index && trim(lines[before - 1]).empty()) {
+                    --before;
+                }
+                std::string argument;
+                std::string shell;
+                if (before > index && verb_of(lines[before - 1], argument, shell) == ToolKind::Write
+                    && plausible_path(argument)) {
+                    ended = before - 1;
+                    break;
+                }
             }
             if (!fence.bare) {
                 ++inside;
@@ -361,13 +467,17 @@ std::string collect_body(const std::vector<std::string>& lines, std::size_t& ind
                 --inside;
             } else if (fence.length >= open.length) {
                 loose.push_back(at);
+                if (loose.size() % 2 == 1
+                    && (another_call(lines, at + 1) || (!blocks && fence.indent <= open.indent))) {
+                    break;
+                }
             }
         }
-        const std::size_t end = loose.size() % 2 == 1 ? loose.back() : lines.size();
+        const std::size_t end = ended ? *ended : loose.size() % 2 == 1 ? loose.back() : lines.size();
         for (; index < end; ++index) {
             append(lines[index]);
         }
-        if (index < lines.size()) {
+        if (!ended && index < lines.size()) {
             ++index;  // the closing fence
         }
         return body;
@@ -668,6 +778,9 @@ ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
                            : target + " does not exist");
     }
 
+    // In order before it is cut: the folder gives its names in any order it
+    // likes, so what was left out of a long one was chance.
+    constexpr std::size_t    kLookedAt = 20000;
     std::vector<std::string> entries;
     for (const std::filesystem::directory_entry& entry :
          std::filesystem::directory_iterator(*dir, ec)) {
@@ -679,8 +792,7 @@ ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
             continue;
         }
         entries.push_back(entry.is_directory(ec) ? name + "/" : name);
-        if (entries.size() >= settings.max_entries) {
-            entries.push_back("... (more entries not listed)");
+        if (entries.size() >= kLookedAt) {
             break;
         }
     }
@@ -690,8 +802,12 @@ ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
     result.ok      = true;
     result.summary = "listed " + target + " (" + std::to_string(entries.size()) + " entries)";
     result.output  = target + ":\n";
-    for (const std::string& entry : entries) {
-        result.output += "  " + entry + "\n";
+    const std::size_t shown = std::min(entries.size(), settings.max_entries);
+    for (std::size_t i = 0; i < shown; ++i) {
+        result.output += "  " + entries[i] + "\n";
+    }
+    if (shown < entries.size()) {
+        result.output += "  ... (" + std::to_string(entries.size() - shown) + " more entries not listed)\n";
     }
     if (entries.empty()) {
         result.output += "  (empty)\n";
@@ -2095,7 +2211,8 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
             std::size_t end = i + 1;
             if (call.kind == ToolKind::Write || call.kind == ToolKind::Python || call.kind == ToolKind::Mcp
                 || (call.kind == ToolKind::Type && call.argument.empty())) {
-                call.content = collect_body(lines, end);
+                call.content = collect_body(lines, end, call.kind == ToolKind::Write ? holds_fences(call.argument)
+                                                                                     : call.kind != ToolKind::Python);
             }
             if (call.kind == ToolKind::Edit) {
                 // The blocks, with whatever fences a model put round them,
@@ -2123,6 +2240,16 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
                 if (next != ToolKind::None && next != ToolKind::Note) {
                     call.unrun = trim(lines[end]);
                     break;
+                }
+                // Another file with only its name over it, which is no call
+                // yet: named as the one it would have to be.
+                if (const std::size_t under = next_said(lines, end + 1);
+                    call.kind == ToolKind::Write && next == ToolKind::None && under < lines.size()
+                    && fence_of(lines[under]).length > 0) {
+                    if (const std::string name = only_a_name(lines[end]); !name.empty()) {
+                        call.unrun = "WRITE: " + name;
+                        break;
+                    }
                 }
             }
             return call;
@@ -2531,6 +2658,28 @@ std::string in_many_places(const std::string& which, const std::vector<std::size
          + ": give at_line for the one to change, or include more of the lines around it";
 }
 
+/// New lines with no >>>>>>> REPLACE after them, in a reply whose ``` block
+/// closed there: they end where it does. False, and left alone, unless there is
+/// one fence and it can only be the closing one.
+bool ends_at_its_fence(std::string& replace) {
+    std::vector<std::string> lines = split_lines(replace);
+    std::size_t at = lines.size();
+    for (std::size_t k = 0; k < lines.size(); ++k) {
+        if (is_fence(lines[k])) {
+            if (at != lines.size()) {
+                return false;
+            }
+            at = k;
+        }
+    }
+    if (at == lines.size() || trim(lines[at]).find_first_not_of("`~") != std::string::npos) {
+        return false;
+    }
+    lines.resize(at);
+    replace = joined(lines, false);
+    return true;
+}
+
 std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& error) {
     std::vector<EditBlock> blocks;
     // After: a SEARCH went straight to >>>>>>> REPLACE, and the lines up to
@@ -2589,6 +2738,10 @@ std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& err
         if (!settle_unmarked(current, std::move(after), error)) {
             return {};
         }
+        blocks.push_back(std::move(current));
+        part = Part::Outside;
+    }
+    if (part == Part::Replace && ends_at_its_fence(current.replace)) {
         blocks.push_back(std::move(current));
         part = Part::Outside;
     }
@@ -2758,6 +2911,55 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
     return back;
 }
 
+namespace {
+
+/// How much of a file has to be in what an EDIT gives with no SEARCH in it for
+/// that to be the file written out again, change and all.
+constexpr double kWrittenOutAgain = 0.7;
+
+/// The whole new file, from an EDIT that is only a ``` block. Nothing when it is
+/// a part of one, which says nothing about where it goes: most of what the file
+/// has is not in it.
+std::optional<std::string> written_out_again(const std::string& body, const std::optional<std::string>& before) {
+    std::vector<std::string> inside;
+    std::size_t fences = 0;
+    for (const std::string& line : split_lines(body)) {
+        if (is_fence(line)) {
+            ++fences;
+        } else if (fences == 1) {
+            inside.push_back(line);
+        }
+    }
+    if (fences != 2 || inside.empty()) {
+        return std::nullopt;
+    }
+    if (before) {
+        std::map<std::string, std::size_t> there;
+        for (const std::string& line : inside) {
+            ++there[trim(line)];
+        }
+        std::size_t lines = 0;
+        std::size_t kept  = 0;
+        for (const std::string& line : split_lines(*before)) {
+            const std::string text = trim(line);
+            if (text.empty()) {
+                continue;
+            }
+            ++lines;
+            if (const auto found = there.find(text); found != there.end() && found->second > 0) {
+                --found->second;
+                ++kept;
+            }
+        }
+        if (static_cast<double>(kept) < kWrittenOutAgain * static_cast<double>(lines)) {
+            return std::nullopt;
+        }
+    }
+    return joined(inside, true);
+}
+
+}  // namespace
+
 std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopSettings& settings,
                                            std::string& error) {
     if (!plausible_path(call.argument)) {
@@ -2769,12 +2971,17 @@ std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopS
         error = call.argument + " is outside the project";
         return std::nullopt;
     }
+    const std::optional<std::string> before = read_file(*file);
     const std::vector<EditBlock> blocks = parse_edit_blocks(call.content, error);
     if (blocks.empty()) {
-        return std::nullopt;
+        const bool marked = call.content.find("<<<<<") != std::string::npos;
+        std::optional<std::string> whole = marked ? std::nullopt : written_out_again(call.content, before);
+        if (whole) {
+            error.clear();
+        }
+        return whole;
     }
-    const std::string before = read_file(*file).value_or("");
-    std::optional<std::string> after = apply_edit_blocks(before, blocks, error);
+    std::optional<std::string> after = apply_edit_blocks(before.value_or(""), blocks, error);
     if (!after) {
         error = call.argument + ": " + error;
     }

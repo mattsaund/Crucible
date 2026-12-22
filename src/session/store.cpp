@@ -7,6 +7,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <functional>
 #include <system_error>
@@ -126,9 +127,14 @@ json turn_to_json(const Turn& turn) {
         {"output_tokens", turn.output_tokens},
         {"tokens_per_second", turn.tokens_per_second},
         {"load_ms", turn.load_ms},
-        {"canceled", turn.canceled},
+        // One still running is one that was cut off, if this is the last that
+        // is heard of it: see save.
+        {"canceled", turn.canceled || turn.streaming},
         {"failed", turn.failed},
     };
+    if (turn.interrupted || turn.streaming) {
+        entry["interrupted"] = true;
+    }
     // Kept for the transcript, so a reopened conversation's thinking can be
     // opened again. Never sent back to the model: see Turn::reasoning.
     if (!turn.reasoning.empty()) {
@@ -193,6 +199,7 @@ Turn turn_from_json(const json& entry) {
     turn.load_ms           = entry.value("load_ms", 0L);
     turn.canceled         = entry.value("canceled", false);
     turn.failed            = entry.value("failed", false);
+    turn.interrupted       = entry.value("interrupted", false);
 
     if (const auto attachments = entry.find("attachments");
         attachments != entry.end() && attachments->is_array()) {
@@ -576,22 +583,56 @@ std::filesystem::path SessionStore::totals_file() const {
 
 namespace {
 
-/// The turns worth keeping, as they are written. A reply still arriving is
-/// not resumable, and a failed turn is noise -- its "reply" is the error
-/// that stopped it.
+/// Whether a turn is worth a place in the history. An answer is. So is what
+/// was done on the way to one, however it ended: a turn stopped after it had
+/// written half a project is the only record of what it wrote. A turn that
+/// failed and did nothing is noise -- its "reply" is the error that stopped
+/// it. One still running is kept from its first moment, marked as cut off,
+/// and written over by what it comes to.
+bool worth_keeping(const Turn& turn) {
+    return turn.streaming || !turn.actions.empty() || turn.interrupted || (!turn.failed && !turn.reply.empty());
+}
+
+/// The turns worth keeping, as they are written.
 template <typename Turns>
 json stored_turns_of(const Turns& turns) {
     json stored = json::array();
     for (const Turn& turn : turns) {
-        if (turn.streaming || turn.failed || turn.reply.empty()) {
-            continue;
+        if (worth_keeping(turn)) {
+            stored.push_back(turn_to_json(turn));
         }
-        stored.push_back(turn_to_json(turn));
     }
     return stored;
 }
 
 }  // namespace
+
+std::vector<ChatMessage> history_of(const TurnList& turns) {
+    std::vector<ChatMessage> history;
+    for (const Turn& turn : turns) {
+        const bool answered = !turn.failed && !turn.canceled && !turn.reply.empty();
+        if (!answered && (!turn.interrupted || turn.actions.empty())) {
+            continue;
+        }
+        std::string reply = turn.reply;
+        if (!answered) {
+            // The last of them: where it had got to is what matters.
+            constexpr std::size_t kMost = 30;
+            const std::size_t     from  = turn.actions.size() > kMost ? turn.actions.size() - kMost : 0;
+            reply = "(Cut off before it was finished. Done by then:";
+            if (from > 0) {
+                reply += "\n- " + std::to_string(from) + " steps before these";
+            }
+            for (std::size_t i = from; i < turn.actions.size(); ++i) {
+                reply += "\n- " + turn.actions[i].summary;
+            }
+            reply += ")";
+        }
+        history.push_back({"user", attach::recalled(turn.attachments) + turn.prompt});
+        history.push_back({"assistant", std::move(reply)});
+    }
+    return history;
+}
 
 bool SessionStore::save(const std::vector<Turn>& turns, const TokenUsage& usage,
                         std::string& error) {
