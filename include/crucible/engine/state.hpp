@@ -137,7 +137,7 @@ struct Turn {
     double                 tokens_per_second = 0.0;
     int                    prompt_tokens     = 0;
     int                    output_tokens     = 0;
-    long                   load_ms           = 0;  ///< JIT swap cost for this turn
+    long                   load_ms           = 0;  ///< what this turn waited for models to load
 
     /// Which version of this turn this is: set from one counter every time
     /// any of it changes, so two copies with the same number are the same
@@ -426,7 +426,10 @@ public:
     /// Why the delegator could not be loaded; empty clears it.
     void set_delegator_problem(std::string problem);
     void finish_turn(std::size_t turn, const GenerationStats& stats, long load_ms);
-    void fail_turn(std::size_t turn, std::string_view reason);
+
+    /// Close a turn that failed, with why. `load_ms` is what it had waited for
+    /// models to load by then, which on a slow disk is most of what it did.
+    void fail_turn(std::size_t turn, std::string_view reason, long load_ms = 0);
 
     /// Throw one turn away.
     ///
@@ -456,8 +459,8 @@ public:
     /// wrong, there is nothing to explain, and the turn should read as one the
     /// user ended rather than one that broke. Reached when a stop lands during
     /// a model load, which is the one part of a turn that has no tokens to
-    /// stop mid-flight.
-    void cancel_turn(std::size_t turn);
+    /// stop mid-flight. `load_ms` as fail_turn's.
+    void cancel_turn(std::size_t turn, long load_ms = 0);
 
     /// Report the rate of the reply in flight. Called every few tokens by the
     /// engine, and reset to 0 when the turn ends.

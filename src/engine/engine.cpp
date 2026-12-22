@@ -1869,6 +1869,7 @@ Engine::HeldModel Engine::hold_model(const ExpertId& id, const ModelParams& para
     // that did left its seat drawn as loading for good, and took the turn
     // down with it. It is a load that failed like any other, with a reason,
     // and the next expert can take the prompt.
+    const auto started = Clock::now();
     try {
         return hold_local(id, params, name, cancel, load_ms, error, waiting);
     } catch (const std::exception& e) {
@@ -1876,6 +1877,7 @@ Engine::HeldModel Engine::hold_model(const ExpertId& id, const ModelParams& para
     } catch (...) {
         error = "it could not be read";
     }
+    load_ms = ms_since(started);
     rest_seat(id, params);
     const std::lock_guard<std::mutex> host(host_mutex_);
     state_.set_resident(host_->loaded_expert());
@@ -1953,6 +1955,7 @@ ChatModel* Engine::serve_mlx(const ExpertId& id, const ModelParams& params, cons
         stop_mlx();
         state_.set_resident(host_->loaded_expert());
         show_loaded();
+        const auto started = Clock::now();
         // A spinner rather than a figure: MLX does not say how far along it
         // is, and a percentage that is not measuring anything is worse than
         // none.
@@ -1961,12 +1964,12 @@ ChatModel* Engine::serve_mlx(const ExpertId& id, const ModelParams& params, cons
         if (wake_) {
             wake_();
         }
-        const auto started = Clock::now();
-        if (!mlx_.serve(params.path, cancel, error)) {
+        const bool serving = mlx_.serve(params.path, cancel, error);
+        load_ms            = ms_since(started);
+        if (!serving) {
             rest_seat(id, params);
             return nullptr;
         }
-        load_ms = ms_since(started);
     }
     mlx_seat_ = id;
     state_.set_resident(id);
@@ -1994,6 +1997,7 @@ ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, cons
     // A copy with less room than this asks for is loaded again, and that
     // was a load with no ring, no "swapping in" and no time to it.
     const bool already_resident = host_->resident_for(id, params, in_use());
+    const auto load_start       = Clock::now();
     if (!already_resident) {
         state_.set_seat(id, SeatPhase::Loading, 0.0F);
         state_.set_mood(Mood::Loading, "swapping in " + name);
@@ -2005,7 +2009,6 @@ ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, cons
     // acquire_expert frees whoever nobody is using before loading the next,
     // which is the whole memory argument for the design: with one seat at a
     // time the peak is the larger of the two experts, never their sum.
-    const auto load_start = Clock::now();
     LoadedModel* model = host_->acquire_expert(
         id, params,
         [this, &id](float progress) {
@@ -2015,13 +2018,13 @@ ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, cons
             }
         },
         cancel, error, in_use(), &crowded, beside_mlx);
+    load_ms = already_resident ? 0 : ms_since(load_start);
     if (model == nullptr) {
         rest_seat(id, params);
         state_.set_resident(host_->loaded_expert());
         show_loaded();
         return nullptr;
     }
-    load_ms = already_resident ? 0 : ms_since(load_start);
     state_.set_resident(id);
     show_loaded();
     if (wake_) {

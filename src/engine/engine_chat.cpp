@@ -363,7 +363,7 @@ struct Engine::ChatTurn {
     std::string             name;      ///< the expert's name, for the status line
     ModelParams             params;
     HeldModel               held;      ///< the model, held until the turn is over
-    long                    load_ms = 0;
+    long                    load_ms = 0;   ///< what it has waited for models to load, every one of them
     tools::WorkshopSettings workshop;
 
     /// The seated model is offered the tools as functions, through its own
@@ -504,7 +504,7 @@ void Engine::handle(const Request& request) {
         const std::string why = error.empty() ? std::string("the turn ended without an answer")
                               : chat->routed  ? error
                                               : "routing failed: " + error;
-        state_.fail_turn(turn, why);
+        state_.fail_turn(turn, why, chat->load_ms);
         state_.set_linked(std::nullopt);
         state_.set_mood(Mood::Error, why);
         chat->ended = true;
@@ -586,15 +586,19 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         // three cards, kept GPT OSS from loading for half an hour.
         chat->held = HeldModel{};
         std::string error;
+        long        took = 0;
         // Held for the whole turn: the lease is what keeps anybody else from
         // freeing this model while the turn is answering with it.
-        chat->held = hold_model(chat->expert, chat->params, chat->name, cancel, chat->load_ms, error);
+        chat->held = hold_model(chat->expert, chat->params, chat->name, cancel, took, error);
+        // A load that failed is waited for as well, and may be followed by
+        // the next expert's. One that was stopped was cut short, not slow.
+        chat->load_ms += error == "stopped" ? 0 : took;
         if (chat->held.model == nullptr) {
             return json{{"ok", false}, {"error", error}};
         }
         // A model loaded for it: reading the prompt starts now, and its time
         // with it, not when the load did.
-        if (chat->load_ms > 0) {
+        if (took > 0) {
             Activity reading;
             reading.kind  = "read";
             reading.label = chat->params.remote() ? "Waiting" : "Reading the prompt";
@@ -1151,9 +1155,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         show();
         const std::string state = params.value("state", std::string("finished"));
         if (state == "failed") {
-            state_.fail_turn(turn, params.value("reason", std::string()));
+            state_.fail_turn(turn, params.value("reason", std::string()), chat->load_ms);
         } else if (state == "canceled") {
-            state_.cancel_turn(turn);
+            state_.cancel_turn(turn, chat->load_ms);
         } else {
             state_.finish_turn(turn, chat->stats, chat->load_ms);
         }

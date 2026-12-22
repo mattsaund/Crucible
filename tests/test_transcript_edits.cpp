@@ -150,6 +150,18 @@ TEST(only_exchanges_that_happened_go_back_to_the_expert) {
     CHECK_EQ(history_pairs(state), std::size_t{0});
 }
 
+TEST(a_turn_keeps_what_it_waited_for_its_models_however_it_ended) {
+    AppState state;
+    three_turns(state);
+    state.finish_turn(0, GenerationStats{}, 1200);
+    state.fail_turn(1, "the card ran out of memory", 2300);
+    state.cancel_turn(2, 3400);
+    const Snapshot now = state.snapshot();
+    CHECK_EQ(now.turns[0].load_ms, 1200L);
+    CHECK_EQ(now.turns[1].load_ms, 2300L);
+    CHECK_EQ(now.turns[2].load_ms, 3400L);
+}
+
 // ---------------------------------------------------------------------------
 // Frames share turns, and a turn a frame holds never changes under it
 // ---------------------------------------------------------------------------

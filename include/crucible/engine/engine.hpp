@@ -499,8 +499,8 @@ private:
     /// The one place that knows there are two kinds. When a local model will
     /// not fit beside the ones other seats are holding, this waits for one of
     /// them to be let go, and says so on the status line -- and to `waiting`,
-    /// when given. `load_ms` is how long the swap took, and 0 when there was
-    /// none.
+    /// when given. `load_ms` is how long the load took, one that failed
+    /// included, and 0 when there was none.
     HeldModel hold_model(const ExpertId& id, const ModelParams& params, const std::string& name,
                          const CancelCallback& cancel, long& load_ms, std::string& error,
                          const std::function<void()>& waiting = {});

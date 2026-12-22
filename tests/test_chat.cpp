@@ -2048,6 +2048,56 @@ TEST(a_load_that_throws_is_a_load_that_failed_and_leaves_nothing_drawn_as_loadin
     CHECK(seat_of(rig.snapshot(), "programming").phase == SeatPhase::Dormant);
 }
 
+TEST(a_turn_says_how_long_it_waited_for_a_model_that_did_not_load) {
+    // A slow load that ended in a failure showed no time, which is most of
+    // what there was to say about it.
+    TempDir                     models;
+    const std::filesystem::path broken = models.path() / "broken.gguf";
+    const std::filesystem::path folder = models.path() / "Broken-MLX";
+    write_file(broken, "GGUF, or so it says");
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "model.safetensors", "weights");
+    for (const std::filesystem::path& model : {broken, folder}) {
+        Rig rig(script({reply("A loop repeats a block.")}),
+                [&](Config& config) { local_seat(config, "programming", model); });
+        if (!rig.ready()) {
+            skipped();
+            return;
+        }
+        // Nothing here can load it, with no runtime and no MLX, and a slow
+        // disk is a wake that dawdles.
+        const auto slowly = [](bool thrown) {
+            return [thrown](const Snapshot& now) {
+                if (seat_of(now, "programming").phase != SeatPhase::Loading) {
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                return thrown;
+            };
+        };
+        // Sent to one expert, the turn ends with its reason.
+        rig.throw_when(slowly(false));
+        const Turn refused = rig.ask("How do I write a python loop?", ExpertId("programming"));
+        CHECK(refused.failed);
+        CHECK(refused.load_ms >= 150);
+        CHECK(refused.load_ms < 30000);
+
+        rig.throw_when(slowly(true));
+        const Turn thrown = rig.ask("How do I write a python loop?", ExpertId("programming"));
+        CHECK(thrown.failed);
+        CHECK_EQ(thrown.reply, std::string("missing tensor"));
+        CHECK(thrown.load_ms >= 150);
+
+        // Taken by the next expert, it was waited for all the same.
+        rig.throw_when(slowly(false));
+        const Turn taken = rig.ask("How do I write a python loop?");
+        CHECK(!taken.failed);
+        CHECK_EQ(taken.reply, std::string("A loop repeats a block."));
+        CHECK(taken.load_ms >= 150);
+        rig.throw_when({});
+    }
+}
+
 TEST(an_expert_whose_file_is_gone_picked_in_the_box_lets_go_of_nothing_and_reads_as_missing) {
     // Writing's file is not there. Picked in the box, it has nothing to load,
     // so nothing goes for it and the delegator stays. Everything went first
