@@ -40,9 +40,15 @@ brought up to the app.
   not looked at: it is shown the file first. An edit that did not go in comes
   back with the file it was meant for.
 - **An expert going round in circles is stopped.** Undoing and redoing one
-  edit, sending an edit that keeps failing, and changing one file over and over
-  are noticed, said, and in the end stopped. A small model once sent the same
-  broken edit 38 times and then said it had been made.
+  edit, edits that keep failing, and the same lines written over and over are
+  noticed, said, and in the end stopped. A small model once sent the same broken
+  edit 38 times and then said it had been made.
+- **What a small expert writes is read as it means it.** One in seven of the
+  files LFM2 wrote were an edit under the wrong name, and went into the file
+  with its `<<<<<<< SEARCH` markers. That is an edit now. So is one under
+  git's own markers or with only the file's name over it. The line numbers an
+  expert is shown stay out of what it writes back, and "EDIT: Added a note" is
+  its answer rather than a call that fails.
 - **A prompt is not over while a file it asked for is missing.** The expert is
   told which one, or that none of its edits went in, before it may finish.
 - **Two files in one reply are two files.** The second was written into the end
@@ -52,6 +58,16 @@ brought up to the app.
   with it.
 - **Qwen 3.8, LFM2 and other models that cannot go back in what they have read
   keep their place.** After every step they read the whole conversation again.
+- **A reply ends where its model ends it.** A fine-tune with one family's chat
+  template over another's vocabulary writes its end of turn out in letters.
+  Nothing stopped there, and it went on to ask itself the next question.
+- **gpt-oss's thinking stays out of its answer** when it loses its way in the
+  format it writes in, and an answer that comes after is not lost.
+- **Effort and thinking reach every model on this machine** the way its own
+  chat template asks for them, in a plain chat as well as with the tools.
+- **A model that will not load says why**, however llama.cpp puts it, and the
+  next expert takes the prompt. It used to leave its seat loading for good.
+- **Picking an expert leaves the API server's embeddings model loaded.**
 - **The log says where the time went.** Each part of the start, each load with
   how much went to which card and how fast, and anything that held the window
   for more than 80 ms. The log of the run before is kept beside it.
