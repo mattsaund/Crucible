@@ -24,6 +24,7 @@
 #include "crucible/engine/engine.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <map>
 #include <stdexcept>
@@ -1021,7 +1022,10 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             stats.output_tokens += pass.output_tokens;
             stats.prompt_ms     += pass.prompt_ms;
             stats.output_ms     += pass.output_ms;
-            stats.canceled       = pass.canceled && !looped && !overthought;
+            // Not by a round nobody sees. Stopped while its work was checked, a
+            // turn has been answered all the same, and one stopped while its
+            // next step was chosen is stopped again by the round after.
+            stats.canceled       = pass.canceled && !looped && !overthought && !quiet;
             stats.hit_limit      = pass.hit_limit;
         }
         const Snapshot now = state_.snapshot();

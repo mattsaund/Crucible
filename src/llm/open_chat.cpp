@@ -19,14 +19,18 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
 #include <optional>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <utility>
 
 #include <common/chat.h>
+#include <common/json-schema-to-grammar.h>
+#include <common/peg-parser.h>
 #include <llama.h>
 
 #if defined(CRUCIBLE_HAS_MTMD)
@@ -71,6 +75,35 @@ std::string piece_of(const llama_vocab* vocab, llama_token token, bool special) 
     }
     piece.resize(written > 0 ? static_cast<std::size_t>(written) : 0);
     return piece;
+}
+
+/// The grammar gpt-oss's whole reply is held to, with `opening` written
+/// already. Empty when there is none that takes it, which leaves the reply to
+/// what the session hands out.
+std::string whole_reply(const common_chat_session& session, const llama_vocab* vocab, const std::string& opening) {
+    try {
+        std::string grammar = harmony_grammar(build_grammar(
+            [&session](const common_grammar_builder& builder) { session.parser().build_grammar(builder, /*lazy=*/false); }));
+        llama_sampler* reads = grammar.empty() ? nullptr : llama_sampler_init_grammar(vocab, grammar.c_str(), "root");
+        if (reads == nullptr) {
+            return {};
+        }
+        bool taken = true;
+        for (const llama_token token : common_tokenize(vocab, opening, false, true)) {
+            llama_token_data       one{token, 1.0F, 0.0F};
+            llama_token_data_array asked{&one, 1, -1, false};
+            llama_sampler_apply(reads, &asked);
+            taken = std::isfinite(one.logit);
+            if (!taken) {
+                break;
+            }
+            llama_sampler_accept(reads, token);
+        }
+        llama_sampler_free(reads);
+        return taken ? grammar : std::string();
+    } catch (const std::exception&) {
+        return {};
+    }
 }
 
 /// `text` with every character a regular expression reads as more than
@@ -717,6 +750,22 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     // The reply as far as the prompt wrote it: the template's opening, and
     // the end of the thinking block it opened when that was closed for it.
     const std::string opening = session->generation_prompt() + closing;
+    // gpt-oss writes its reply in messages (harmony.hpp), and one dialect of
+    // the format has its calls in XML and its headers another way, which is
+    // left to its own parser.
+    const char* const source  = llama_model_chat_template(model_, nullptr);
+    const bool        harmony = turn_end().harmony && source != nullptr && std::strstr(source, "rfl:parameter") == nullptr;
+    if (harmony) {
+        // Held to the format from the first token on. The grammar llama.cpp
+        // hands out waits for a call, and none is handed out where no
+        // function is offered.
+        if (std::string whole = whole_reply(*session, vocab, opening); !whole.empty()) {
+            shaping.grammar = std::move(whole);
+            shaping.lazy    = false;
+            shaping.patterns.clear();
+            shaping.triggers.clear();
+        }
+    }
     if (!shaping.grammar.empty() && !shaping.lazy) {
         // A grammar from the first token describes the reply from its
         // opening, which the template has already written: the grammar reads
@@ -754,13 +803,10 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         const bool writing_one = !calls.empty() && !nlohmann::json::accept(calls.back().arguments);
         return writing_one || !request.schema.empty() ? stops : ends;
     };
-    // gpt-oss's messages, whose headers are read before the parser reads
-    // them: it takes nothing after one it cannot. See harmony.hpp. One dialect
-    // of the format writes its calls in XML and its headers another way, and
-    // is left to its own parser.
+    // Its headers are read before the parser reads them: it takes nothing
+    // after one it cannot.
     std::optional<HarmonyMessages> messages;
-    const char* const              source = llama_model_chat_template(model_, nullptr);
-    if (turn_end().harmony && source != nullptr && std::strstr(source, "rfl:parameter") == nullptr) {
+    if (harmony) {
         constexpr std::string_view kOpened = "<|start|>assistant";
         HarmonyReader              parser;
         parser.parser = true;

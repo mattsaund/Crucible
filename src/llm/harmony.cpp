@@ -28,6 +28,11 @@ constexpr std::array<std::string_view, 3> kChannels{{"analysis", "commentary", "
 /// characters, and a few words around it.
 constexpr std::size_t kLongestHeader = 200;
 
+/// The most of a word on the way that waits for what comes after it: about a
+/// second of writing. Past that it is no aside, and goes to the person as it
+/// comes.
+constexpr std::size_t kLongestAside = 400;
+
 bool is_space(char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; }
 
 bool starts(std::string_view text, std::string_view with) { return text.substr(0, with.size()) == with; }
@@ -159,7 +164,57 @@ Header read_header(std::string_view text, bool whole) {
     return header;
 }
 
+/// Where the line of `grammar` that makes the rule `name` ends. npos for none.
+std::size_t end_of_rule(const std::string& grammar, std::string_view name) {
+    const std::string opening = std::string(name) + " ::= ";
+    std::size_t       at      = starts(grammar, opening) ? 0 : grammar.find("\n" + opening);
+    return at == std::string::npos ? at : std::min(grammar.find('\n', at + 1), grammar.size());
+}
+
+/// The marker a type may follow, in a grammar: its token, <[200003]>, or its
+/// text where the vocabulary has no token for it.
+bool is_constrain(std::string_view text) {
+    if (text == "\"<|constrain|>\"") {
+        return true;
+    }
+    return text.size() > 4 && starts(text, "<[") && text.substr(text.size() - 2) == "]>"
+        && std::all_of(text.begin() + 2, text.end() - 2, [](char c) { return c >= '0' && c <= '9'; });
+}
+
 }  // namespace
+
+std::string harmony_grammar(std::string grammar) {
+    for (const std::string_view rule : {"analysis", "message-content", "start", "end", "root"}) {
+        if (end_of_rule(grammar, rule) == std::string::npos) {
+            return {};
+        }
+    }
+    // ([ ]+ <[200003]>? [A-Za-z0-9_-]+)? as it is at the end of every header.
+    // Known by the marker: a function's own arguments may be held to the same
+    // letters.
+    constexpr std::string_view kBlanks = "[ ]+ ";
+    constexpr std::string_view kWord   = "? [A-Za-z0-9_-]+";
+    for (std::size_t at = 0; (at = grammar.find(kBlanks, at)) != std::string::npos;) {
+        const std::size_t marker = at + kBlanks.size();
+        const std::size_t word   = grammar.find(kWord, marker);
+        const std::string named  = word == std::string::npos ? std::string() : grammar.substr(marker, word - marker);
+        if (!is_constrain(named)) {
+            at = marker;
+            continue;
+        }
+        const std::string type = "(\" \"? " + named + " | \" \") (\"json\" | \"code\")";
+        grammar.replace(at, word + kWord.size() - at, type);
+        at += type.size();
+    }
+    if (const std::size_t end = end_of_rule(grammar, "final"); end != std::string::npos) {
+        grammar.insert(end, " end?");
+    }
+    constexpr std::string_view kUnasked = "(final | unsolicited)";
+    if (const std::size_t at = grammar.find(kUnasked); at != std::string::npos) {
+        grammar.replace(at, kUnasked.size(), "final");
+    }
+    return grammar;
+}
 
 HarmonyMessages::HarmonyMessages(HarmonyReader reader, bool in_header)
     : reader_(std::move(reader)), state_(in_header ? State::Header : State::Body), first_(in_header) {}
@@ -202,8 +257,12 @@ void HarmonyMessages::take(std::string_view piece, std::string& out) {
             if (!over_) {
                 take(piece, out);
             }
+        } else if (piece == kMessage || piece == kConstrain) {
+            // A mark with nothing to mark here, and no words of an answer.
+        } else if (elsewhere_) {
+            body_ += piece;
         } else {
-            (elsewhere_ ? body_ : out) += piece;
+            words(piece, out);
         }
         return;
     case State::Between:
@@ -265,17 +324,49 @@ void HarmonyMessages::begin(std::string& out) {
     if (!to.empty() && channel != "final") {
         if (const std::string name = offered(to); !name.empty()) {
             // However it was put, it is clear which function it is.
+            settle_aside(/*thinking=*/false, out);
             out += " to=functions." + name + "<|channel|>commentary <|constrain|>json<|message|>";
             return;
         }
         if (reader_.lines) {
+            settle_aside(/*thinking=*/false, out);
             elsewhere_ = std::move(to);
             body_.clear();
             return;
         }
         channel = "analysis";   // to nobody who is here
     }
+    next(channel, out);
+}
+
+void HarmonyMessages::next(std::string_view channel, std::string& out) {
+    if (aside_ && channel == "final") {
+        answer_ = true;
+        answer_after_.emplace();
+        return;
+    }
+    settle_aside(/*thinking=*/false, out);
+    if (reader_.parser && channel == "commentary") {
+        answer_ = false;
+        aside_.emplace();
+        return;
+    }
     start(channel, out);
+}
+
+void HarmonyMessages::settle_aside(bool thinking, std::string& out) {
+    if (!aside_) {
+        return;
+    }
+    const std::string                aside  = *std::exchange(aside_, std::nullopt);
+    const std::optional<std::string> answer = std::exchange(answer_after_, std::nullopt);
+    start(thinking ? "analysis" : "commentary", out);
+    words(aside, out);
+    out += std::exchange(between_, {});
+    if (answer) {
+        start("final", out);
+        words(*answer, out);
+    }
 }
 
 void HarmonyMessages::start(std::string_view channel, std::string& out) {
@@ -283,30 +374,58 @@ void HarmonyMessages::start(std::string_view channel, std::string& out) {
     out += channel;
     out += kMessage;
     answer_ = channel == "final";
-    if (channel == "analysis" && std::exchange(thought_, true)) {
+    // Commentary to nobody is for the person as the parser reads a reply, and
+    // the model working as the filter does.
+    thinking_ = channel == "analysis" || (channel == "commentary" && !reader_.parser);
+    if (thinking_ ? thought_ : said_) {
         // A paragraph of its own: run together, two of them read "look
-        // first.Now the page".
+        // first.Now the page", and "Done.Here is the page".
         out += "\n\n";
+    }
+}
+
+void HarmonyMessages::words(std::string_view text, std::string& out) {
+    if (answer_after_) {
+        *answer_after_ += text;
+        if (answer_after_->size() > aside_->size()) {
+            settle_aside(/*thinking=*/true, out);
+        }
+        return;
+    }
+    if (aside_) {
+        *aside_ += text;
+        if (aside_->size() > kLongestAside) {
+            settle_aside(/*thinking=*/false, out);
+        }
+        return;
+    }
+    out += text;
+    if (!is_blank(text)) {
+        (thinking_ ? thought_ : said_) = true;
     }
 }
 
 void HarmonyMessages::speak(std::string_view words, bool answer, std::string& out) {
     first_ = false;
     state_ = State::Body;
-    start(answer ? "final" : "analysis", out);
-    out += skip_blanks(words);
+    next(answer ? "final" : "analysis", out);
+    this->words(skip_blanks(words), out);
 }
 
 void HarmonyMessages::close(std::string& out) {
     settle(out);
-    out += kEnd;
+    if (answer_after_) {
+        settle_aside(/*thinking=*/false, out);   // it says no more than the aside did, so both are said
+    }
+    (aside_ ? between_ : out) += kEnd;
     state_ = State::Between;
     over_  = reader_.parser && answer_;
 }
 
 void HarmonyMessages::open(std::string& out) {
-    out += kStart;
-    out += kAssistant;
+    std::string& to = aside_ ? between_ : out;
+    to += kStart;
+    to += kAssistant;
     state_ = State::Header;
     held_.clear();
 }
@@ -344,6 +463,7 @@ std::string HarmonyMessages::flush() {
         }
     }
     settle(out);
+    settle_aside(/*thinking=*/false, out);
     return out;
 }
 

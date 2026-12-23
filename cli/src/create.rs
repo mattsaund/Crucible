@@ -6,7 +6,7 @@
 use crate::app::{App, Screen};
 use crate::bench::{self, Bench};
 use crate::chrome;
-use crate::form::{stepped, Did, Form, Kind, Row};
+use crate::form::{self, stepped, Did, Form, Kind, Row};
 use crate::models;
 use crate::overlay::{Item, Wanted};
 use crate::screens::{self, Page};
@@ -925,11 +925,13 @@ fn draft_change(app: &mut App, row: &Row) {
         Kind::Num { step, value, .. } => {
             let whole = step.fract() == 0.0;
             let shown = if row.said.is_empty() { value.to_string() } else { row.said.clone() };
-            app.type_in(&row.label, &row.hint, &shown, false, false, move |app, typed| match typed.trim().parse::<f64>() {
-                Ok(v) if v < 0.0 => app.fail("Not less than nothing"),
-                Ok(v) if whole => draft_set(app, &id, json!(v as i64)),
-                Ok(v) => draft_set(app, &id, json!(v)),
-                Err(_) => app.fail("A number"),
+            // The learning rate's row is its logarithm, and what is typed the
+            // rate itself.
+            let row = if id == "learning_rate" { Row::num(&id, &row.label, 1e-4, (1e-6, 1e-3, 1e-7), &row.hint) } else { row.clone() };
+            app.type_in(&row.label.clone(), &row.hint.clone(), &shown, false, false, move |app, typed| match form::typed(&row, &typed) {
+                Some(v) if whole => draft_set(app, &id, json!(v as i64)),
+                Some(v) => draft_set(app, &id, json!(v)),
+                None => app.fail("That is not a number"),
             });
         }
         Kind::Choice { value, options } => {

@@ -92,7 +92,8 @@ impl Row {
         Row::make(id, label, hint, Kind::Toggle(value))
     }
     /// A number between two ends, a step at a time, drawn as a slider. One
-    /// with no last (an infinite end) is written out instead.
+    /// with no last (an infinite end), or with too many steps to slide
+    /// through, is written out instead.
     pub fn num(id: &str, label: &str, value: f64, range: (f64, f64, f64), hint: &str) -> Row {
         Row::make(id, label, hint, Kind::Num { value, min: range.0, max: range.1, step: range.2 })
     }
@@ -583,7 +584,7 @@ fn value_spans(row: &Row, room: usize) -> Vec<Span<'static>> {
             Span::styled(if *on { "On" } else { "Off" }, if *on { base } else { theme::dim() }),
         ],
         Kind::Num { value, min, max, step } => {
-            let ends = max.is_finite() && *max > *min;
+            let ends = max.is_finite() && *max > *min && (max - min) / step <= 2000.0;
             let said = if !row.said.is_empty() { row.said.clone() } else if ends { number(*value, *step) } else if step.fract() == 0.0 { format!("{value:.0}") } else { value.to_string() };
             if ends { slider(*value, *min, *max, &said) } else { vec![Span::styled(said, base)] }
         }
@@ -627,6 +628,19 @@ pub fn stepped(row: &Row, by: f64) -> Option<serde_json::Value> {
         }
         _ => None,
     }
+}
+
+/// What was typed for a number: between its ends, whole where its steps are,
+/// and with a comma where one belongs, in 8,192 as in 0,7. Nothing for words.
+pub fn typed(row: &Row, words: &str) -> Option<f64> {
+    let Kind::Num { min, max, step, .. } = row.kind else { return None };
+    let whole = step.fract() == 0.0;
+    let value: f64 = words.trim().replace(',', if whole { "" } else { "." }).parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let value = if whole { value.round() } else { value };
+    Some(if max > min { value.clamp(min, max) } else { value })
 }
 
 #[cfg(test)]
@@ -738,6 +752,27 @@ mod tests {
         assert!(shown[5].ends_with("default"), "{shown:?}");
         assert!(shown[6].ends_with("…  missing"), "{shown:?}");
         assert!(shown.iter().all(|l| text::width(l) <= 60));
+    }
+
+    #[test]
+    fn a_number_typed_is_one_and_stays_in_range() {
+        let whole = Row::num("a", "A", 512.0, (256.0, 4096.0, 128.0), "");
+        assert_eq!(typed(&whole, " 1,024 "), Some(1024.0));
+        assert_eq!(typed(&whole, "1000.4"), Some(1000.0));
+        assert_eq!(typed(&whole, "0"), Some(256.0));
+        assert_eq!(typed(&whole, "1e9"), Some(4096.0));
+        let part = Row::num("a", "A", 0.7, (0.0, 2.0, 0.01), "");
+        assert_eq!(typed(&part, "0,85"), Some(0.85));
+        assert_eq!(typed(&part, "-3"), Some(0.0));
+        let port = Row::num("a", "A", 8338.0, (1.0, 65535.0, 1.0), "");
+        assert_eq!(typed(&port, "99999"), Some(65535.0));
+        assert_eq!(value_spans(&port, 40).iter().map(|s| s.content.as_ref()).collect::<String>(), "8338");
+        let endless = Row::num("a", "A", 0.0, (0.0, f64::INFINITY, 0.1), "");
+        assert_eq!(typed(&endless, "120.5"), Some(120.5));
+        for words in ["", "nan", "inf", "-inf", "1e999", "seven", "1.2.3"] {
+            assert_eq!(typed(&endless, words), None, "{words}");
+        }
+        assert_eq!(typed(&Row::button("a", "A", ""), "1"), None);
     }
 
     #[test]

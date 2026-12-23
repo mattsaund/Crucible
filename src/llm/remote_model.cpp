@@ -502,6 +502,11 @@ reasoning::Profile profile_of(std::string_view kind, std::string_view endpoint, 
         if (profile.source.empty() && (facts.effort || facts.adaptive_thinking || facts.thinking_budget)) {
             profile.source = "provider";
         }
+        // The one it works at unasked, which the Models API does not say.
+        const std::string standard = reasoning::claude_by_name(model).standard;
+        if (std::find(profile.levels.begin(), profile.levels.end(), standard) != profile.levels.end()) {
+            profile.standard = standard;
+        }
     } else {
         // A model served on this machine whose own template was read (MLX's
         // server, see Hub::local_server), and everybody else's by its name.
@@ -1055,12 +1060,14 @@ int known_context(std::string_view model) {
         {"gpt-4o", 128000}, {"gpt-4-turbo", 128000},
         {"o1-mini", 128000}, {"o1", 200000}, {"o3", 200000}, {"o4-mini", 200000},
         // Anthropic's own API says; this is for a gateway in front of it
-        // with no Models API. platform.claude.com/docs/en/build-with-claude/
-        // context-windows: 1M from the 4.6 models on, 200k before them, in
-        // either spelling a gateway gives the version.
-        {"claude-opus-4-5", 200000}, {"claude-opus-4.5", 200000},
-        {"claude-sonnet-4-5", 200000}, {"claude-sonnet-4.5", 200000},
-        {"claude-haiku-4-5", 200000}, {"claude-haiku-4.5", 200000},
+        // with no Models API. platform.claude.com/docs/en/about-claude/models/
+        // overview: 1M from the 4.6 models on, 200k before them, in either
+        // spelling a gateway gives the version.
+        {"claude-opus-4-6", 1000000}, {"claude-opus-4.6", 1000000},
+        {"claude-opus-4-7", 1000000}, {"claude-opus-4.7", 1000000},
+        {"claude-opus-4-8", 1000000}, {"claude-opus-4.8", 1000000},
+        {"claude-sonnet-4-6", 1000000}, {"claude-sonnet-4.6", 1000000},
+        {"claude-opus-4", 200000}, {"claude-sonnet-4", 200000}, {"claude-haiku-4", 200000},
         {"claude-3", 200000}, {"claude-", 1000000},
         // ai.google.dev/gemini-api/docs/models: every model that writes text.
         {"gemini-", 1048576},

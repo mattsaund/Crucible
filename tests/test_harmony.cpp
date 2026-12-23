@@ -111,6 +111,7 @@ struct Got {
     std::string           answer;
     std::vector<ToolCall> calls;
     int                   prompt = 0;
+    bool                  cut    = false;   ///< it ran to the longest a reply may be
 };
 
 Got asked_through_its_template(const Scripted& scripted, bool offered, bool lines = false) {
@@ -135,9 +136,9 @@ Got asked_through_its_template(const Scripted& scripted, bool offered, bool line
     };
     const OpenChatResult result = scripted.model->open_chat(asked, sink);
     CHECK_EQ(result.error, std::string());
-    CHECK(!result.stats.hit_limit);
     got.calls  = result.calls;
     got.prompt = result.stats.prompt_tokens;
+    got.cut    = result.stats.hit_limit;
     return got;
 }
 
@@ -161,8 +162,8 @@ Got asked_plainly(const Scripted& scripted, bool batch) {
     }
     read(filter.flush());
     CHECK(result.error.empty());
-    CHECK(!result.stats.hit_limit);
     got.prompt = result.stats.prompt_tokens;
+    got.cut    = result.stats.hit_limit;
     return got;
 }
 
@@ -170,9 +171,10 @@ Got asked_plainly(const Scripted& scripted, bool batch) {
 /// more than once in one, so each token is told from its place, and the place
 /// from how long the prompt is, which the first of the two is asked for.
 template <typename Ask>
-std::optional<Got> got_from(const Tokens& reply, const Ask& ask) {
+std::optional<Got> got_from(const Tokens& reply, const Ask& ask, const std::map<std::size_t, std::string>& instead = {}) {
     ScriptedModel script;
     script.says          = reply;
+    script.instead       = instead;
     script.chat_template = kHarmonyTemplate;
     script.special       = {kStart, kEnd, kMessage, kChannel, kConstrain, "<|return|>", "<|call|>"};
     script.knows         = {kStart, kEnd, kMessage, kChannel, kConstrain, "<|return|>", "<|call|>"};
@@ -184,6 +186,7 @@ std::optional<Got> got_from(const Tokens& reply, const Ask& ask) {
         }
         const Got got = ask(scripted);
         if (pass == 1) {
+            CHECK(!got.cut);
             return got;
         }
         script.after = got.prompt;
@@ -219,10 +222,65 @@ TEST(a_harmony_reply_with_good_headers_is_read_as_it_was_written) {
     // The markers spelled out, in an answer about the format, are words.
     CHECK_EQ(parsed(answers({"A", " message", " starts", " <|", "start", "|>", "user", "<|", "end", "|>"})),
              kAnswers + "A message starts <|start|>user<|end|>");
+    // One that is a marker, where there is nothing for it to mark, is not.
+    CHECK_EQ(parsed(answers({kMessage, "No", kConstrain, "."})), kAnswers + "No.");
 
     // Cut off inside a header, it has said nothing more.
     CHECK_EQ(parsed(then(thinks({"Look", "."}), {kChannel, "fin"})), kThinks + "Look." + kNext);
     CHECK_EQ(parsed({kChannel, "commentary", " to", "=", "functions", ".read"}), "");
+}
+
+TEST(what_harmony_says_on_the_way_to_its_answer_is_no_part_of_it) {
+    // "Let's test? Just trust. Provide final answer." stood at the top of the
+    // answer, for commentary is what is said to the person before a call.
+    const std::string aside = "<|channel|>commentary<|message|>";
+    const Tokens      done{kChannel, "commentary", kMessage, "Done", "."};
+    const Tokens      page = answers({"Here", " is", " the", " page", "."});
+    CHECK_EQ(parsed(then(done, page)), kThinks + "Done." + kNext + kAnswers + "Here is the page.");
+    CHECK_EQ(filtered(then(done, page)).answer, "Here is the page.");
+    CHECK_EQ(filtered(then(done, thinks({"Now", " say", " so", "."}))).reasoning, "Done.\n\nNow say so.");
+    // The header left out between the two, and marks where nothing was said.
+    Tokens run_on = done;
+    run_on.insert(run_on.end(), page.begin(), page.end());
+    CHECK_EQ(parsed(run_on), kThinks + "Done." + kNext + kAnswers + "Here is the page.");
+    CHECK_EQ(parsed(then({kChannel, "commentary", kMessage}, page)), kThinks + kNext + kAnswers + "Here is the page.");
+
+    // An answer that says less than it did leaves both, a paragraph each: it
+    // was "It adds up now.Done."
+    const Tokens fixed{kChannel, "commentary", kMessage, "It", " adds", " up", " now", "."};
+    CHECK_EQ(parsed(then(fixed, answers({"Done", "."}))), aside + "It adds up now." + kNext + kAnswers + "\n\nDone.");
+    CHECK_EQ(parsed(then(then(fixed, answers({"Done", "."})), answers({"More"}))),
+             aside + "It adds up now." + kNext + kAnswers + "\n\nDone." + kEnd);
+    CHECK_EQ(parsed(then(fixed, answers({}))), aside + "It adds up now." + kNext + kAnswers + "\n\n");
+    // All it said, and what it said before more thinking or another of them.
+    CHECK_EQ(parsed(done), aside + "Done.");
+    CHECK_EQ(parsed(then(done, {kChannel, "fin"})), aside + "Done." + kNext);
+    CHECK_EQ(parsed(then(done, thinks({"Now", " say", " so", "."}))), aside + "Done." + kNext + kThinks + "Now say so.");
+    CHECK_EQ(parsed(then(fixed, done)), aside + "It adds up now." + kNext + aside + "\n\nDone.");
+
+    // It comes in one piece with the call it was said before, and before a
+    // line for the loop, but one that goes on is handed on as it comes.
+    HarmonyReader reader;
+    reader.parser    = true;
+    reader.lines     = true;
+    reader.functions = {"read_file"};
+    HarmonyMessages messages(reader);
+    for (const std::string& token : then(done, {kChannel, "commentary", " to", "=", "functions", ".read_file"})) {
+        CHECK_EQ(messages.feed(token), "");
+    }
+    CHECK_EQ(messages.feed(kMessage), aside + "Done." + kNext + kCalls);
+    CHECK_EQ(parsed(then(done, {kChannel, "commentary", " to", "=", "container", ".exec", kMessage, "{\"cmd\":\"ls\"}"}), true),
+             aside + "Done." + kNext + kAnswers + "\n\nRUN: ls");
+    HarmonyMessages long_one(reader);
+    std::string     handed;
+    for (const std::string& token : Tokens{kChannel, "commentary", kMessage}) {
+        handed += long_one.feed(token);
+    }
+    CHECK_EQ(handed, "");
+    for (int i = 0; i < 100; ++i) {
+        handed += long_one.feed(" more ");
+    }
+    CHECK_EQ(handed.size(), aside.size() + 600);
 }
 
 TEST(what_follows_a_broken_harmony_header_is_thinking) {
@@ -339,19 +397,87 @@ TEST(a_harmony_reply_is_over_when_somebody_else_speaks) {
     CHECK_EQ(messages.feed(kStart) + messages.flush(), "");
 }
 
-MODEL_TEST(gpt_oss_thinking_aloud_after_a_broken_header_is_not_its_reply) {
-    // Written by a model rather than handed over: through its template with a
-    // tool offered and without one, the plain way, and in the Bench's batch.
-    const auto every_way = [](const Tokens& reply, const std::string& thinking, const std::string& answer) {
-        for (const bool offered : {true, false}) {
-            const auto got = got_from(reply, [offered](const Scripted& s) { return asked_through_its_template(s, offered); });
-            if (!got) {
-                return;
-            }
-            CHECK_EQ(got->thinking, thinking);
-            CHECK_EQ(got->answer, answer);
-            CHECK(got->calls.empty());
+TEST(a_harmony_reply_is_held_to_the_forms_gpt_oss_writes) {
+    // What a message is written in, as llama.cpp's grammar has it: a blank
+    // before the marker, and then a word of any length.
+    const std::string typed = "([ ]+ <[200003]>? [A-Za-z0-9_-]+)?";
+    const std::string rules =
+        "analysis ::= <[200005]> \"analysis\" <[200008]> message-content end\n"
+        "end ::= <[200007]>\n"
+        "final ::= <[200005]> \"final\" " + typed + " <[200008]> message-content\n"
+        "message-content ::= until-9\n"
+        "root ::= (start analysis)* (tool-0 | start final)\n"
+        "start ::= <[200006]> \"assistant\"\n"
+        "tool-0 ::= (\"read_file\" " + typed + " <[200008]>) \"{\" [A-Za-z0-9_-]+ \"}\"\n"
+        "until-9 ::= | !<[200007]> until-9\n";
+    const std::string held  = harmony_grammar(rules);
+    const std::string known = "((\" \"? <[200003]> | \" \") (\"json\" | \"code\"))?";
+    CHECK_EQ(held.find("[ ]+"), std::string::npos);
+    CHECK(held.find("\"final\" " + known + " <[200008]> message-content end?\n") != std::string::npos);
+    CHECK(held.find("(\"read_file\" " + known + " <[200008]>) \"{\" [A-Za-z0-9_-]+ \"}\"") != std::string::npos);
+    // The same where the vocabulary has no token for the marker.
+    std::string spelled = rules;
+    for (std::size_t at = 0; (at = spelled.find("<[200003]>", at)) != std::string::npos;) {
+        spelled.replace(at, 10, "\"<|constrain|>\"");
+    }
+    CHECK_EQ(harmony_grammar(spelled).find("[ ]+"), std::string::npos);
+    // With no function to call, no call.
+    std::string answers_only = rules;
+    answers_only.replace(answers_only.find("(tool-0 | start final)"), 22, "start (final | unsolicited)");
+    CHECK(harmony_grammar(answers_only).find("root ::= (start analysis)* start final\n") != std::string::npos);
+    // Some other format's grammar is not one to change, or to use.
+    CHECK_EQ(harmony_grammar("root ::= \"{\" [ ]+ \"}\"\n"), "");
+    CHECK_EQ(harmony_grammar(""), "");
+}
+
+/// A reply it has no better sense than to want, through its template, and
+/// what it says where that is refused.
+std::optional<Got> held_to_it(const Tokens& reply, const std::map<std::size_t, std::string>& instead, bool offered = true) {
+    return got_from(reply, [offered](const Scripted& s) { return asked_through_its_template(s, offered); }, instead);
+}
+
+MODEL_TEST(gpt_oss_cannot_write_a_header_it_would_be_lost_in) {
+    // The slip that a build ended on: "<|constrain|>write_file-please-read-1",
+    // and 4,900 tokens more of it.
+    const auto slipped = held_to_it({kChannel, "commentary", " to", "=", "functions", ".read_file", kConstrain, "write", "_file",
+                                     "-please", "-read", "-1"},
+                                    {{7, "json"}, {8, kMessage}, {9, kPath[0]}, {10, kPath[1]}, {11, "<|call|>"}});
+    // A recipient that is none, and a function that is not there, which
+    // gpt-oss calls out of habit.
+    const auto lost  = held_to_it(kLost, {{2, "functions"}, {3, ".read_file"}, {4, kChannel}, {5, "commentary"}, {6, " code"},
+                                          {7, kMessage}, {8, "{\"path\": \"a.py\"}"}});
+    const auto habit = held_to_it({kChannel, "commentary", " to", "=", "container", ".exec", " code", kMessage, "{\"cmd\":", "\"ls\"}"},
+                                  {{4, "functions"}, {5, ".read_file"}, {8, kPath[0]}});
+    for (const auto& got : {slipped, lost, habit}) {
+        if (!got) {
+            continue;
         }
+        CHECK_EQ(got->thinking + got->answer, "");
+        CHECK_EQ(got->calls.size(), std::size_t{1});
+        if (!got->calls.empty()) {
+            CHECK_EQ(got->calls.front().name, "read_file");
+            CHECK(json::parse(got->calls.front().arguments).contains("path"));
+        }
+    }
+    // Over before it answered, and a call where there is nothing to call.
+    const auto cut = held_to_it({kChannel, "analysis", kMessage, "Look", ".", "<|return|>", "x", "x", "x", "x", "x", "x"},
+                                {{5, kEnd}, {6, kStart}, {7, "assistant"}, {8, kChannel}, {9, "final"}, {10, kMessage}});
+    if (cut) {
+        CHECK_EQ(cut->thinking, "Look.");
+        CHECK_EQ(cut->answer, "x");
+    }
+    const auto alone = held_to_it({kChannel, "commentary", " to", "=", "functions", ".read_file", kConstrain, "json", kMessage, "{}"},
+                                  {{4, "assistant"}, {5, kChannel}, {6, "final"}, {7, kMessage}}, /*offered=*/false);
+    if (alone) {
+        CHECK_EQ(alone->answer, "{}");
+        CHECK(alone->calls.empty());
+    }
+}
+
+MODEL_TEST(gpt_oss_thinking_aloud_after_a_broken_header_is_not_its_reply) {
+    // Written by a model rather than handed over, where nothing holds it to
+    // the format: the plain way, and in the Bench's batch.
+    const auto plainly = [](const Tokens& reply, const std::string& thinking, const std::string& answer) {
         for (const bool batch : {true, false}) {
             const auto got = got_from(reply, [batch](const Scripted& s) { return asked_plainly(s, batch); });
             if (got) {
@@ -360,33 +486,25 @@ MODEL_TEST(gpt_oss_thinking_aloud_after_a_broken_header_is_not_its_reply) {
             }
         }
     };
-    every_way(kLost, "Let's check the page", "");
-    every_way(then(thinks({"Look", "."}), kLost), "Look.\n\nLet's check the page", "");
-    every_way(then(kLost, answers({"No", "."})), "Let's check the page", "No.");
-    every_way(then(thinks({"Look", "."}), answers({"No", "."})), "Look.", "No.");
+    plainly(kLost, "Let's check the page", "");
+    plainly(then(thinks({"Look", "."}), kLost), "Look.\n\nLet's check the page", "");
+    plainly(then(kLost, answers({"No", "."})), "Let's check the page", "No.");
 
-    // The call after one is made.
-    const auto called = got_from(
-        then(kLost, with_path({kChannel, "commentary", " to", "=", "functions", ".read_file", " ", kConstrain, "json"})),
-        [](const Scripted& s) { return asked_through_its_template(s, true); });
-    if (called) {
-        CHECK_EQ(called->thinking, "Let's check the page");
-        CHECK_EQ(called->answer, "");
-        CHECK_EQ(called->calls.size(), std::size_t{1});
-        if (!called->calls.empty()) {
-            CHECK_EQ(called->calls.front().name, "read_file");
-            CHECK_EQ(called->calls.front().arguments, "{\"path\": \"a.py\"}");
+    // And a good reply, every way there is.
+    const Tokens good = then(thinks({"Look", "."}), answers({"No", "."}));
+    const Tokens said = then({kChannel, "commentary", kMessage, "Done", "."}, answers({"Look", " here", "."}));
+    plainly(good, "Look.", "No.");
+    plainly(said, "Done.", "Look here.");
+    for (const bool offered : {true, false}) {
+        const auto ask = [offered](const Scripted& s) { return asked_through_its_template(s, offered); };
+        if (const auto got = got_from(good, ask)) {
+            CHECK_EQ(got->thinking, "Look.");
+            CHECK_EQ(got->answer, "No.");
+            CHECK(got->calls.empty());
         }
-    }
-    // And one to a function it was never offered is a line for the loop,
-    // which reads those, and nothing a client is shown.
-    for (const bool lines : {true, false}) {
-        const auto habit = got_from(then(thinks({"Look", "."}), {kChannel, "commentary", " to", "=", "container", ".exec", " code",
-                                                                 kMessage, "{\"cmd\":\"ls", " -R\"}"}),
-                                    [lines](const Scripted& s) { return asked_through_its_template(s, true, lines); });
-        if (habit) {
-            CHECK_EQ(habit->answer, std::string(lines ? "RUN: ls -R" : ""));
-            CHECK(habit->calls.empty());
+        if (const auto got = got_from(said, ask)) {
+            CHECK_EQ(got->thinking, "Done.");
+            CHECK_EQ(got->answer, "Look here.");
         }
     }
 }

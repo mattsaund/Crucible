@@ -807,7 +807,7 @@ fn server(app: &App) -> Vec<Row> {
     let chosen = Row::chosen("@server-model", "Model", &shown, "");
     rows.push(if provider.is_empty() { chosen.tag(absent(app, &model), theme::bad()) } else { chosen.tag(&named(app, &provider), theme::lit()) });
     rows.push(Row::chosen("@server-embeddings", "Embeddings", if embeddings.is_empty() { "The model served" } else { leaf(&embeddings) }, "").tag(absent(app, &embeddings), theme::bad()));
-    rows.push(number(app, "server.port", "Port", (1.0, 1.0), ""));
+    rows.push(slider(app, "server.port", "Port", (1.0, 65535.0, 1.0), ""));
     rows.push(toggle(app, "server.network", "Serve on the local network", "").tag(if held { "needs a key" } else { "" }, theme::bad()));
     let mut secret = Row::secret("server.api_key", "API key", &key, "None", "Empty is open.").also('n', "new", "@server-key");
     if !key.is_empty() {

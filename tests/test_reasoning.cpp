@@ -224,6 +224,40 @@ TEST(claudes_models_api_says_which_levels_and_whether_thinking_switches) {
     CHECK(!asked.thinks_unasked);
 }
 
+TEST(a_claude_is_known_by_its_family_and_version_however_a_gateway_spells_it) {
+    using crucible::reasoning::claude_by_name;
+    struct Case { const char* name; std::size_t levels; Thinking thinking; const char* standard; };
+    for (const Case& one : {Case{"claude-opus-5-6", 5, Thinking::Always, "medium"},
+                            Case{"anthropic/claude-opus-5.6", 5, Thinking::Always, "medium"},
+                            Case{"claude-opus-5-5", 5, Thinking::Always, "medium"},
+                            Case{"claude-opus-5", 5, Thinking::Optional, "high"},
+                            Case{"anthropic/claude-sonnet-5.6:beta", 5, Thinking::Always, "medium"},
+                            Case{"claude-sonnet-5-5", 5, Thinking::Optional, "high"},
+                            Case{"claude-sonnet-5", 5, Thinking::Optional, "high"},
+                            Case{"claude-haiku-5-5", 5, Thinking::Optional, "medium"},
+                            Case{"claude-fable-5-2", 5, Thinking::Always, "high"},
+                            Case{"claude-mythos-preview", 5, Thinking::Always, "high"},
+                            Case{"claude-opus-4-8", 5, Thinking::Optional, "high"},
+                            Case{"anthropic/claude-opus-4.6", 4, Thinking::Optional, "high"},
+                            Case{"claude-sonnet-4-6", 4, Thinking::Optional, "high"},
+                            Case{"claude-opus-4-5-20251101", 3, Thinking::Optional, "high"},
+                            // One newer than this table is like the newest in it.
+                            Case{"claude-opus-6", 5, Thinking::Always, "medium"},
+                            Case{"~anthropic/claude-opus-latest", 5, Thinking::Always, "medium"}}) {
+        const Profile profile = claude_by_name(one.name);
+        CHECK_EQ(profile.levels.size(), one.levels);
+        CHECK_EQ(profile.standard, std::string(one.standard));
+        CHECK(profile.thinking == one.thinking);
+        CHECK(profile.thinks_unasked);
+    }
+    // Before those, a budget to think with, which is only given when asked.
+    for (const char* const name : {"claude-sonnet-4-5-20250929", "claude-haiku-4.5", "claude-opus-4-20250514",
+                                   "claude-3-5-sonnet-20241022"}) {
+        CHECK(!claude_by_name(name).thinks_unasked);
+        CHECK(claude_by_name(name).thinking == Thinking::Optional);
+    }
+}
+
 TEST(models_are_known_by_name_where_nothing_describes_them) {
     using crucible::reasoning::from_name;
     const Profile gpt = from_name("https://api.openai.com/v1", "gpt-5.5");

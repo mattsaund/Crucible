@@ -1502,6 +1502,61 @@ TEST(stop_ends_a_turn_mid_answer_and_it_is_not_remembered) {
     CHECK_EQ(rig.requests().at(1)["messages"].size(), std::size_t{2});
 }
 
+TEST(an_answer_stays_on_screen_while_its_work_is_looked_at_again) {
+    // The check before a prompt that asked for work ends: the expert reads
+    // its file once more, and says that it is done. Its answer came off the
+    // screen for that look, and the turn ended "stopped without answering".
+    Rig rig(script({reply("WRITE: out.txt\n```\nhello\n```"), reply("Written, with hello in it."),
+                    reply("READ: out.txt"), reply("DONE"), reply("(not asked)")}),
+            [](Config& config) { config.tools.auto_edits = true; });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    bool       answered = false;
+    bool       gone     = false;
+    const Turn turn     = rig.ask("Write hello to out.txt.", std::nullopt, {}, [&](const Snapshot& now) {
+        if (now.turns.empty()) {
+            return;
+        }
+        const bool there = now.turns.back().reply == "Written, with hello in it.";
+        gone             = gone || (answered && !there);
+        answered         = answered || there;
+    });
+    CHECK(answered);
+    CHECK(!gone);
+    CHECK_EQ(turn.reply, std::string("Written, with hello in it."));
+    CHECK_EQ(turn.actions.size(), std::size_t{2});
+    CHECK_EQ(rig.requests().size(), std::size_t{4});
+}
+
+TEST(stopping_the_check_of_finished_work_keeps_its_answer) {
+    Rig rig(script({reply("WRITE: out.txt\n```\nhello\n```"), reply("Written."),
+                    json{{"content", "All of it is there. DONE"}, {"pieces", 8}, {"pause", 0.3}}, reply("Fine.")}),
+            [](Config& config) { config.tools.auto_edits = true; });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    bool       stopped = false;
+    const Turn turn    = rig.ask("Write hello to out.txt.", std::nullopt, {}, [&](const Snapshot& now) {
+        if (!stopped && now.activity && now.activity->label == "Checking the work") {
+            stopped = true;
+            rig.engine().cancel();
+        }
+    });
+    CHECK(stopped);
+    CHECK(!turn.canceled);
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Written."));
+    CHECK_EQ(rig.snapshot().status, std::string());
+    // And the next prompt goes to an expert that knows what it answered.
+    rig.ask("Thanks.");
+    const json sent = rig.requests().back()["messages"];
+    CHECK_EQ(sent.size(), std::size_t{4});
+    CHECK(sent.size() == 4 && has(sent[2]["content"].get<std::string>(), "Written."));
+}
+
 // ---------------------------------------------------------------------------
 // Who answers, and what fits
 

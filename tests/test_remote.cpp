@@ -668,6 +668,10 @@ TEST(a_model_whose_provider_will_not_say_is_known_by_name_or_not_at_all) {
     CHECK_EQ(wire::known_context("anthropic/claude-sonnet-4.6"), 1000000);
     CHECK_EQ(wire::known_context("claude-haiku-4-5-20251001"), 200000);
     CHECK_EQ(wire::known_context("anthropic/claude-opus-4.5"), 200000);
+    CHECK_EQ(wire::known_context("claude-opus-4-1-20250805"), 200000);
+    CHECK_EQ(wire::known_context("claude-sonnet-4-20250514"), 200000);
+    CHECK_EQ(wire::known_context("claude-opus-4-8"), 1000000);
+    CHECK_EQ(wire::known_context("anthropic/claude-opus-5.6"), 1000000);
     CHECK_EQ(wire::known_context("grok-4.7"), 500000);
     CHECK_EQ(wire::known_context("grok-4.3-latest"), 1000000);
     // A retired name, answered now by the model that replaced it.

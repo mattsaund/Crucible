@@ -279,6 +279,11 @@ REVIEW = ("Before you finish, check your work against what was asked: {}\n\nIf a
           "actually done yet, a file not written or a change only described in your reply, do it now "
           "with your tools. If all of it is done, reply DONE and nothing else.")
 
+# The same of a prompt that wants something to read, when what came back is too
+# short to be it: a poem goes in the reply, and not in a file.
+REVIEW_WORDS = ("Before you finish, check your reply against what was asked: {}\n\nIf it is not all there "
+                "yet, write it now, all of it. If it is, reply DONE and nothing else.")
+
 # Added to it for each file the request names that is still not in the project,
 # which some experts say they have written when they have only described it.
 NOT_THERE = ("\n\nNot in the project yet, though the request names {}: {}. If it was asked for, "
@@ -300,6 +305,10 @@ REPORTED_AS = re.compile(r"^[ \t]*(?:EDIT|WRITE|STOP|LOGS): (?=\S+ \S+ \S)", re.
 # A round that ended with nothing said and nothing called.
 SAID_NOTHING = ("Your last reply was empty. If there is more to do, do it now with your tools. "
                 "Otherwise tell the person what you did.")
+
+# "DONE", and not a word for the person who asked.
+SAID_ONLY_DONE = ("They cannot see that, only what you write to them. Tell them now, in a sentence or two, "
+                  "what you did or what you found.")
 
 # The same of a round that had no tools, where the answer is all there is to do.
 NO_ANSWER = "Your last reply was empty. Write your answer to the person now."
@@ -510,7 +519,10 @@ NOTHING_LEFT = re.compile(
     r"|(?:completed|finished)\b)", re.I)
 ALREADY_MADE = re.compile(r"\b(?:ha(?:s|ve) been|(?:is|are) (?:now )?(?:complete|completed|done|finished|ready|in place))\b",
                           re.I)
-JUST_DONE = re.compile(r"\W*(?:done|none|nothing|n/?a)\W*", re.I)
+JUST_DONE = re.compile(r"\W*(?:done|none|nothing|n/?a)?\W*", re.I)
+# A whole reply that is the check's word. In capitals: "Done." is an answer,
+# if a short one, and "Nothing." may be all that was asked.
+ONLY_DONE = re.compile(r"\W*DONE\W*")
 # The word the last check asks for, left at the end of a sentence by a model
 # that went on to answer properly. Only in capitals and after a full stop, so
 # that "set its status to DONE" is left as it is.
@@ -567,6 +579,9 @@ def dropped_note(dropped):
         dropped // 2, "earlier exchange" if dropped == 2 else "earlier exchanges")
 
 
+NO_WORDS = "stopped without answering"
+
+
 def unanswered(shown, parsed, hit_limit, spent=True):
     """Why a turn that ended has no answer to show, or "" when it has one.
 
@@ -597,7 +612,7 @@ def unanswered(shown, parsed, hit_limit, spent=True):
     if hit_limit:
         return ('thought until "Longest reply" ran out. Raise it in Settings, Generation, or '
                 'lower the effort')
-    return "stopped without answering"
+    return NO_WORDS
 
 
 def trace(**fields):
@@ -950,6 +965,17 @@ class Turn:
         # word and no capital: a reply began "comment?".
         return "" if said and len(said.split()) < 2 and said == said.lower() else said
 
+    def says_it_better(self, answer, kind, before, looked_again, wants_words):
+        """Whether what an expert said to the check is what the person should
+        read, and not what it had answered `before` it. Mostly it is not, being
+        said to the check. But one that looked at its work again may put it
+        afresh, and one asked for a poem may have said only that it was coming.
+        Never the check's own word, nor less than was there."""
+        if kind or ONLY_DONE.fullmatch(answer.strip()) or LEADING_DONE.match(answer) or TRAILING_DONE.search(answer):
+            return False
+        said, had = len(answer.split()), len(before.split())
+        return said >= max(had, 1) and (had == 0 or looked_again or wants_words and had < WORDS_FEWEST)
+
     def crowded(self, used):
         """Whether a prompt of `used` tokens is near what the context holds."""
         return self.size > 0 and used > self.size * PROMPT_SHARE * CROWDED
@@ -1020,6 +1046,13 @@ class Turn:
         refused = 0             # edits that did not go in
         looked = ran = 0        # what was only looked at, and what may have changed files itself
         before_check = ""       # what was on screen before the answer being checked
+        checked = ""            # that answer
+        looked_again = False    # whether the check has looked at anything since
+        held = ""               # an answer that came off the screen, for when nothing better follows
+        held_at = 0             # the files changed by then
+        doubted = False         # and whether it came straight after a failure
+        told = False            # that "DONE" is nothing to read
+        over = False            # whether that is what it said last
         working = workshop and asks_for_work(params.get("prompt"))
         words = asks_for_words(params.get("prompt"))   # and all it wants is something to read
         # The files it names. Those that are not there to begin with are to be
@@ -1051,6 +1084,9 @@ class Turn:
         most = limit * 2 + 20
 
         for _ in range(most):
+            if reviewing and final:
+                shown = earlier   # the check went round, or ran out of actions: the answer stands
+                break
             # What it is shown only grows until the context is nearly full,
             # and then the older exchanges go together.
             if self.crowded(used) and window(log)[0] > start:
@@ -1082,6 +1118,9 @@ class Turn:
                     start = window(log)[0]
                     note = running_account(done)
                     continue
+                if reviewing:
+                    shown = earlier   # it is only the check that does not fit
+                    break
                 reason = "this request no longer fits the context: %d tokens" % int(said["too_long"])
                 self.end("failed", reason=reason, mood="error", status="context full")
                 return
@@ -1094,6 +1133,12 @@ class Turn:
                   prompt_ms=said.get("prompt_ms"), output_ms=said.get("output_ms"))
             # That a different model answered than the one in the seat, mostly.
             notes = [{"summary": note} for note in said.get("notes") or []]
+            if said.get("error") and reviewing:
+                # The check could not be made. What it was to check was
+                # answered in full, and is no failure for that.
+                self.show(actions=notes + [{"summary": "not checked: " + said["error"]}])
+                shown = earlier
+                break
             if said.get("error"):
                 # The provider could not be asked, or stopped partway, or the
                 # model declined. Only a provider's model gets here: a local
@@ -1131,6 +1176,9 @@ class Turn:
             output_tokens += int(said.get("output_tokens") or 0)
             shown = said.get("reply", "")
             if canceled:
+                # Stopped while its work was checked, after an answer given in
+                # full: that is the end of the turn, and not a cut in it.
+                canceled = not reviewing
                 break
             if said.get("looped"):
                 # What it wrote went round and was stopped: off the screen, and
@@ -1171,7 +1219,7 @@ class Turn:
                 parsed = self.core.call("tools.native", {"name": raw.get("name", ""),
                                                          "arguments": raw.get("arguments", "")}) or {}
                 if parsed.get("error"):
-                    earlier = paragraphs(earlier, answer.strip())
+                    earlier = earlier if reviewing else paragraphs(earlier, answer.strip())
                     self.show(reply=earlier)
                     shown = earlier
                     self.said_call(log, answer, raw)
@@ -1186,12 +1234,42 @@ class Turn:
             call = (parsed.get("call") or {}) if workshop else {}
             kind = call.get("kind", "")
 
-            # --- the next step, to somebody else ----------------------------------
             if kind == "handoff" and NOTHING_LEFT.match(call.get("argument") or ""):
                 # Handing on "it is all done" is finishing.
-                said_done = call.get("argument") or ""
-                call = dict(call, kind="done", argument="" if JUST_DONE.fullmatch(said_done) else said_done)
+                call = dict(call, kind="done")
                 kind = "done"
+            acting = kind in PROJECT_VERBS
+            query = "" if acting else parsed.get("search") or ""
+            over = kind == "done" or not kind and not query and bool(ONLY_DONE.fullmatch(answer.strip()))
+
+            # --- the check before it ends ------------------------------------------
+            if reviewing and not acting and not query and kind != "handoff":
+                # It says it is finished, or has nothing to add: what it
+                # answered before it was asked stands, and what it said to
+                # the check comes off. A reply once ended "All requirements
+                # have been met. DONE".
+                shown = earlier
+                if self.says_it_better(answer, kind, checked, looked_again, words and not done):
+                    shown = paragraphs(before_check, answer.strip())
+                self.show(reply=shown)
+                break
+            if reviewing and (query or steps.only_looks(call) or kind in ("logs", "screenshot")):
+                # Looking at it once more is not finding more to do. The answer
+                # stays where it is, and the check goes on. gpt-oss reads its
+                # file again and then says DONE, and with its answer taken off
+                # for that, half its prompts ended with nothing said.
+                looked_again = True
+                self.before_call = ""   # and what it says beside the call is said to the check
+            elif reviewing:
+                # It found more to do, so what it said about being finished
+                # was early. The answer it ends on says it instead, rather
+                # than the person reading "all done" three times over.
+                held, held_at, doubted = checked, edits, False
+                earlier = before_check
+                self.show(reply=earlier)
+                reviewing = False
+
+            # --- the next step, to somebody else ----------------------------------
             if kind == "handoff":
                 work = (call.get("argument") or "").strip()
                 earlier = paragraphs(earlier, self.prose(answer, kind, raw))
@@ -1215,36 +1293,37 @@ class Turn:
                 continue
 
             # --- finished, said in a word ------------------------------------------
-            if kind == "done":
+            if over:
                 # Not offered, but plain enough: the work is finished, and what
-                # follows the word is what the person is told.
+                # follows the word is the answer, as any other is.
                 said_done = (call.get("argument") or "").strip()
-                shown = paragraphs(paragraphs(earlier, self.prose(answer, kind, raw)), said_done)
+                last = paragraphs(self.prose(answer, "done", raw),
+                                  "" if JUST_DONE.fullmatch(said_done) else said_done) if kind else ""
+                if held and edits == held_at and not doubted:
+                    # What it answered before it was checked, with nothing changed since.
+                    shown = paragraphs(earlier, held)
+                    self.show(reply=shown)
+                    break
+                if reviews:
+                    reviewed_at = edits   # the word is what the check asks for
+                shown = paragraphs(earlier, last)
                 self.show(reply=shown)
-                break
+                if not last and not failed:
+                    if told:
+                        break
+                    told = True
+                    self.said_call(log, answer, raw)
+                    self.answered(log, raw, SAID_ONLY_DONE)
+                    continue
+                answer = last or answer
 
-            acting = kind in PROJECT_VERBS
-            query = "" if acting else parsed.get("search") or ""
-            if reviewing and not acting and not query:
-                # It says it is finished, or has nothing to add: what it
-                # answered before it was asked stands, and what it said to
-                # the check comes off. A reply once ended "All requirements
-                # have been met. DONE".
-                self.show(reply=earlier)
-                shown = earlier
-                break
-            if reviewing:
-                # It found more to do, so what it said about being finished
-                # was early. The answer it ends on says it instead, rather
-                # than the person reading "all done" three times over.
-                earlier = before_check
-                self.show(reply=earlier)
-            reviewing = False
             if not acting and not query:
                 # An answer straight after a failed action is asked once to
                 # face the failure, and goes off the screen meanwhile: it may
                 # be saying the work was done when it was not.
                 if workshop and failed:
+                    if answer.strip() and not ONLY_DONE.fullmatch(answer.strip()):
+                        held, held_at, doubted = answer.strip(), edits, True
                     log.append({"role": "assistant", "content": answer})
                     log.append({"role": "user", "content": FAILED_LAST.format(failed)})
                     failed = ""
@@ -1253,7 +1332,9 @@ class Turn:
                 # A reply that nearly called a tool and did not is told what
                 # was wrong with it, a couple of times. Anything else is the
                 # answer, which is the ordinary way a prompt ends.
-                if workshop and parsed.get("attempted", "none") not in ("none", "", None) and nudges < NUDGES:
+                # "DONE" on a line of the answer's own is no call to get right.
+                if (workshop and parsed.get("attempted", "none") not in ("none", "done", "", None)
+                        and nudges < NUDGES):
                     nudges += 1
                     log.append({"role": "assistant", "content": answer})
                     log.append({"role": "user", "content": steps.nudge_for(parsed)})
@@ -1274,9 +1355,12 @@ class Turn:
                     reviewed_at = edits
                     reviewing = True
                     before_check = earlier
+                    checked = answer.strip()
+                    looked_again = False
                     earlier = shown
                     log.append({"role": "assistant", "content": answer})
-                    asked = REVIEW.format(steps.line(params.get("prompt", ""), 600))
+                    asked = (REVIEW_WORDS if words and not done else REVIEW).format(
+                        steps.line(params.get("prompt", ""), 600))
                     missing = steps.not_there(root, wanted)
                     if missing:
                         asked += NOT_THERE.format("it" if len(missing) == 1 else "them", ", ".join(missing))
@@ -1393,7 +1477,7 @@ class Turn:
                 log[-1]["content"] += "\n\n" + REWRITES.format(stuck.file, rewrites)
 
             # --- who has the next step -------------------------------------------
-            due = new_work or since_checkpoint >= CHECKPOINT_EVERY
+            due = (new_work or since_checkpoint >= CHECKPOINT_EVERY) and not reviewing
             if due and since_switch >= SETTLE and actions < limit and self.could_switch(explicit=False):
                 since_checkpoint = 0
                 before = self.name
@@ -1414,12 +1498,14 @@ class Turn:
         # in its place: what goes into the history is what the model said, not
         # what Crucible said about it.
         if workshop and shown:
-            finished = REPORTED_AS.sub("", shown)
+            tidied = REPORTED_AS.sub("", shown)
             if reviews:
-                finished = LEADING_DONE.sub("", TRAILING_DONE.sub("", finished).rstrip())
-            if finished and finished != shown:
-                self.show(reply=finished)
-                shown = finished
+                tidied = LEADING_DONE.sub("", TRAILING_DONE.sub("", tidied).rstrip())
+            if ONLY_DONE.fullmatch(tidied):
+                tidied, over = "", True
+            if tidied != shown:
+                self.show(reply=tidied)
+                shown = tidied
         answered = not canceled and output_tokens > 0
         why = ""
         if answered:
@@ -1429,6 +1515,17 @@ class Turn:
                 why = "reached for the project with no folder open. Open one to let it work there"
             if loops > 1 and not shown:
                 why = "kept repeating itself and was stopped"
+        if held and (why or not shown):
+            # It had answered, then found more to do or was asked to face a
+            # failure, and ended with nothing to read. That answer is put back,
+            # under the reason it went no further.
+            if why and why != NO_WORDS:
+                self.show(actions=[{"summary": why}])
+            shown, why = paragraphs(earlier, held), ""
+            self.show(reply=shown)
+        elif why and over and not shown:
+            shown, why = "Done.", ""   # which is all it would say, asked or not
+            self.show(reply=shown)
         # Finished only now, with the reply it will keep: the session is saved
         # as a turn finishes, and a turn finished before its placeholder saved
         # the raw call, which came back on resume.

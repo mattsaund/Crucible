@@ -38,7 +38,8 @@ def parse(answer):
         if not re.match(r"\s*(```|<{5,9})", answer[match.end():]):
             match = None   # "EDIT: Made the heading of page.html blue, as asked."
     if not match:
-        near = re.search(r"^(%s) \S" % "|".join(VERBS), answer, re.M)
+        # A verb with no colon, a word after it or none: "DONE" on a line of its own.
+        near = re.search(r"^(%s)(?: \S| *$)" % "|".join(VERBS), answer, re.M)
         inside = re.search(r"^.*\S (WRITE|EDIT): ?\S.*\n(```|<{5,9} ?SEARCH)", answer, re.M)
         if not near and inside:
             return {"call": None, "attempted": inside.group(1).lower(), "inline": True, "search": ""}
@@ -358,12 +359,126 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         self.assertTrue(core.ended["remember"])
 
     def test_the_word_the_check_asks_for_stays_out_of_the_answer(self):
-        core = run(ScriptedCore([said("WRITE: a.txt\n```\nx\n```"), said("Made a.txt."), said("READ: a.txt"),
-                                 said("Made a.txt, and it is right. All requirements have been met. DONE")],
-                                auto_edits=True), prompt="Make a.txt")
-        self.assertEqual(core.reply, "Made a.txt, and it is right. All requirements have been met.")
+        core = run(ScriptedCore([said("WRITE: a.txt\n```\nx\n```"), said("Made a.txt."),
+                                 said("WRITE: b.txt\n```\ny\n```"),
+                                 said("Made both files. All requirements have been met. DONE")],
+                                auto_edits=True), prompt="Make a.txt and b.txt")
+        self.assertEqual(core.reply, "Made both files. All requirements have been met.")
         for kept in ("Its status is now DONE", "Set the flag to DONE."):
             self.assertEqual(chat.TRAILING_DONE.sub("", kept), kept)
+
+    WROTE = said("WRITE: a.txt\n```\nx\n```")
+
+    def checked(self, *rounds, back=None, prompt="Make a.txt", **extra):
+        """A prompt that wrote a.txt and said so, then `rounds` from its check on."""
+        back = dict({"write": {"ok": True, "changed": ["a.txt"]}}, **(back or {}))
+        return run(Coming([self.WROTE, said("Made a.txt, with an x in it."), *rounds], back), prompt=prompt, **extra)
+
+    def test_looking_once_more_leaves_the_answer_where_it_is(self):
+        # gpt-oss reads its file again and says DONE. Its answer was taken off
+        # for that look, and half its prompts ended "stopped without answering".
+        for look in ("READ: a.txt", "LIST: .", "RUN: cat a.txt | head -3", "SCREENSHOT: a.html"):
+            for word in ("DONE", "DONE:", "**DONE**", "DONE: \u2705", "DONE: All requested changes have been applied.",
+                         "All requirements have been met. DONE"):
+                core = self.checked(said(look), said(word))
+                self.assertEqual(core.reply, "Made a.txt, with an x in it.", (look, word))
+                self.assertEqual(core.ended["state"], "finished")
+                self.assertTrue(core.ended["remember"])
+                self.assertNotIn("reply", core.ended)   # nothing said in its place
+                self.assertEqual(len(core.ran), 2)
+                # Both of the check's rounds are out of sight, and none is
+                # spent on asking for the word with a colon after it.
+                self.assertEqual((len(core.sent), len(core.quiet)), (2, 2), (look, word))
+                self.assertEqual(core.rounds, [])
+
+    def test_what_is_said_beside_that_look_is_said_to_the_check(self):
+        core = self.checked(said("Let me verify that it is there.\nREAD: a.txt"), said("DONE"))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+
+    def test_put_afresh_after_a_look_it_is_the_answer(self):
+        core = self.checked(said("READ: a.txt"), said("I made a.txt, and it holds a single line with an x."))
+        self.assertEqual(core.reply, "I made a.txt, and it holds a single line with an x.")
+        # But not when it says less than was there, nor when nobody looked.
+        self.assertEqual(self.checked(said("READ: a.txt"), said("It is all there.")).reply,
+                         "Made a.txt, with an x in it.")
+        self.assertEqual(self.checked(said("All of the work that was asked for has been done now.")).reply,
+                         "Made a.txt, with an x in it.")
+
+    def test_a_check_that_goes_round_ends_on_the_answer(self):
+        look = said("READ: a.txt")
+        core = self.checked(look, look, look, said("(not asked)"))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(len(core.rounds), 1)
+
+    def test_done_after_a_command_brings_the_answer_back(self):
+        # A test run is more to do, and off the answer came for it. Nothing it
+        # says has changed since, though.
+        core = self.checked(said("RUN: python a.py"), said("DONE"))
+        self.assertEqual(core.ran, [("write", "a.txt"), ("run", "python a.py")])
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.rounds, [])
+
+    def test_done_after_a_change_is_asked_what_was_done(self):
+        more = said("WRITE: b.txt\n```\ny\n```")
+        core = self.checked(more, said("DONE"), said("Made a.txt and b.txt."), said("(not checked again)"))
+        self.assertEqual(core.sent[-1][-1]["content"], chat.SAID_ONLY_DONE)
+        self.assertEqual(core.reply, "Made a.txt and b.txt.")
+        self.assertEqual(len(core.rounds), 1)
+        # Asked once. Then the answer it had is better than none.
+        core = self.checked(more, said("DONE"), said("DONE"))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertTrue(core.ended["remember"])
+
+    def test_done_and_nothing_else_is_asked_for_words(self):
+        back = {"write": {"ok": True, "changed": ["a.txt"]}}
+        core = run(Coming([self.WROTE, said("DONE"), said("Made a.txt."), said("DONE")], back), prompt="Make a.txt")
+        self.assertEqual(core.sent[2][-1]["content"], chat.SAID_ONLY_DONE)
+        self.assertEqual(len(core.quiet), 1)   # and what it says is checked as any answer is
+        self.assertEqual(core.reply, "Made a.txt.")
+        # What it will not say in words is said in the fewest.
+        core = run(Coming([self.WROTE, said("DONE"), said("DONE")], back), prompt="Make a.txt")
+        self.assertEqual(core.reply, "Done.")
+        self.assertTrue(core.ended["remember"])
+        self.assertNotIn("reply", core.ended)
+
+    def test_an_answer_labeled_done_is_checked_like_any_other(self):
+        core = run(ScriptedCore([said("LIST: ."), said("DONE: I made the page."), said("DONE")]), prompt="Make a page")
+        self.assertEqual(core.reply, "I made the page.")
+        self.assertIn("have not written", core.quiet[0][-1]["content"])
+
+    def test_a_done_that_is_part_of_the_answer_is_left_alone(self):
+        for answer in ("It prints:\nDONE", "DONE is the state of the last card."):
+            core = run(ScriptedCore([said("READ: a.sh"), said(answer)]), prompt="What does a.sh print?")
+            self.assertEqual(core.reply, answer)
+            self.assertEqual(core.rounds, [])
+
+    def test_stopping_the_check_keeps_the_answer(self):
+        core = self.checked(said("", canceled=True))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.ended["status"], "")
+        self.assertTrue(core.ended["remember"])
+        # Stopped while it does more, it is stopped, with its answer put back.
+        core = self.checked(said("RUN: make"), said("", canceled=True))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.ended["status"], "canceled")
+        self.assertFalse(core.ended["remember"])
+
+    def test_a_check_that_could_not_be_made_is_no_failure(self):
+        core = self.checked(said("", error="rate limited", discard=True))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.ended["state"], "finished")
+        self.assertIn("not checked: rate limited", core.actions)
+        core = self.checked(said("", too_long=9000))
+        self.assertEqual((core.ended["state"], core.reply), ("finished", "Made a.txt, with an x in it."))
+
+    def test_an_answer_too_short_to_be_what_was_asked_for_is_asked_for_again(self):
+        core = run(ScriptedCore([said("Sure, here it comes."), said("Leaves let go of the tree, one by one.")]),
+                   prompt="Write a haiku")
+        self.assertEqual(core.quiet[0][-1]["content"], chat.REVIEW_WORDS.format("Write a haiku"))
+        self.assertEqual(core.reply, "Leaves let go of the tree, one by one.")
+        # One that is short because that was asked for is the answer.
+        core = run(ScriptedCore([said("Shine on."), said("DONE")]), prompt="Write a slogan")
+        self.assertEqual(core.reply, "Shine on.")
 
     def test_a_change_only_described_is_made_when_it_is_checked(self):
         core = run(saying_what_changed(ScriptedCore([said("Change it like this:\n```\nh1 { color: blue }\n```"),
@@ -1316,7 +1431,8 @@ class Loop(unittest.TestCase):
                                                  said("READ: a.txt"), said("It is right."),
                                                  said("(out of script)")], auto_edits=True))
         run(core, prompt="Write a.txt.")
-        self.assertEqual(len([p for p in core.round_params if p.get("quiet")]), 1)
+        asked = [m for m in core.quiet[-1] if m["content"].startswith("Before you finish")]
+        self.assertEqual(len(asked), 1)
         self.assertEqual(len(core.rounds), 1)
         self.assertIn("It is right.", core.reply)
 
@@ -1487,6 +1603,19 @@ class Loop(unittest.TestCase):
         once.call = failing
         run(once)
         self.assertEqual(once.reply, "They fail on the date.")
+
+        # One that will say no more than that it is done has its answer back.
+        for word in ("DONE", "DONE:", ""):
+            stuck = Coming([said("RUN: make test"), said("Two tests fail."), *[said(word, output_tokens=3)] * 4],
+                           {"run": {"ok": False, "summary": "make test: 2 failed"}})
+            run(stuck)
+            self.assertEqual(stuck.reply, "Two tests fail.", word)
+            self.assertTrue(stuck.ended["remember"])
+        # And one that says it before any answer is asked about the failure.
+        first = run(Coming([said("RUN: make test"), said("DONE"), said("Two tests fail.")],
+                           {"run": {"ok": False, "summary": "make test: 2 failed"}}))
+        self.assertEqual(first.sent[2][-1]["content"], chat.FAILED_LAST.format("make test: 2 failed"))
+        self.assertEqual(first.reply, "Two tests fail.")
 
     def test_a_write_the_length_limit_cut_off_is_not_written_and_is_asked_for_again(self):
         core = run(ScriptedCore([said("WRITE: README.md\n```\n# Haiku\nThe haiku is", hit_limit=True),

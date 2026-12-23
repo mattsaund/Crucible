@@ -2499,7 +2499,9 @@ MODEL_TEST(crucible_closing_mid_answer_frees_the_model_only_once_the_request_is_
         }
     }
     CHECK(answering);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // Into the prompt, which a small model on a fast card still has read in a
+    // fifth of a second, and its whole answer written soon after.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     const auto began = std::chrono::steady_clock::now();
     engine.stop();

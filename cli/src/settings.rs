@@ -8,7 +8,7 @@
 
 use crate::app::{App, Screen};
 use crate::chrome;
-use crate::form::{stepped, Did, Form, Kind, Row};
+use crate::form::{self, stepped, Did, Form, Kind, Row};
 use crate::models;
 use crate::overlay::{Item, Wanted as Look};
 use crate::pages::{self, conf, conf_on, known, leaf, seat_of, DELEGATORS, PAGES};
@@ -890,13 +890,14 @@ fn activate(app: &mut App, row: &Row) {
     let id = row.id.clone();
     match &row.kind {
         Kind::Toggle(on) => change(app, &id, json!(!on)),
-        Kind::Num { value, min, max, step } => {
-            let (min, max, whole) = (*min, *max, step.fract() == 0.0);
+        Kind::Num { value, step, .. } => {
+            let whole = step.fract() == 0.0;
             let shown = if whole { format!("{value:.0}") } else { value.to_string() };
-            app.type_in(&row.label, &row.hint, &shown, false, false, move |app, typed| match typed.trim().parse::<f64>() {
-                Ok(v) if whole => change(app, &id, json!(v.clamp(min, max) as i64)),
-                Ok(v) => change(app, &id, json!(v.clamp(min, max))),
-                Err(_) => app.fail("A number"),
+            let row = row.clone();
+            app.type_in(&row.label.clone(), &row.hint.clone(), &shown, false, false, move |app, typed| match form::typed(&row, &typed) {
+                Some(v) if whole => change(app, &id, json!(v as i64)),
+                Some(v) => change(app, &id, json!(v)),
+                None => app.fail("That is not a number"),
             });
         }
         Kind::Text { value, .. } if ["models_dir", "server.certificate", "server.certificate_key"].contains(&id.as_str()) => {

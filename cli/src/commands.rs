@@ -406,7 +406,7 @@ fn effort(app: &mut App, args: &str) {
         items.push(Item::new("Thinking", "@thinking").hint(if !can_change { "Always" } else if on { "On" } else { "Off" }).off(!can_change));
     }
     if items.is_empty() {
-        return app.say(&format!("{} has no effort to set, and does not think", who(app)));
+        return app.say(&format!("{} has no effort or thinking to set", who(app)));
     }
     let title = format!("Effort, {}", who(app));
     app.pick(&title, items, |app, item| {
@@ -423,7 +423,7 @@ fn effort(app: &mut App, args: &str) {
 
 fn thinking(app: &mut App, args: &str) {
     let Some(_) = reasoning::profile(app) else { return app.say("Asking what it takes. Try again in a moment") };
-    let Some((on, can_change)) = reasoning::thinking(app) else { return app.fail(&format!("{} does not think", who(app))) };
+    let Some((on, can_change)) = reasoning::thinking(app) else { return app.fail(&format!("{} has no thinking to switch", who(app))) };
     if !can_change {
         return app.fail(&format!("{} always thinks", who(app)));
     }

@@ -66,6 +66,10 @@ struct ScriptedModel {
     /// Tokens it has and does not say.
     std::vector<std::string> knows = {};
 
+    /// What it says at a place in `says`, counted from none, when it may not
+    /// say what is there: its second choice, for a grammar to fall back on.
+    std::map<std::size_t, std::string> instead = {};
+
     /// How many tokens of prompt its reply starts after. Zero for any prompt:
     /// each token of the reply is then told from the one before it, so no
     /// token can come twice, and the prompt must not end in one of them.
@@ -104,6 +108,9 @@ struct ScriptedModel {
         }
         script.push_back(2);   // </s>
         for (const std::string& text : knows) {
+            add(text);
+        }
+        for (const auto& [place, text] : instead) {
             add(text);
         }
 
@@ -148,6 +155,9 @@ struct ScriptedModel {
         float* output = make("output.weight", width, n_vocab, 0.0F);
         for (int step = 0; step < steps; ++step) {
             output[script[static_cast<std::size_t>(step)] * width + step] = 16.0F;
+            if (const auto other = instead.find(static_cast<std::size_t>(step)); other != instead.end()) {
+                output[known[other->second] * width + step] = 8.0F;
+            }
         }
         // One layer that adds nothing.
         make("output_norm.weight", width, 0, 1.0F);
