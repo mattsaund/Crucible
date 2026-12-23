@@ -30,10 +30,10 @@ class Config:
 class Tokenizer:
     def __init__(self, chat_template):
         self.chat_template = chat_template
-        self.asked = None
+        self.asked = self.tools = None
 
-    def apply_chat_template(self, messages, add_generation_prompt, extra_context):
-        self.asked = (messages, extra_context)
+    def apply_chat_template(self, messages, add_generation_prompt, tools=None, extra_context=None):
+        self.asked, self.tools = (messages, extra_context), tools
         if extra_context.get("reasoning_effort") == "odd":
             raise RuntimeError("Exception from src/x.cpp:12:\nCheck 'ok' failed at y.cpp:3:\nUnexpected effort odd")
         return "".join(f"[{one['role']}]{one['content']}" for one in messages) + "[assistant]"
@@ -46,6 +46,7 @@ class Tokenizer:
 class Status:
     RUNNING = "running"
     CANCEL = "cancel"
+    STOP = "stop"
 
 
 class Streamer:
@@ -79,7 +80,7 @@ class Pipeline:
                 break
             self.wrote += 1
             time.sleep(self.slow)
-            if streamer.on(piece) == Status.CANCEL:
+            if streamer.on(piece) != Status.RUNNING:
                 break
         return types.SimpleNamespace(finish_reasons=[why], perf_metrics=types.SimpleNamespace(
             get_num_generated_tokens=lambda: self.wrote))
@@ -92,28 +93,32 @@ def model_of(pipeline, context=64):
     model.context, model.pipeline, model.tokenizer = context, pipeline, pipeline.tokenizer
     model.sees = False
     model.marked = serve.marked(pipeline.tokenizer.chat_template)
+    model.calls = serve.calls_read(pipeline.tokenizer.chat_template)
     return model
 
 
-HARMONY = "{{ '<|channel|>' }}"
+HARMONY = "{{ '<|channel|>commentary to=functions.' }}"
 GEMMA = "{{ '<|channel>thought' }}"
+QWEN = "{{ '<tool_call>' }}"
+
+WRITE = {"type": "function", "function": {"name": "write_file", "parameters": {"type": "object", "properties": {
+    "path": {"type": "string"}, "content": {"type": "string"}, "lines": {"type": "integer"}, "over": {"type": "boolean"}}}}}
 
 
 def told(voices, pieces):
-    """What comes of `pieces`: the reasoning, and the answer."""
-    said = {"reasoning": "", "content": ""}
-    for piece in pieces:
-        for voice, words in voices.feed(piece):
-            said[voice] += words
-    for voice, words in voices.feed("", last=True):
-        said[voice] += words
-    return said["reasoning"], said["content"]
+    """What comes of `pieces`: the reasoning, the answer, and the calls when
+    there are any."""
+    said = {"reasoning": "", "content": "", "call": ()}
+    for piece in [*pieces, None]:
+        for voice, words in voices.feed(piece or "", last=piece is None):
+            said[voice] += (words,) if voice == "call" else words
+    return (said["reasoning"], said["content"], *said["call"])
 
 
 class VoicesTest(unittest.TestCase):
-    def every_way(self, text):
+    def every_way(self, text, *how):
         """The same however the text is cut: whole, by the letter, and by threes."""
-        ways = {told(serve.Voices(), cut) for cut in
+        ways = {told(serve.Voices(*how), cut) for cut in
                 ([text], list(text), [text[i:i + 3] for i in range(0, len(text), 3)])}
         self.assertEqual(len(ways), 1, ways)
         return ways.pop()
@@ -131,6 +136,27 @@ class VoicesTest(unittest.TestCase):
         self.assertEqual(self.every_way("<|channel>thought\n<channel|>Hello!"), ("", "Hello!"))
         self.assertEqual(self.every_way("Hello!"), ("", "Hello!"))
 
+    def test_the_calls_of_each(self):
+        # Qwen's, with thinking that is only words to this and no other mark
+        # to look for.
+        self.assertEqual(self.every_way('<think>\nHm.\n</think>\n\n<tool_call>\n{"name": "a", "arguments": {}}\n</tool_call>',
+                                        serve.CALL),
+                         ("", "<think>\nHm.\n</think>\n\n", ("", '\n{"name": "a", "arguments": {}}\n')))
+        # Gemma's.
+        self.assertEqual(self.every_way('<|channel>thought\nHm.<channel|><|tool_call>call:a{b:<|"|>x<|"|>}<tool_call|>'),
+                         ("Hm.", "", ("", 'call:a{b:<|"|>x<|"|>}')))
+        # gpt-oss's, which says whom it speaks to after the channel or ahead
+        # of it, and may begin in the middle of its first header.
+        thought = "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant"
+        for called in ("<|channel|>commentary to=functions.a <|constrain|>json<|message|>{}<|call|>",
+                       " to=functions.a<|channel|>commentary json<|message|>{}<|call|>"):
+            self.assertEqual(self.every_way(thought + called), ("Hm.", "", ("a", "{}")))
+            self.assertEqual(self.every_way(called, serve.MARK, True), ("", "", ("a", "{}")))
+        self.assertEqual(self.every_way("Hi", serve.MARK, True), ("", "Hi"))
+        # Two of them, and one the limit cut.
+        self.assertEqual(self.every_way("<tool_call>1</tool_call>\n<tool_call>2 <", serve.CALL),
+                         ("", "\n", ("", "1"), ("", "2 <")))
+
     def test_a_smaller_than_sign_does_not_hold_the_rest_back(self):
         voices = serve.Voices()
         self.assertEqual(voices.feed("if a <"), [("content", "if a ")])
@@ -141,6 +167,51 @@ class VoicesTest(unittest.TestCase):
         text = "std::vector<int> a; <b>x</b> <think>no</think>"
         self.assertEqual(self.every_way(text), ("", text))
         self.assertEqual(told(serve.Plain(), [text]), ("", text))
+
+
+class CallTest(unittest.TestCase):
+    def read(self, text, to="", tools=(WRITE,)):
+        call = serve.read_call(to, text, tools)
+        return call and (call[0], json.loads(call[1]))
+
+    def test_as_json(self):
+        self.assertEqual(self.read('\n{"name": "a", "arguments": {"path": "x", "content": "say \\"hi\\""}}\n'),
+                         ("a", {"path": "x", "content": 'say "hi"'}))
+        self.assertEqual(self.read('{"name": "a", "arguments": "{\\"n\\": 1}"}'), ("a", {"n": 1}))
+        self.assertEqual(self.read('{"path": "x"}', to="a"), ("a", {"path": "x"}))
+        self.assertEqual(self.read("", to="a"), ("a", {}))
+        # The order it was written in stays, and letters beyond English do.
+        self.assertEqual(serve.read_call("", '{"name": "a", "arguments": {"z": "é", "b": 1}}'), ("a", '{"z": "é", "b": 1}'))
+
+    def test_between_tags(self):
+        self.assertEqual(self.read("<function=write_file>\n<parameter=path>\na.html\n</parameter>\n<parameter=content>\n"
+                                   "<b>1</b>\n\n<i>2</i>\n</parameter>\n<parameter=lines>\n12\n</parameter>\n"
+                                   "<parameter=over>\ntrue\n</parameter>\n</function>"),
+                         ("write_file", {"path": "a.html", "content": "<b>1</b>\n\n<i>2</i>", "lines": 12, "over": True}))
+        # A number in a text is text, and what is no number is left as it was.
+        self.assertEqual(self.read("<function=write_file><parameter=path>12</parameter><parameter=lines>many</parameter></function>"),
+                         ("write_file", {"path": "12", "lines": "many"}))
+        # One that forgot an end, and one with nothing to give.
+        self.assertEqual(self.read("<function=write_file>\n<parameter=path>\na\n<parameter=content>\nb\n</function>"),
+                         ("write_file", {"path": "a", "content": "b"}))
+        self.assertEqual(self.read("<function=list>\n</function>"), ("list", {}))
+
+    def test_as_gemma_does(self):
+        self.assertEqual(self.read('call:write_file{content:<|"|>a "b" {c:1}, d:2<|"|>,lines:3,over:false,path:<|"|>x.md<|"|>}'),
+                         ("write_file", {"content": 'a "b" {c:1}, d:2', "lines": 3, "over": False, "path": "x.md"}))
+        self.assertEqual(self.read('call:a{b:{c:[1,2],d:<|"|>e<|"|>}}'), ("a", {"b": {"c": [1, 2], "d": "e"}}))
+        self.assertEqual(self.read("call:a{}"), ("a", {}))
+
+    def test_what_is_none(self):
+        for text in ("", "Hello", '{"name": "a", "argu', '{"path": "x"}', "[1]", "call:a{b:", "call:a"):
+            self.assertIsNone(self.read(text), text)
+        self.assertIsNone(self.read('{"path": ', to="a"))
+
+    def test_which_models_calls_are_read(self):
+        for template in (QWEN, HARMONY, "{{ '<|tool_call>call:' }}"):
+            self.assertTrue(serve.calls_read(template))
+        for template in ("plain", "<|channel|>", "<tool_call>{{ name }}<arg_key>"):
+            self.assertFalse(serve.calls_read(template))
 
 
 class CardTest(unittest.TestCase):
@@ -226,6 +297,55 @@ class ServerTest(unittest.TestCase):
         whole = json.loads(self.ask({"messages": [{"role": "user", "content": "Hi"}]})[1])["choices"][0]["message"]
         self.assertEqual((whole["reasoning_content"], whole["content"]), ("Hm.", "Hello"))
 
+    CALL = ["Let me.\n", "<tool_call>", '\n{"name": "write_file", ', '"arguments": {"path": "a"}}', "\n</tool_call>", " and", " on"]
+
+    def test_a_call(self):
+        self.serve(Pipeline(self.CALL, QWEN))
+        got = self.events({"tools": [WRITE], "tool_choice": "auto"})
+        self.assertEqual(self.pipeline.tokenizer.tools, [WRITE])
+        said = [one["choices"][0]["delta"] for one in got]
+        called = [call for one in said for call in one.get("tool_calls", [])]
+        self.assertEqual([(call["index"], call["type"], call["function"]) for call in called],
+                         [(0, "function", {"name": "write_file", "arguments": '{"path": "a"}'})])
+        self.assertTrue(called[0]["id"])
+        self.assertEqual("".join(one.get("content", "") for one in said), "Let me.\n and on")
+        self.assertEqual(got[-1]["choices"][0]["finish_reason"], "tool_calls")
+        # Asked for one at a time, it stops there. Whole, it is in the message.
+        status, text = self.ask({"messages": [{"role": "user", "content": "Hi"}], "tools": [WRITE], "parallel_tool_calls": False})
+        answer = json.loads(text)["choices"][0]
+        self.assertEqual((status, answer["finish_reason"], answer["message"]["content"], self.pipeline.wrote),
+                         (200, "tool_calls", "Let me.\n", 5))
+        self.assertEqual(answer["message"]["tool_calls"][0]["function"]["name"], "write_file")
+        # With none on offer, or none allowed, it is only words.
+        for asked in ({}, {"tools": [WRITE], "tool_choice": "none"}):
+            said = "".join(one["choices"][0]["delta"].get("content", "") for one in self.events(asked))
+            self.assertEqual(said, "".join(self.CALL))
+            self.assertIsNone(self.pipeline.tokenizer.tools)
+
+    def test_a_call_that_is_none(self):
+        self.serve(Pipeline(["<tool_call>", "write a", "</tool_call>"], QWEN))
+        got = self.events({"tools": [WRITE]})
+        self.assertEqual("".join(one["choices"][0]["delta"].get("content", "") for one in got), "write a")
+        self.assertEqual(got[-1]["choices"][0]["finish_reason"], "stop")
+
+    def test_what_came_of_a_call(self):
+        self.serve(Pipeline(["Done"], QWEN))
+        call = {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": '{"path": "a"}'}}
+        self.events({"tools": [WRITE], "messages": [
+            {"role": "user", "content": "Hi"}, {"role": "assistant", "content": None, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": "Wrote a"}]})
+        messages = self.pipeline.tokenizer.asked[0]
+        # The template is handed the arguments, and not the text of them.
+        self.assertEqual(messages[1], {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "write_file", "arguments": {"path": "a"}}}]})
+        self.assertEqual(messages[2], {"role": "tool", "content": "Wrote a", "tool_call_id": "c1"})
+
+    def test_a_model_whose_calls_are_not_read(self):
+        self.serve(Pipeline(["Hi"]))
+        status, text = self.ask({"messages": [{"role": "user", "content": "Hi"}], "tools": [WRITE]})
+        self.assertEqual(status, 400)
+        self.assertIn("tools", json.loads(text)["error"]["message"])
+
     def test_the_switches_reach_the_template(self):
         self.serve(Pipeline(["Hi"], HARMONY))
         self.events({"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "low"})
@@ -254,7 +374,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(got[-1]["usage"], {"prompt_tokens": 3, "completion_tokens": 9, "total_tokens": 12})
         status, text = self.ask({"messages": [{"role": "user", "content": "word " * 12}]})
         self.assertEqual(status, 400)
-        self.assertIn("13 tokens long, and the context holds 12", json.loads(text)["error"]["message"])
+        self.assertIn("13 tokens long, and the context length is 12", json.loads(text)["error"]["message"])
 
     def test_what_it_will_not_take(self):
         self.serve(Pipeline(["Hi"]))

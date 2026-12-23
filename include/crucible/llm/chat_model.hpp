@@ -132,6 +132,10 @@ struct ChatResult {
     bool discard_partial = false;
 };
 
+struct OpenChat;         // these three are open_chat.hpp's
+struct OpenChatSink;
+struct OpenChatResult;
+
 class ChatModel {
 public:
     virtual ~ChatModel() = default;
@@ -173,6 +177,15 @@ public:
     /// The levels it takes and whether its thinking can be switched, as well
     /// as it is known. See llm/reasoning.hpp.
     virtual reasoning::Profile reasoning() const { return {}; }
+
+    /// Whether it can be offered tools in the format it was trained to call
+    /// them in, through open_chat. One that cannot is told in words to write
+    /// a line for each, see tools/workshop.hpp.
+    virtual bool speaks_tools() { return false; }
+
+    /// Answer a conversation in OpenAI's shape, tools and all. Refused by a
+    /// model that does not speak them.
+    virtual OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink);
 };
 
 }  // namespace crucible

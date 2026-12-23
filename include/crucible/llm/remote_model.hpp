@@ -111,6 +111,11 @@ struct Quirks {
     /// The provider refused the field that switches thinking on or off:
     /// DeepSeek's `thinking`, a local server's `chat_template_kwargs`.
     bool no_think_switch  = false;
+
+    // A server on this machine, asked with tools on offer (Client::open_chat).
+    bool no_tools         = false;  ///< refused them: Ollama, of a model it
+                                    ///< knows no tools for
+    bool no_named_tool    = false;  ///< refused to be held to one of them
 };
 
 /// Hands out the model behind a seat, and stops the requests that should stop.
@@ -144,17 +149,19 @@ public:
         std::string           model_name = "default_model";  ///< what a request calls the model
         std::filesystem::path model;             ///< the file or folder it serves
         int                   context_tokens = 0;            ///< what it was given
-        bool                  wants_limit    = true;    ///< see runner::Runner, for these four
+        bool                  wants_limit    = true;    ///< see runner::Runner, for these five
         bool                  plain_sampling = false;
         bool                  off_is_none    = false;
         bool                  same_lots      = false;
+        std::string           counts;
+        bool                  tools          = false;   ///< see runner::Command
     };
 
     /// The model such a server serves. Text only, with the context it was
     /// given rather than the 128k assumed of a provider that will not say,
     /// and asked one request at a time: it is one model in one memory. The
     /// model's own template says what effort and thinking it takes
-    /// (reasoning::of_local_model).
+    /// (reasoning::of_local_model), and whether it speaks_tools.
     ChatModel* local_server(const LocalServer& server);
 
     /// Take the provider list from `config`. What was learned about their
@@ -232,9 +239,11 @@ std::string anthropic_body(std::string_view model, const ChatRequest& request,
 /// The body of a chat-completions request. `endpoint` is where it goes,
 /// which decides how thinking is switched there: DeepSeek and OpenRouter
 /// each have a field of their own, and a server on your own network is told
-/// through the model's template.
+/// through the model's template. `offered`, when given, has the messages in
+/// place of the request's, and the tools.
 std::string openai_body(std::string_view model, const ChatRequest& request,
-                        const ModelFacts& facts, const Quirks& quirks, std::string_view endpoint = {});
+                        const ModelFacts& facts, const Quirks& quirks, std::string_view endpoint = {},
+                        const OpenChat* offered = nullptr);
 
 /// What a model at a provider takes, as the request would be shaped: what
 /// the Models API said of a Claude, what is known of the rest by name, and
@@ -258,10 +267,20 @@ struct Attempt {
     int  cache_write   = 0;
 };
 
+/// A call to a tool, or the next piece of one: which of the reply's it is,
+/// and what more there is of it.
+struct CallPiece {
+    int         index = 0;
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
 /// One event out of a stream, reduced to what the caller does with it.
 struct Event {
     std::string text;        ///< more of the answer
     std::string reasoning;   ///< more of the reasoning
+    std::vector<CallPiece> calls;   ///< more of the calls it makes
     std::string stop;        ///< why it stopped, in the provider's own word
     std::string detail;      ///< what it said about stopping, when it said anything
     std::string error;       ///< the stream reported a failure
@@ -311,9 +330,13 @@ std::vector<Event> parse_reply(std::string_view kind, std::string_view body);
 /// the model, or a filter in front of it, declined.
 bool withheld(std::string_view stop);
 
-/// Whether a refusal says the prompt and the longest reply allowed do not fit
-/// the model's context together.
+/// Whether a refusal says the prompt, or the prompt and the longest reply
+/// allowed together, do not fit the model's context.
 bool over_context(std::string_view message);
+
+/// The largest number in `message`. In a refusal that says a prompt does not
+/// fit that is how long it is: the other one said is the context's.
+int largest_number(std::string_view message);
 
 /// How much of a reply's time went into writing it. `whole` is from the
 /// question to the end, and `seen` from the first of it that was shown. Of its
@@ -339,6 +362,9 @@ std::vector<std::string> model_ids(std::string_view body);
 /// A token count for a model whose tokenizer is somewhere else. High rather
 /// than low; see ChatModel::prompt_tokens.
 int estimate_tokens(const std::vector<ChatMessage>& messages);
+
+/// The same for a prompt with tools on offer, which are in none of its messages.
+int estimate_offered(const OpenChat& asked);
 
 }  // namespace detail
 

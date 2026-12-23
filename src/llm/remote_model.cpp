@@ -5,12 +5,17 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <mutex>
 #include <random>
 
 #include <nlohmann/json.hpp>
 
+#include "crucible/llm/open_chat.hpp"
+#include "crucible/llm/response_filter.hpp"
+#include "crucible/runner/format.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/http.hpp"
 
@@ -344,9 +349,33 @@ std::string anthropic_body(std::string_view model, const ChatRequest& request,
     return dump(body);
 }
 
+namespace {
+
+/// The messages of a conversation in OpenAI's shape as a server on this
+/// machine is sent them: in words alone, with a line where a picture was.
+json in_words(const json& messages) {
+    json out = json::array();
+    for (json message : messages) {
+        if (const json& parts = child(message, "content"); parts.is_array()) {
+            std::string said;
+            for (const json& part : parts) {
+                const std::string text = string_at(part, "type") == "text" ? string_at(part, "text")
+                                                                           : "[A picture this model was not sent]";
+                said += (said.empty() || text.empty() ? "" : "\n\n") + text;
+            }
+            message["content"] = said;
+        }
+        out.push_back(std::move(message));
+    }
+    return out;
+}
+
+}  // namespace
+
 std::string openai_body(std::string_view model, const ChatRequest& request,
-                        const ModelFacts& facts, const Quirks& quirks, std::string_view endpoint) {
-    json messages = json::array();
+                        const ModelFacts& facts, const Quirks& quirks, std::string_view endpoint,
+                        const OpenChat* offered) {
+    json messages = offered != nullptr ? in_words(offered->messages) : json::array();
     for (const ChatMessage& message : request.messages) {
         const bool with_images = !message.images.empty() && message.role == "user" && !quirks.no_images;
         if (trimmed(message.content).empty() && !with_images) {
@@ -499,7 +528,23 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
             }
             break;
     }
-    return dump(body);
+    if (offered == nullptr || offered->tool_choice == "none" || (offered->tools_text.empty() && offered->tools.is_null())) {
+        return dump(body);
+    }
+    if (offered->must_call.empty() || quirks.no_named_tool) {
+        body["tool_choice"] = offered->tool_choice;
+    } else {
+        body["tool_choice"] = json{{"type", "function"}, {"function", json{{"name", offered->must_call}}}};
+    }
+    if (offered->parallel_tool_calls) {
+        body["parallel_tool_calls"] = *offered->parallel_tool_calls;
+    }
+    // As they were written, where that is known: json puts a tool's parameters
+    // in the order of the alphabet, and a model writes its file's contents
+    // ahead of the path then.
+    std::string text = dump(body);
+    text.insert(text.size() - 1, ",\"tools\":" + (offered->tools_text.empty() ? dump(offered->tools) : offered->tools_text));
+    return text;
 }
 
 reasoning::Profile profile_of(std::string_view kind, std::string_view endpoint, std::string_view model,
@@ -701,6 +746,22 @@ void read_said(const json& said, Event& event) {
     // OpenAI's models decline in a field of their own, and leave the answer
     // empty.
     event.refusal = string_at(said, "refusal");
+
+    if (const json& calls = child(said, "tool_calls"); calls.is_array()) {
+        for (const json& call : calls) {
+            const json& function = child(call, "function");
+            const json& given    = child(function, "arguments");
+            CallPiece   piece;
+            // The ones that hand a call over whole do not all number them.
+            piece.index     = int_at(call, "index", static_cast<int>(event.calls.size()));
+            piece.id        = string_at(call, "id");
+            piece.name      = string_at(function, "name");
+            // Text, by the API's own rule, and one that sends the object
+            // itself is taken at it.
+            piece.arguments = given.is_string() ? given.get<std::string>() : given.is_object() ? dump(given) : std::string();
+            event.calls.push_back(std::move(piece));
+        }
+    }
 }
 
 /// What a chat-completions usage says was read and written.
@@ -849,9 +910,25 @@ bool withheld(std::string_view stop) {
 
 bool over_context(std::string_view message) {
     const std::string said = format::to_lower(message);
-    return contains(said, "context")
-        && (contains(said, "max_tokens") || contains(said, "maximum context") || contains(said, "context length")
-            || contains(said, "context window") || contains(said, "completion"));
+    const auto        any  = [&said](std::initializer_list<const char*> phrases) {
+        return std::any_of(phrases.begin(), phrases.end(),
+                           [&said](const char* phrase) { return contains(said, phrase); });
+    };
+    return (contains(said, "context") && any({"max_tokens", "maximum context", "context length", "context window",
+                                              "context size", "completion"}))
+        // As mistral.rs, LiteRT-LM and Transformers put it.
+        || any({"kv cache capacity", "maximum number of tokens allowed", "max-model-len"});
+}
+
+int largest_number(std::string_view message) {
+    constexpr int kMost = 1'000'000'000;   // more is no count of tokens
+    int           most  = 0;
+    std::int64_t  now   = 0;
+    for (const char c : message) {
+        now  = c >= '0' && c <= '9' ? std::min<std::int64_t>(now * 10 + (c - '0'), kMost) : 0;
+        most = std::max(most, static_cast<int>(now));
+    }
+    return most;
 }
 
 double writing_ms(double whole, double seen, int tokens, int hidden) {
@@ -1158,6 +1235,17 @@ int estimate_tokens(const std::vector<ChatMessage>& messages) {
     return static_cast<int>(bytes / 3 + messages.size() * 8 + images * 1600 + 16);
 }
 
+int estimate_offered(const OpenChat& asked) {
+    std::size_t bytes = asked.tools_text.size();
+    for (const json& message : asked.messages) {
+        const json& content = child(message, "content");
+        const json& calls   = child(message, "tool_calls");
+        bytes += content.is_string() ? content.get_ref<const std::string&>().size() : content.is_array() ? content.dump().size() : 0;
+        bytes += calls.is_array() ? calls.dump().size() : 0;
+    }
+    return static_cast<int>(bytes / 3 + asked.messages.size() * 8 + 16);
+}
+
 }  // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -1292,11 +1380,13 @@ public:
 
     /// One whose facts and quirks are known before it is asked anything: a
     /// server on this machine, which publishes neither -- and costs nothing,
-    /// so is not counted.
+    /// so is not counted. `tools` when it reads the calls its model makes, and
+    /// `counts` the address that says how long a prompt is (see leave_room).
     Client(Provider provider, std::string model, Flight& flight, ModelFacts facts, Quirks quirks,
-           bool serial)
+           bool serial, bool tools, std::string counts)
         : provider_(std::move(provider)), model_(std::move(model)), flight_(flight),
-          facts_(facts), facts_known_(true), quirks_(quirks), serial_(serial) {}
+          facts_(facts), facts_known_(true), quirks_(quirks), serial_(serial), tools_(tools),
+          counts_(std::move(counts)) {}
 
     ChatResult chat(const ChatRequest& request, const ChatSink& sink) override {
         ChatResult result;
@@ -1305,37 +1395,60 @@ public:
                            "Providers, or set ANTHROPIC_API_KEY";
             return result;
         }
-        std::unique_lock<std::mutex> turn(turn_, std::defer_lock);
-        if (serial_) {
-            turn.lock();
-        }
-        learn_facts();
-
-        // More than one attempt only when a provider named a field it will
-        // not take and the request can be reshaped to do without it. Each
-        // quirk is learned at most once, so this cannot go round forever; the
-        // bound is belt and braces.
-        bool too_long = false;
-        for (int attempt = 0; attempt < 5; ++attempt) {
-            if (too_long) {
-                // The prompt and the longest reply allowed do not fit the
-                // context together. The reply is seldom that long, and ends
-                // where the context does.
-                ModelParams uncapped = request.params;
-                uncapped.max_tokens  = -1;
-                if (!run(ChatRequest{request.messages, uncapped, request.effort, request.thinking, request.passing},
-                         sink, result, too_long)) {
-                    break;
-                }
-            } else if (!run(request, sink, result, too_long)) {
-                break;
-            }
-        }
+        ask(request, sink, result, nullptr);
         return result;
     }
 
+    /// One served on this machine, by a runtime that reads the calls its model
+    /// makes, when the model's template can write them.
+    bool speaks_tools() override {
+        const std::lock_guard<std::mutex> lock(learned_);
+        return tools_ && !quirks_.no_tools;
+    }
+
+    OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink) override {
+        if (!speaks_tools()) {
+            return ChatModel::open_chat(request, sink);
+        }
+        const auto say = [&sink](std::string_view reasoning, std::string_view content) {
+            if (sink.on_delta && (!reasoning.empty() || !content.empty())) {
+                sink.on_delta(OpenChatDelta{std::string(reasoning), std::string(content), -1, {}});
+            }
+        };
+        // Most hand the thinking over apart from the answer, and some leave
+        // it there between its marks.
+        ResponseFilter filter;
+        ChatSink       plain;
+        plain.on_reasoning = [&](std::string_view text) { say(text, {}); };
+        plain.on_text      = [&](std::string_view text) {
+            const ResponseFilter::Piece piece = filter.feed(text);
+            say(piece.reasoning, piece.answer);
+        };
+        plain.cancel = sink.cancel;
+
+        const std::vector<ChatMessage> none;
+        Offered                        offered{request, sink, {}, false, 0};
+        ChatResult                     result;
+        ask(ChatRequest{none, request.params, request.effort, request.thinking, request.passing}, plain, result, &offered);
+        const ResponseFilter::Piece rest = filter.flush();
+        say(rest.reasoning, rest.answer);
+
+        OpenChatResult out;
+        out.stats    = result.stats;
+        out.calls    = std::move(offered.calls);
+        out.error    = std::move(result.error);
+        out.refused  = offered.refused;
+        out.too_long = offered.too_long;
+        return out;
+    }
+
+    /// An estimate, put right by what a server on this machine counted the
+    /// last prompt at. It is a third too high for English, and in a small
+    /// context that is a chat forgotten early.
     int prompt_tokens(const std::vector<ChatMessage>& messages) const override {
-        return detail::estimate_tokens(messages);
+        const int guess = detail::estimate_tokens(messages);
+        const std::lock_guard<std::mutex> lock(learned_);
+        return static_cast<int>(guess * counted_);
     }
 
     /// What the provider said, or what the model is known to have, or 128k.
@@ -1375,6 +1488,88 @@ public:
     }
 
 private:
+    /// A round with tools on offer: what it was asked, where its pieces go,
+    /// and the calls its answer makes.
+    struct Offered {
+        const OpenChat&       request;
+        const OpenChatSink&   sink;
+        std::vector<ToolCall> calls;
+        bool                  refused  = false;   ///< the server would not be asked that way
+        int                   too_long = 0;       ///< how long the prompt was, when the context does not hold it
+    };
+
+    /// Ask, and again with what was learned when the request was refused for
+    /// a field of it. Each quirk is learned at most once, so this cannot go
+    /// round forever; the bound is belt and braces.
+    void ask(const ChatRequest& request, const ChatSink& sink, ChatResult& result, Offered* offered) {
+        std::unique_lock<std::mutex> turn(turn_, std::defer_lock);
+        if (serial_) {
+            turn.lock();
+        }
+        learn_facts();
+        ModelParams params = request.params;
+        if (!counts_.empty() && !leave_room(request, sink, params, result, offered)) {
+            return;
+        }
+        bool too_long = false;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (too_long) {
+                // The prompt and the longest reply allowed do not fit the
+                // context together. The reply is seldom that long, and ends
+                // where the context does.
+                params.max_tokens = -1;
+            }
+            if (!run(ChatRequest{request.messages, params, request.effort, request.thinking, request.passing}, sink,
+                     result, too_long, offered)) {
+                break;
+            }
+        }
+    }
+
+    /// For a server that makes room for the longest reply allowed by dropping
+    /// the start of the prompt, its instructions and its tools with it, and
+    /// does not say so (KoboldCpp): asks it how long the prompt is, and allows
+    /// a reply what is left of the context. False, with the result saying so,
+    /// when nothing is. One that will not say is asked as it stands.
+    bool leave_room(const ChatRequest& request, const ChatSink& sink, ModelParams& params, ChatResult& result,
+                    Offered* offered) {
+        constexpr int kSpare = 8;   // for the tokens a server puts around a prompt
+        ModelFacts    facts;
+        Quirks        quirks;
+        {
+            const std::lock_guard<std::mutex> lock(learned_);
+            facts  = facts_;
+            quirks = quirks_;
+        }
+        http::Request count;
+        count.method          = "POST";
+        count.url             = counts_;
+        count.headers         = headers_for(provider_, false);
+        count.timeout_seconds = 60;
+        count.body            = detail::openai_body(model_, request, facts, quirks, provider_.endpoint(),
+                                                    offered != nullptr ? &offered->request : nullptr);
+        const http::Response response = http::send(count, sink.cancel);
+        const json           said     = response.ok() ? json::parse(response.body, nullptr, /*allow_exceptions=*/false)
+                                                      : json();
+        const int asked   = said.is_object() ? int_at(said, "value", 0) : 0;
+        const int context = context_known(facts);
+        if (asked <= 0 || context <= 0) {
+            return true;
+        }
+        const int room = context - asked - kSpare;
+        if (room <= 0) {
+            result.stats.prompt_tokens = asked;
+            result.error = "This model's context is " + std::to_string(context) + " tokens, and the request is "
+                         + std::to_string(asked);
+            if (offered != nullptr) {
+                offered->too_long = asked;
+            }
+            return false;
+        }
+        params.max_tokens = params.max_tokens > 0 ? std::min(params.max_tokens, room) : room;
+        return true;
+    }
+
     bool official_anthropic() const {
         return provider_.kind == "anthropic"
             && provider_.endpoint() == "https://api.anthropic.com";
@@ -1447,7 +1642,7 @@ private:
     }
 
     /// One attempt. True when it should be made again with what was learned.
-    bool run(const ChatRequest& request, const ChatSink& sink, ChatResult& result, bool& too_long) {
+    bool run(const ChatRequest& request, const ChatSink& sink, ChatResult& result, bool& too_long, Offered* offered) {
         const bool anthropic = provider_.kind == "anthropic";
         ModelFacts facts;
         Quirks     quirks;
@@ -1468,7 +1663,8 @@ private:
             outgoing.body = detail::anthropic_body(model_, request, facts, quirks);
         } else {
             outgoing.url  = provider_.endpoint() + "/chat/completions";
-            outgoing.body = detail::openai_body(model_, request, facts, quirks, provider_.endpoint());
+            outgoing.body = detail::openai_body(model_, request, facts, quirks, provider_.endpoint(),
+                                                offered != nullptr ? &offered->request : nullptr);
         }
 
         http::Stream stream;
@@ -1483,6 +1679,7 @@ private:
         Clock::time_point       first_piece{};
         bool        any_piece    = false;
         bool        any_thought  = false;   // whether what it thought was shown
+        bool        any_text     = false;   // whether its answer has begun
         bool        framed       = false;   // whether anything came as a stream's event
         bool        canceled     = false;
         int         input_tokens = -1;
@@ -1491,6 +1688,8 @@ private:
         int         cache_read   = 0;
         int         cache_write  = 0;
         std::size_t answer_bytes = 0;
+        std::size_t call_bytes   = 0;       // of the calls it made, and in how many pieces they came
+        int         call_pieces  = 0;
         std::string stop;
         std::string stop_detail;
         std::string refusal;       // the model's own words declining
@@ -1510,18 +1709,48 @@ private:
             if (event.begun) {
                 piece();   // the clock for the reply starts with its first block, shown or not
             }
+            // A model told not to think is made to by a block with nothing in
+            // it, and Transformers hands over the blank lines.
             if (!event.reasoning.empty()) {
                 piece();
-                any_thought = true;
-                if (sink.on_reasoning) {
+                any_thought = any_thought || !trimmed(event.reasoning).empty();
+                if (sink.on_reasoning && any_thought) {
                     sink.on_reasoning(event.reasoning);
                 }
             }
             if (!event.text.empty()) {
                 piece();
                 answer_bytes += event.text.size();
-                if (sink.on_text) {
-                    sink.on_text(event.text);
+                // Some hand over the blank lines between the thinking and the
+                // answer as the start of the answer.
+                std::string_view text = event.text;
+                if (!any_text) {
+                    text.remove_prefix(std::min(text.find_first_not_of(" \t\r\n"), text.size()));
+                    any_text = !text.empty();
+                }
+                if (sink.on_text && !text.empty()) {
+                    sink.on_text(text);
+                }
+            }
+            for (const detail::CallPiece& more : event.calls) {
+                if (offered == nullptr || more.index < 0 || more.index > 63) {
+                    continue;
+                }
+                piece();
+                if (static_cast<std::size_t>(more.index) >= offered->calls.size()) {
+                    offered->calls.resize(static_cast<std::size_t>(more.index) + 1);
+                }
+                ToolCall& call = offered->calls[static_cast<std::size_t>(more.index)];
+                // Some say whose it is again with every piece.
+                const bool named = call.name.empty() && !more.name.empty();
+                call.id   = more.id.empty() ? call.id : more.id;
+                call.name = named ? more.name : call.name;
+                call.arguments += more.arguments;
+                call_bytes += more.name.size() + more.arguments.size();
+                ++call_pieces;
+                if (offered->sink.on_delta) {
+                    offered->sink.on_delta(OpenChatDelta{
+                        {}, {}, more.index, ToolCall{call.id, named ? more.name : std::string(), more.arguments}});
                 }
             }
             if (!event.declined.empty() || !event.takes_over.empty()) {
@@ -1577,19 +1806,29 @@ private:
         };
         GenerationStats& stats = result.stats;
         const double     whole = ms(started, ended);
+        // A call that came whole was written before it was seen, as thinking
+        // that is only counted was.
+        const int unseen = call_pieces > 0 && call_bytes / static_cast<std::size_t>(call_pieces) > 64
+                               ? static_cast<int>(call_bytes / 4)
+                               : 0;
         const double     wrote = detail::writing_ms(whole, any_piece ? ms(first_piece, ended) : 0.0, output_tokens,
-                                                    any_thought ? 0 : thought);
+                                                    (any_thought ? 0 : thought) + unseen);
         stats.prompt_ms     += whole - wrote;
         stats.output_ms     += wrote;
-        stats.prompt_tokens  = input_tokens >= 0 ? input_tokens
-                                                 : detail::estimate_tokens(request.messages);
+        const int guess      = offered != nullptr ? detail::estimate_offered(offered->request)
+                                                  : detail::estimate_tokens(request.messages);
+        stats.prompt_tokens  = input_tokens >= 0 ? input_tokens : guess;
+        // One that counts only what it had not read before is no measure.
+        if (const double counted = static_cast<double>(input_tokens) / guess; serial_ && counted > 0.5 && counted < 2.0) {
+            const std::lock_guard<std::mutex> lock(learned_);
+            counted_ = counted;
+        }
         // A provider that would not say gets the same rough arithmetic the
         // prompt did, the other way up: four bytes a token for prose.
-        stats.output_tokens += output_tokens >= 0 ? output_tokens
-                                                  : static_cast<int>(answer_bytes / 4);
-        count(response, input_tokens >= 0 ? input_tokens : stats.prompt_tokens, cache_read, cache_write,
-              output_tokens >= 0 ? output_tokens : static_cast<int>(answer_bytes / 4), any_piece, facts,
-              attempts);
+        const int written    = output_tokens >= 0 ? output_tokens : static_cast<int>((answer_bytes + call_bytes) / 4);
+        stats.output_tokens += written;
+        count(response, input_tokens >= 0 ? input_tokens : stats.prompt_tokens, cache_read, cache_write, written,
+              any_piece, facts, attempts);
 
         if (canceled || response.error == "stopped") {
             stats.canceled = true;
@@ -1598,6 +1837,17 @@ private:
         if (response.status == 0 && !response.error.empty()) {
             result.error = provider_.label() + " could not be reached: " + response.error;
             return false;
+        }
+        // mistral.rs calls a reply that came to the end of the context an
+        // error, one token over it. It is the end of the reply, whether or not
+        // any of it was shown: a call is not until it is whole.
+        if (serial_ && response.status < 400 && detail::over_context(stream_error)
+            && (any_piece || detail::largest_number(stream_error) == context_known(facts) + 1)) {
+            stream_error.clear();
+            stop = "length";
+            if (output_tokens < 0) {
+                stats.output_tokens += std::max(0, context_known(facts) - stats.prompt_tokens - written);
+            }
         }
         if (response.status >= 400 || !stream_error.empty()) {
             const std::string said = !stream_error.empty() ? stream_error
@@ -1616,6 +1866,24 @@ private:
                 if (detail::adapt(quirks_, provider_.kind, said)) {
                     return true;
                 }
+            }
+            if (offered != nullptr && !any_piece && detail::over_context(said)) {
+                // Longer than the context holds, which it would be in words
+                // too. Whoever asked lets go of the oldest of it.
+                const int length  = detail::largest_number(said);
+                offered->too_long = length > context_known(facts) ? length : std::max(1, stats.prompt_tokens);
+            } else if (offered != nullptr && !any_piece) {
+                // Whatever it was about, there is another way to ask: in
+                // words, with a line to write for each thing it can do. One
+                // that says it is the tools is asked that way from here on.
+                const std::lock_guard<std::mutex> lock(learned_);
+                const std::string                 about = format::to_lower(said);
+                if (!offered->request.must_call.empty() && !quirks_.no_named_tool) {
+                    quirks_.no_named_tool = true;
+                    return true;
+                }
+                quirks_.no_tools = quirks_.no_tools || contains(about, "tool") || contains(about, "template");
+                offered->refused = true;
             }
             result.error = describe_failure(provider_, response.status, said);
             return false;
@@ -1731,14 +1999,17 @@ private:
     Flight&        flight_;
     spend::Ledger* ledger_ = nullptr;   ///< null for a server on this machine
 
-    mutable std::mutex learned_;   ///< guards the four below
+    mutable std::mutex learned_;   ///< guards the five below
     ModelFacts         facts_;
     bool               facts_known_ = false;
     std::chrono::steady_clock::time_point asked_at_{};   ///< when the listing was last asked for
     Quirks             quirks_;
+    double             counted_ = 1.0;   ///< the last prompt's real length over what we took it for
 
-    bool       serial_ = false;   ///< one request at a time; see the class comment
-    std::mutex turn_;
+    bool        serial_ = false;   ///< one request at a time; see the class comment
+    bool        tools_  = false;   ///< see speaks_tools
+    std::string counts_;           ///< see leave_room; empty for one that refuses what does not fit
+    std::mutex  turn_;
 };
 
 /// The parts of a provider that decide whether what was learned still holds.
@@ -1838,6 +2109,7 @@ ChatModel* Hub::local_server(const LocalServer& server) {
     // What its template takes, which the server renders: read without the
     // lock, since a template is rendered a dozen times to find out.
     const reasoning::Profile takes = reasoning::of_local_model(server.model, /*shut_here=*/false);
+    const bool               tools = server.tools && crucible::detail::speaks_tools(runner::chat_template(server.model));
     const std::lock_guard<std::mutex> lock(impl_->mutex);
     auto found = impl_->clients.find(key);
     if (found == impl_->clients.end()) {
@@ -1855,9 +2127,15 @@ ChatModel* Hub::local_server(const LocalServer& server) {
         quirks.local_sampling    = !server.plain_sampling;
         quirks.effort_switches   = server.off_is_none;
         quirks.same_lots         = server.same_lots;
+        // Beside the API's own addresses rather than among them.
+        std::string root = server.base_url;
+        if (const std::string_view api = "/v1"; root.size() > api.size() && root.ends_with(api)) {
+            root.resize(root.size() - api.size());
+        }
         found = impl_->clients
                     .emplace(key, std::make_unique<Client>(provider, server.model_name, impl_->flight,
-                                                           facts, quirks, true))
+                                                           facts, quirks, true, tools,
+                                                           server.counts.empty() ? std::string() : root + server.counts))
                     .first;
     }
     return found->second.get();

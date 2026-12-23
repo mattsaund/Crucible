@@ -409,8 +409,12 @@ bool command_mlx(const Launch& launch, Command& out, std::string&) {
 }
 
 bool command_smallm(const Launch& launch, Command& out, std::string&) {
+    // A prompt that does not fit is refused, and Crucible lets go of the
+    // oldest of the conversation. Left to itself it drops the middle, from
+    // three quarters of the context on, and says nothing.
     out.argv = {launch.program.string(), "serve", launch.model.string(), "--host", "127.0.0.1",
-                "--port", std::to_string(launch.port), "--ctx", std::to_string(launch.context), "--parallel", "1"};
+                "--port", std::to_string(launch.port), "--ctx", std::to_string(launch.context), "--parallel", "1",
+                "--overflow", "stop"};
     out.ready = "/health";
     if (launch.cards.empty()) {
         out.argv.insert(out.argv.end(), {"--device", "cpu"});
@@ -562,6 +566,11 @@ bool command_vllm(const Launch& launch, Command& out, std::string&) {
                 "--served-model-name", out.model, "--host", "127.0.0.1", "--port", std::to_string(launch.port),
                 "--max-model-len", std::to_string(launch.context), "--max-num-seqs", "1",
                 "--gpu-memory-utilization", figure(detail::share_of_card(launch))};
+    const std::string_view reader = detail::call_reader(chat_template(launch.model)).vllm;
+    out.tools                     = launch.tools && !reader.empty();
+    if (out.tools) {
+        out.argv.insert(out.argv.end(), {"--enable-auto-tool-choice", "--tool-call-parser", std::string(reader)});
+    }
     out.env = {"VLLM_NO_USAGE_STATS=1", "VLLM_RPC_BASE_PATH=" + short_folder()};
     in_environment(launch, out);
     show_cards(launch, out);
@@ -578,6 +587,10 @@ bool command_sglang(const Launch& launch, Command& out, std::string&) {
                 // A minute at every start, and four for a quantized model, to
                 // read long prompts of many people at once a little faster.
                 "--disable-prefill-cuda-graph"};
+    out.tools = launch.tools;
+    if (out.tools) {
+        out.argv.insert(out.argv.end(), {"--tool-call-parser", std::string(detail::call_reader(chat_template(launch.model)).sglang)});
+    }
     // So does a kernel for DeepSeek's largest, to be so much as looked at.
     out.env = {"SGLANG_ENABLE_JIT_DEEPGEMM=0"};
     if (const std::string gxx = machine_here().gxx; !gxx.empty()) {
@@ -593,6 +606,11 @@ bool command_lmdeploy(const Launch& launch, Command& out, std::string&) {
                 "--model-name", out.model, "--server-name", "127.0.0.1", "--server-port", std::to_string(launch.port),
                 "--backend", "pytorch", "--session-len", std::to_string(launch.context), "--max-batch-size", "1",
                 "--cache-max-entry-count", figure(detail::share_of_rest(launch))};
+    const std::string_view reader = detail::call_reader(chat_template(launch.model)).lmdeploy;
+    out.tools                     = launch.tools && !reader.empty();
+    if (out.tools) {
+        out.argv.insert(out.argv.end(), {"--tool-call-parser", std::string(reader)});
+    }
     in_environment(launch, out);
     show_cards(launch, out);
     return true;
@@ -807,6 +825,7 @@ std::vector<Runner> make_catalog() {
         };
         r.repository = "LostRuins/koboldcpp", r.pick = pick_koboldcpp, r.program = "koboldcpp-launcher";
         r.settle = settle_koboldcpp, r.command = command_koboldcpp, r.wants_limit = true, r.divides = true;
+        r.counts = "/api/extra/tokencount";
         r.slow_first = true;
     }
     {
@@ -1012,6 +1031,40 @@ double share_of_rest(const Launch& launch) {
     // A tenth over it, and half a gigabyte: it is dealt out in blocks.
     const double wanted = context * 1.1 + 5.0e8;
     return rest <= 0 ? 0.8 : std::clamp(wanted / rest, 0.03, 0.8);
+}
+
+CallReader call_reader(std::string_view chat_template) {
+    struct Way {
+        std::vector<std::string_view> marks;   ///< each of them in the template
+        CallReader                    reader;
+    };
+    // The first that fits: what comes first here has the marks of what comes
+    // later in it as well.
+    static const std::vector<Way> ways{
+        {{"<function="}, {"qwen3_coder", "qwen3coder"}},   // Qwen 3 Coder, and Qwen from 3.5 on
+        {{"<arg_key>"}, {"glm47", "glm47"}},
+        {{"<|tool_call>"}, {"gemma4", ""}},
+        {{"<|tool_call_start|>"}, {"lfm2", ""}},
+        {{"<minimax:tool_call>"}, {"minimax_m2", ""}},
+        {{"<|tool_calls_section_begin|>"}, {"kimi_k2", "kimi_k2"}},
+        {{"[TOOL_CALLS]"}, {"mistral", ""}},
+        {{"<|channel|>", "functions."}, {"openai", ""}},   // gpt-oss
+        {{"<tool_call>", "\"name\": ", "\"arguments\": "}, {"hermes", "qwen3", "qwen"}},
+        {{"<|start_header_id|>", "\"parameters\": "}, {"llama3_json", "llama3", "llama3"}},
+    };
+    for (const Way& way : ways) {
+        if (std::all_of(way.marks.begin(), way.marks.end(), [chat_template](std::string_view mark) {
+                return chat_template.find(mark) != std::string_view::npos;
+            })) {
+            return way.reader;
+        }
+    }
+    return {};
+}
+
+bool knows_no_reader(std::string_view error) {
+    const std::string said = format::to_lower(error);
+    return said.find("tool") != std::string::npos && said.find("parser") != std::string::npos;
 }
 
 std::string smallm_devices(const std::string& printed, const std::vector<Card>& cards) {

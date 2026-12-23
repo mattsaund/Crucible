@@ -15,9 +15,10 @@
 //
 // A model on this machine answers in OpenAI's own shape -- tools, calls and
 // their results, a schema for the answer, pictures -- through its own chat
-// template (see LoadedModel::open_chat). A provider's model and one on
-// another runtime are asked as the chat asks them: text and pictures. A GGUF
-// with another runtime chosen for it is still llama.cpp's for the rest.
+// template (see LoadedModel::open_chat). One on another runtime takes tools
+// too, where the runtime reads its calls, and is otherwise asked as the chat
+// asks it, as a provider's is: text and pictures. A GGUF with another runtime
+// chosen for it is still llama.cpp's for the rest.
 //
 // The chat goes on all the while. A request waits for whoever has the model,
 // and says what it waits for; nothing the app is doing waits on a request
@@ -56,6 +57,11 @@ bool has_tool_turns(const nlohmann::json& chat) {
 /// call, the calls and results of a conversation, an answer held to a schema.
 bool wants_template(const serve::Ask& ask) {
     return (!ask.tools.is_null() && ask.tool_choice != "none") || has_tool_turns(ask.chat) || !ask.schema.empty();
+}
+
+bool has_pictures(const serve::Ask& ask) {
+    return std::any_of(ask.messages.begin(), ask.messages.end(),
+                       [](const ChatMessage& message) { return !message.images.empty(); });
 }
 
 }  // namespace
@@ -301,10 +307,17 @@ serve::Answer Engine::serve_request(const serve::Ask& ask, const serve::Sink& si
     // request comes is a wait for the model, not a swap.
     ExpertId    holder;
     ModelParams params = served_params(config, &holder);
-    if ((ask.raw || wants_template(ask)) && runner::format_of(params.path) == runner::Format::Gguf) {
+    const bool  gguf   = runner::format_of(params.path) == runner::Format::Gguf;
+    if (gguf && (ask.raw || !ask.schema.empty() || (wants_template(ask) && has_pictures(ask)))) {
         params.runtime = runner::kLlama;   // the one here that can, whichever runs the rest
     }
     HeldModel held = hold_served(params, holder, sink, cancel, out);
+    if (gguf && held.model != nullptr && wants_template(ask) && !held.model->speaks_tools()
+        && dynamic_cast<LoadedModel*>(held.model) == nullptr) {
+        held           = {};   // it reads no calls of this model's, and llama.cpp may
+        params.runtime = runner::kLlama;
+        held           = hold_served(params, holder, sink, cancel, out);
+    }
     if (held.model == nullptr) {
         return out;
     }
@@ -393,9 +406,8 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
                    + std::to_string(asked);
         return out;
     };
-    const bool pictures = std::any_of(ask.messages.begin(), ask.messages.end(),
-                                      [](const ChatMessage& message) { return !message.images.empty(); });
-    const bool templated = wants_template(ask);
+    const bool      pictures  = has_pictures(ask);
+    const bool      templated = wants_template(ask);
     GenerationStats stats;
     bool            answered = false;   ///< by the model's own template
 
@@ -414,10 +426,11 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         sink.waiting("");
         stats    = local->generate(ask.prompt, params, [&sink](std::string_view text) { sink.answer(text); }, cancel);
         answered = true;
-    } else if (local != nullptr) {
+    } else if (local != nullptr || (templated && ask.schema.empty() && !pictures && model.speaks_tools())) {
         // OpenAI's shape, through the model's own template: the tools and the
         // calls in it written as the model was trained to read them, and the
-        // answer read back into its reasoning, its content and its calls.
+        // answer read back into its reasoning, its content and its calls. By
+        // the runtime that has it, for a model on another.
         OpenChat chat;
         chat.messages = ask.chat;
         for (const ChatMessage& message : ask.messages) {
@@ -444,7 +457,7 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
                 sink.call(serve::CallPiece{delta.call, delta.tool.id, delta.tool.name, delta.tool.arguments});
             }
         };
-        const OpenChatResult result = local->open_chat(chat, open);
+        const OpenChatResult result = model.open_chat(chat, open);
         if (result.too_long > 0) {
             return too_long(result.too_long);
         }
@@ -466,11 +479,15 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         // an answer to a question it never saw is no answer.
         if (templated) {
             out.status = 400;
-            const bool tools = (!ask.tools.is_null() && ask.tool_choice != "none") || has_tool_turns(ask.chat);
-            out.error        = std::string(tools ? "Tools need" : "A JSON response_format needs")
-                      + " a GGUF model on this machine, and this server's is "
-                      + (params.remote() ? "a provider's"
-                                         : std::string(runner::format_name(runner::format_of(params.path))));
+            const bool        tools  = (!ask.tools.is_null() && ask.tool_choice != "none") || has_tool_turns(ask.chat);
+            const std::string format = std::string(runner::format_name(runner::format_of(params.path)));
+            if (tools && !params.remote() && !pictures && ask.schema.empty()) {
+                const runner::Runner* const runner = runner_of(params);
+                out.error = "This model takes no tools on " + (runner != nullptr ? std::string(runner->name) : format);
+            } else {
+                out.error = std::string(tools ? "Tools need" : "A JSON response_format needs")
+                          + " a GGUF model on this machine, and this server's is " + (params.remote() ? "a provider's" : format);
+            }
             return out;
         }
         if (pictures && !model.sees_images()) {

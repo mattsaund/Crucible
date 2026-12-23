@@ -650,7 +650,53 @@ bool template_can(const common_chat_templates* templates, const char* what) {
     return caps.contains(what) && caps.at(what).is_boolean() && caps.at(what).get<bool>();
 }
 
+/// Whether a chat template writes a tool, and a call made to one, into what it
+/// makes of a conversation that has both.
+bool writes_tools(const common_chat_templates* templates) {
+    common_chat_msg ask;
+    ask.role    = "user";
+    ask.content = "Hello";
+    common_chat_msg call;
+    call.role = "assistant";
+    call.tool_calls.push_back({"the_call", R"({"path":"a.txt"})", "call00001"});
+    common_chat_templates_inputs inputs;
+    inputs.messages = {ask, call, ask};
+    inputs.tools.push_back({"the_tool", "What it does",
+                            R"({"type":"object","properties":{"path":{"type":"string","description":"A file"}},"required":["path"]})"});
+    const std::string written = common_chat_templates_apply(templates, inputs).prompt.str();
+    return written.find("the_tool") != std::string::npos && written.find("the_call") != std::string::npos;
+}
+
 }  // namespace
+
+bool detail::speaks_tools(const std::string& source) {
+    if (source.empty()) {
+        return false;   // llama.cpp takes no text to mean the model's own, and there is no model here
+    }
+    try {
+        const common_chat_templates_ptr templates = common_chat_templates_init(nullptr, source, "", "");
+        if (templates == nullptr) {
+            return false;
+        }
+        if (template_can(templates.get(), "supports_tools") && template_can(templates.get(), "supports_tool_calls")) {
+            return true;
+        }
+        // llama.cpp finds that out with messages that are strings. A template
+        // that reads a message as a list of parts and nothing else, as those
+        // in LiteRT's files do, fails there whatever it writes.
+        return template_can(templates.get(), "supports_typed_content")
+            && !template_can(templates.get(), "supports_string_content") && writes_tools(templates.get());
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+OpenChatResult ChatModel::open_chat(const OpenChat&, const OpenChatSink&) {
+    OpenChatResult result;
+    result.refused = true;
+    result.error   = "This model takes no tools";
+    return result;
+}
 
 bool LoadedModel::speaks_tools() {
     const std::lock_guard<std::recursive_mutex> lock(use_);

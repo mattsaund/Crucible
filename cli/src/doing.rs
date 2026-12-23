@@ -126,6 +126,21 @@ pub fn loading(state: &State) -> Option<(String, Option<f64>)> {
     Some(("Delegator".to_string(), (share >= 0.0).then_some(share)))
 }
 
+/// A load, as the line over the box says it: how far along it is and whose, or
+/// what is going on where nothing says how far. A runtime that builds itself
+/// for this card on its first start takes a minute or two, and says so.
+pub fn load_line(state: &State) -> Option<(String, String)> {
+    let (name, share) = loading(state)?;
+    if let Some(share) = share {
+        return Some((format!("Loading {}", chrome::percent(share)), name));
+    }
+    if state.mood == "loading" && !state.status.is_empty() {
+        let (what, more) = state.status.split_once(", ").unwrap_or((&state.status, ""));
+        return Some((text::capitalized(what), more.to_string()));
+    }
+    Some(("Loading".to_string(), name))
+}
+
 /// Who has the turn still arriving: the delegator while it chooses, then the
 /// expert it chose. Read from the state rather than the turn, since an expert
 /// can hand the turn to another partway through.
@@ -337,5 +352,23 @@ mod tests {
         assert_eq!(loading(&state(json!({"delegator_progress": 0.5}))), Some(("Delegator".to_string(), Some(0.5))));
         assert_eq!(loading(&state(json!({"delegator_progress": -1}))), Some(("Delegator".to_string(), None)));
         assert_eq!(loading(&state(json!({"experts": []}))), None);
+    }
+
+    #[test]
+    fn a_load_nothing_measures_says_what_is_going_on() {
+        let line = |mood: &str, status: &str, p: f64| {
+            load_line(&state(json!({"mood": mood, "status": status,
+                "experts": [{"id": "a", "name": "Programming", "phase": "loading", "progress": p}]})))
+        };
+        let is = |lead: &str, said: &str| Some((lead.to_string(), said.to_string()));
+        assert_eq!(line("loading", "swapping in Programming", 0.42), is("Loading 42% ", "Programming"));
+        assert_eq!(
+            line("loading", "setting up vLLM for this card, a minute or two", -1.0),
+            is("Setting up vLLM for this card", "a minute or two")
+        );
+        assert_eq!(line("loading", "starting Qwen3-0.6B on vLLM", -1.0), is("Starting Qwen3-0.6B on vLLM", ""));
+        assert_eq!(line("loading", "", -1.0), is("Loading", "Programming"));
+        assert_eq!(line("thinking", "ready", -1.0), is("Loading", "Programming"));
+        assert_eq!(load_line(&state(json!({"experts": []}))), None);
     }
 }

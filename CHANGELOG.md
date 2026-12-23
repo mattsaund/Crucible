@@ -123,6 +123,14 @@ choose from, and the terminal brought up to the app.
 - **An answer that breaks off says so.** When a provider's connection dropped in
   the middle, half an answer passed for a whole one. The reply keeps what came
   and says why there is no more.
+- **An answer that runs out of room says which setting to raise.** One that came
+  to the end of its longest reply, or of the context, stopped in the middle with
+  nothing said. One that only thought was sent to the longest reply when it was
+  the context that was full.
+- **A long chat goes on when its context is small.** What an expert's tools take
+  was left out of the count, and a chat could come to where every prompt was
+  refused. Now what was said first makes room, and does so for the work under
+  way as well.
 - **A file made on Windows keeps its line ends** when an expert writes it again,
   as it did when an expert edited it.
 - **What fits a card is asked of llama.cpp.** Where a model's file leaves open
@@ -170,6 +178,10 @@ choose from, and the terminal brought up to the app.
   mistral.rs, Transformers, vLLM, SGLang or LMDeploy, and an EXL3 model on
   ExLlamaV3, with nothing to convert first. Google's LiteRT files run on
   LiteRT-LM, and Intel's OpenVINO models on Intel graphics or any processor.
+- **Experts call their tools the way their model was trained to on every
+  runtime**, MLX too, as they did on llama.cpp. So do programs that ask
+  Crucible's API server. A model or a runtime that has no way of its own is told
+  what to write instead.
 - **The Models tab finds Safetensors, EXL3, LiteRT and OpenVINO models**, beside
   GGUF and MLX. A model's smaller versions, like FP8, AWQ and GPTQ, are
   repositories of their own on Hugging Face and are listed with it here. So is

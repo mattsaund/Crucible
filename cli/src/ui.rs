@@ -121,9 +121,8 @@ fn working(app: &App, cols: usize) -> Line<'static> {
     let stop = if state.busy && app.feed.scroll == 0 { "esc to stop" } else { "" };
     // Shown whatever else is going on: picking an expert loads it with no
     // prompt running, and that is a load to watch like any other.
-    if let Some((name, share)) = doing::loading(state) {
-        let lead = share.map_or("Loading".to_string(), |v| format!("Loading {}", chrome::percent(v)));
-        return doing::indicator(ms, &lead, &name, stop, cols);
+    if let Some((lead, said)) = doing::load_line(state) {
+        return doing::indicator(ms, &lead, &said, stop, cols);
     }
     if state.busy {
         let seconds = app.began.map_or(0, |t| t.elapsed().as_secs());

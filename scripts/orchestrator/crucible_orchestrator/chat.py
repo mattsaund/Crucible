@@ -144,6 +144,10 @@ HISTORY_TURNS = 12
 # context that is full.
 PROMPT_SHARE = 0.75
 
+# How near the context's end, in tokens, a reply that was cut off ended for the
+# context to be what cut it. The runtimes keep a few tokens back.
+FULL_WITHIN = 16
+
 # How long the status line's account of a tool may be, in bytes, before it is
 # cut and ends in an ellipsis.
 DOING_BYTES = 64
@@ -602,7 +606,7 @@ def dropped_note(dropped):
 NO_WORDS = "stopped without answering"
 
 
-def unanswered(shown, parsed, hit_limit, spent=True):
+def unanswered(shown, parsed, ran_out, spent=True):
     """Why a turn that ended has no answer to show, or "" when it has one.
 
     Three ways to get here, and they want different things said. A reasoning
@@ -613,7 +617,8 @@ def unanswered(shown, parsed, hit_limit, spent=True):
     turn had was spent asking for one more action. A raw "WRITE: src/main.cpp"
     or "SEARCH: ..." is the one thing that must never be shown as an answer --
     it reads as the expert having said something. Naming the wrong reason
-    sends the reader to the wrong setting.
+    sends the reader to the wrong setting. `ran_out` is the one the last round
+    came to the end of, if it did.
     """
     call = parsed.get("call")
     asked_to_act = bool(call) and call.get("kind") in PROJECT_VERBS
@@ -629,9 +634,9 @@ def unanswered(shown, parsed, hit_limit, spent=True):
                 '"Actions per prompt" in Settings, Tools')
     if asked_to_search:
         return 'kept searching instead of answering. Raise "Searches per prompt" in Settings, Tools'
-    if hit_limit:
-        return ('thought until "Longest reply" ran out. Raise it in Settings, Generation, or '
-                'lower the effort')
+    if ran_out:
+        return ('thought until %s ran out. Raise it in Settings, Generation, or '
+                'lower the effort' % ran_out)
     return NO_WORDS
 
 
@@ -667,6 +672,8 @@ class Turn:
         self.out = []          # experts who could not be had for this prompt, and are not tried again
         self.came_from = None  # who had the prompt before the seated expert took it over
         self.size = 0          # the seated expert's context, in tokens
+        self.used = 0          # how much of it the chat takes as this prompt opens
+        self.older = 0         # how many messages from before this prompt are in that
         self.before_call = None   # what this round said before a call it spelled out
         # A note for the next round alone, put after the instructions: who is
         # taking over, or that a reply was stopped for repeating itself.
@@ -827,20 +834,37 @@ class Turn:
         # Does it still fit? Asked once the expert is seated, because only the
         # expert can answer it: the context is the one it was loaded with and
         # the count is its own tokenizer's.
-        size = int(opened.get("size") or 0)
-        self.size = size
-        used = int(opened.get("used") or 0)
-        budget = int(size * PROMPT_SHARE)
-        policy = params.get("overflow", "")
-        if policy == "stop" and used > budget:
+        self.size = int(opened.get("size") or 0)
+        self.used = int(opened.get("used") or 0)
+        self.older = int(opened.get("older") or 0)
+        budget = int(self.size * PROMPT_SHARE)
+        if params.get("overflow", "") == "stop" and self.older and self.used > budget:
             # Refused rather than shortened. The model cannot tell you what it
             # stopped being able to see, so the program says it instead.
             return ('this conversation no longer fits: %d of %d tokens. Raise "Context" in '
-                    'Settings, Generation, or start a new chat.' % (used, size))
-        dropped = int(self.call("turn.fit", {"policy": policy, "budget": budget}).get("dropped") or 0)
+                    'Settings, Generation, or start a new chat.' % (self.used, self.size))
+        self.fit(budget)
+        return ""
+
+    def fit(self, budget):
+        """Drop what the chat said before this prompt until it takes no more
+        than `budget` tokens, and say so. How many messages went."""
+        fitted = self.call("turn.fit", {"policy": self.params.get("overflow", ""), "budget": budget})
+        dropped = int(fitted.get("dropped") or 0)
+        self.used = int(fitted.get("used") or 0)
+        self.older -= dropped
         if dropped > 0:
             self.show(actions=[{"summary": dropped_note(dropped)}])
-        return ""
+        return dropped
+
+    def let_go(self, length, share):
+        """Make room under a prompt that came to `length` tokens, down to
+        `share` of the context, with what the chat said before this one. How
+        many messages went: none when there are none, or when the person would
+        rather be told than have them dropped."""
+        if self.size <= 0 or self.older < 2 or self.params.get("overflow", "") == "stop":
+            return 0
+        return self.fit(max(1, self.used - (length - int(self.size * share))))
 
     def could_switch(self, explicit):
         """Whether the next step may go to another expert: never for a prompt
@@ -996,6 +1020,14 @@ class Turn:
         said, had = len(answer.split()), len(before.split())
         return said >= max(had, 1) and (had == 0 or looked_again or wants_words and had < WORDS_FEWEST)
 
+    def cut_by(self, said):
+        """The setting a round came to the end of before its model was done, as
+        Settings, Generation names it, or ""."""
+        if not said.get("hit_limit"):
+            return ""
+        filled = int(said.get("prompt_tokens") or 0) + int(said.get("output_tokens") or 0)
+        return '"Context"' if 0 < self.size <= filled + FULL_WITHIN else '"Longest reply"'
+
     def crowded(self, used):
         """Whether a prompt of `used` tokens is near what the context holds."""
         return self.size > 0 and used > self.size * PROMPT_SHARE * CROWDED
@@ -1084,7 +1116,8 @@ class Turn:
         since_switch = SETTLE   # actions since another expert took over
         touched = set()         # the files this prompt has changed
         failed = ""            # what the last action said when it failed, until it is answered
-        canceled = hit_limit = False
+        canceled = False
+        ran_out = cut = ""      # the setting the last round came to the end of, and the reply on screen
         output_tokens = 0
         shown = ""
         # The round that answers from what the turn found, with no tools
@@ -1108,8 +1141,9 @@ class Turn:
                 shown = earlier   # the check went round, or ran out of actions: the answer stands
                 break
             # What it is shown only grows until the context is nearly full,
-            # and then the older exchanges go together.
-            if self.crowded(used) and window(log)[0] > start:
+            # and then the older exchanges go together: those of the chat
+            # before this prompt first, which the work under way needs least.
+            if self.crowded(used) and not self.let_go(used, PROMPT_SHARE / 2) and window(log)[0] > start:
                 start = window(log)[0]
                 note = running_account(done)
             shown_log = self.for_seat(log[start:])
@@ -1134,6 +1168,8 @@ class Turn:
             if said.get("too_long"):
                 # Longer than the context holds. The older exchanges go, and
                 # with nothing older to let go there is nothing to ask.
+                if self.let_go(int(said["too_long"]), PROMPT_SHARE / 2 if log else PROMPT_SHARE):
+                    continue
                 if window(log)[0] > start:
                     start = window(log)[0]
                     note = running_account(done)
@@ -1192,7 +1228,9 @@ class Turn:
             if notes:
                 self.show(actions=notes)
             canceled = bool(said.get("canceled"))
-            hit_limit = bool(said.get("hit_limit"))
+            ran_out = self.cut_by(said)
+            if not reviewing:
+                cut = ran_out
             output_tokens += int(said.get("output_tokens") or 0)
             shown = said.get("reply", "")
             if canceled:
@@ -1222,7 +1260,7 @@ class Turn:
             # model does it. gpt-oss does when it loses its way in a message's
             # header, and all that came after it is thinking. Asked a couple of
             # times to say or do something.
-            silent = (not answer.strip() and not said.get("calls") and not hit_limit
+            silent = (not answer.strip() and not said.get("calls") and not ran_out
                       and int(said.get("output_tokens") or 0) > 0 and nudges < NUDGES)
             if final or (not workshop and not searching):
                 if silent:
@@ -1273,6 +1311,7 @@ class Turn:
                 shown = earlier
                 if self.says_it_better(answer, kind, checked, looked_again, words and not done):
                     shown = paragraphs(before_check, answer.strip())
+                    cut = ran_out
                 self.show(reply=shown)
                 break
             if reviewing and (query or steps.only_looks(call) or kind in ("logs", "screenshot")):
@@ -1415,7 +1454,7 @@ class Turn:
                 continue
 
             # --- a file cut off -------------------------------------------------
-            if hit_limit and kind in ("write", "edit"):
+            if ran_out and kind in ("write", "edit"):
                 earlier = paragraphs(earlier, self.prose(answer, kind, raw))
                 self.show(reply=earlier)
                 self.said_call(log, answer, raw)
@@ -1532,7 +1571,7 @@ class Turn:
         why = ""
         if answered:
             parsed = (self.core.call("tools.parse", {"answer": shown, "reasoning": ""}) or {}) if shown else {}
-            why = unanswered(shown, parsed, hit_limit, actions >= limit)
+            why = unanswered(shown, parsed, ran_out, actions >= limit)
             if why and not workshop and (parsed.get("call") or {}).get("kind") in PROJECT_VERBS:
                 why = "reached for the project with no folder open. Open one to let it work there"
             if loops > 1 and not shown:
@@ -1548,6 +1587,9 @@ class Turn:
         elif why and over and not shown:
             shown, why = "Done.", ""   # which is all it would say, asked or not
             self.show(reply=shown)
+        elif cut and answered and shown and not why:
+            # It stops in the middle, and nothing else would say why.
+            self.show(actions=[{"summary": "cut short: %s ran out" % cut}])
         # Finished only now, with the reply it will keep: the session is saved
         # as a turn finishes, and a turn finished before its placeholder saved
         # the raw call, which came back on resume.

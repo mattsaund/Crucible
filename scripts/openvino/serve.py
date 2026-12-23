@@ -11,8 +11,10 @@ OpenVINO was installed for (command_openvino in src/runner/catalog.cpp).
 
 The model is loaded first. Then it listens, on this machine alone: GET
 /v1/models answers, and POST /v1/chat/completions does in OpenAI's shape,
-streamed or whole. One reply is written at a time, and one that nobody is
-left to read stops. What a load failed over is the last line of its output.
+streamed or whole, tools and the calls to them included for the models whose
+way of writing one is read here. One reply is written at a time, and one that
+nobody is left to read stops. What a load failed over is the last line of its
+output.
 
 Without --card it runs on the processor. What the last prompts had in common
 is kept read, so the next message of a chat does not read all of it again.
@@ -41,23 +43,34 @@ class Refused(Exception):
 # "<|channel>" and "<channel|>", which is how Gemma does.
 MARK = re.compile(r"<\|[a-z_]+\|?>|<[a-z_]+\|>")
 
+# Around a call to a tool: Qwen's, and Gemma's.
+CALL = re.compile(r"</?tool_call>|<\|tool_call>|<tool_call\|>")
+
 # No mark is longer, so a "<" this far back is only a "<".
 LONGEST_MARK = 24
 
 
 class Voices:
-    """Takes a reply apart into its thinking and its answer, for the models
-    that tell the two apart by marks in the text. It is fed the text as it is
-    written, a mark in pieces too, and gives back what there is to pass on:
-    pairs of "reasoning" or "content" and the words."""
+    """Takes a reply apart into its thinking, its answer and the calls it
+    makes, for the models that tell them apart by marks in the text. It is fed
+    the text as it is written, a mark in pieces too, and gives back what there
+    is to pass on: pairs of "reasoning" or "content" and the words, or of
+    "call" and all of one. `marks` are the ones there are to look for."""
 
-    def __init__(self):
+    def __init__(self, marks=MARK, opened=False):
+        self.marks = marks
         self.held = ""         # what may yet turn out to be a mark
         self.voice = "content"
         self.name = None       # the channel's name, while that is what is being written
+        self.opened = opened   # gpt-oss's prompt ends in the middle of its first header
         self.by_line = False   # Gemma's ends with the line, gpt-oss's with a mark
+        self.to = ""           # the tool gpt-oss is speaking to
+        self.call = None       # a call, while that is what is being written
 
     def _say(self, words, out):
+        if self.call is not None:
+            self.call += words
+            return
         if self.name is not None:
             self.name += words
             if not self.by_line or "\n" not in self.name:
@@ -70,23 +83,44 @@ class Voices:
     def feed(self, words, last=False):
         out = []
         self.held += words
-        while (mark := MARK.search(self.held)) is not None:
+        if self.opened:
+            if len(self.held) < len(" to=") and not last:
+                return out
+            self.name, self.opened = "" if self.held.startswith(" to=") else None, False
+        while (mark := self.marks.search(self.held)) is not None:
             self._say(self.held[:mark.start()], out)
             self.held = self.held[mark.end():]
-            if mark.group() in ("<|start|>", "<|channel|>", "<|channel>"):
+            if mark.group() in ("<tool_call>", "<|tool_call>"):
+                self.call = ""
+            elif self.call is not None:
+                # Its end, by the mark it has for one or by the turn's.
+                out.append(("call", (self.to, self.call)))
+                self.call, self.to = None, ""
+            elif mark.group() in ("<|start|>", "<|channel|>", "<|channel>"):
+                # Whom it speaks to is said ahead of the channel or after it.
+                self._speaks_to()
                 self.name, self.by_line = "", mark.group() == "<|channel>"
             elif mark.group() == "<|message|>":
+                self._speaks_to()
                 self.voice = "content" if (self.name or "").strip().startswith("final") else "reasoning"
                 self.name = None
+                self.call = "" if self.to else None
             elif mark.group() == "<channel|>":
                 self.name, self.voice = None, "content"
             # Any other says that a turn is over, which its end does as well.
+        if last and self.call is not None:
+            out.append(("call", (self.to, self.call + self.held)))   # cut short
+            self.held, self.call = "", None
         at = self.held.rfind("<")
         if last or at < 0 or len(self.held) - at > LONGEST_MARK:
             at = len(self.held)
         self._say(self.held[:at], out)
         self.held = self.held[at:]
         return out
+
+    def _speaks_to(self):
+        to = re.search(r"\bto=(?:functions\.)?([\w.-]+)", self.name or "")
+        self.to = to.group(1) if to else self.to
 
 
 class Plain:
@@ -100,6 +134,52 @@ class Plain:
 def marked(template):
     """Whether a chat template tells thinking and answer apart by marks."""
     return "<|channel|>" in template or "<|channel>" in template
+
+
+def calls_read(template):
+    """Whether calls to tools are written, by a chat template, in one of the
+    ways read_call reads. GLM's are between the same marks as Qwen's, and are
+    not."""
+    return ("<tool_call>" in template and "<arg_key>" not in template
+            or "<|tool_call>" in template or "<|channel|>" in template and "functions." in template)
+
+
+def read_call(to, text, tools=()):
+    """The name and the arguments, as JSON text, of the call a model wrote: as
+    JSON, which Qwen does and gpt-oss does with the name ahead of it, between
+    XML's tags, which Qwen does from 3.5 on, or as Gemma has it. None when it
+    is none of those."""
+    text = text.strip()
+    try:
+        if to:
+            return to, json.dumps(json.loads(text or "{}"), ensure_ascii=False)
+        if by_tags := re.match(r"<function=([\w.-]+)>(.*)", text, re.DOTALL):
+            name, rest = by_tags.groups()
+            kinds = next((((tool.get("function") or {}).get("parameters") or {}).get("properties") or {}
+                          for tool in tools if (tool.get("function") or {}).get("name") == name), {})
+            given = {}
+            # The next tag ends a value too, for one that was left open.
+            for key, value in re.findall(r"<parameter=([\w.-]+)>\n?(.*?)\n?(?=</parameter>|<parameter=|</function>|$)",
+                                         rest, re.DOTALL):
+                if (kinds.get(key) or {}).get("type", "string") != "string":
+                    try:
+                        value = json.loads(value)
+                    except ValueError:
+                        pass   # words after all
+                given[key] = value
+            return name, json.dumps(given, ensure_ascii=False)
+        if by_name := re.match(r"call:([\w.-]+)(\{.*\})", text, re.DOTALL):
+            name, rest = by_name.groups()
+            # What is between its quotes is as it was written, and a key has none.
+            parts = rest.split('<|"|>')
+            said = "".join(json.dumps(part, ensure_ascii=False) if i % 2 else
+                           re.sub(r"([{,]\s*)([\w.-]+)\s*:", r'\1"\2":', part) for i, part in enumerate(parts))
+            return name, json.dumps(json.loads(said), ensure_ascii=False)
+        call = json.loads(text)
+        given = call.get("arguments", call.get("parameters", {}))
+        return str(call["name"]), given if isinstance(given, str) else json.dumps(given, ensure_ascii=False)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 # --- the model ------------------------------------------------------------------
@@ -130,6 +210,23 @@ def reason(error):
     return said or type(error).__name__
 
 
+def offered(body):
+    """The tools a request lets the model call."""
+    return (body.get("tools") or []) if body.get("tool_choice") != "none" else []
+
+
+def as_written(call):
+    """A call out of the conversation, with its arguments as the object they
+    are, which is what templates write out."""
+    function = dict(call.get("function") or {})
+    if isinstance(function.get("arguments"), str):
+        try:
+            function["arguments"] = json.loads(function["arguments"] or "{}")
+        except ValueError:
+            pass
+    return {"id": call.get("id") or "call_1", "type": "function", "function": function}
+
+
 class Model:
     def __init__(self, folder, context, card="", cache=""):
         # OpenVINO tells Google Analytics each time it is imported, through a
@@ -157,6 +254,7 @@ class Model:
         self.pipeline = (genai.VLMPipeline if self.sees else genai.LLMPipeline)(folder, device, **options)
         self.tokenizer = self.pipeline.get_tokenizer()
         self.marked = marked(self.tokenizer.chat_template or "")
+        self.calls = calls_read(self.tokenizer.chat_template or "")
 
     def prompt(self, body):
         """The conversation as the model's own template writes it."""
@@ -167,14 +265,22 @@ class Model:
                 if any(part.get("type") != "text" for part in content):
                     raise Refused("OpenVINO is given text only here")
                 content = "\n".join(part.get("text", "") for part in content)
-            messages.append({"role": message.get("role", "user"), "content": content})
+            entry = {"role": message.get("role", "user"), "content": content}
+            if message.get("tool_calls"):
+                entry["tool_calls"] = [as_written(call) for call in message["tool_calls"]]
+            entry.update({key: message[key] for key in ("tool_call_id", "name") if message.get(key)})
+            messages.append(entry)
         if not messages:
             raise Refused("There are no messages to answer")
         more = dict(body.get("chat_template_kwargs") or {})
         if body.get("reasoning_effort"):
             more.setdefault("reasoning_effort", body["reasoning_effort"])
+        tools = offered(body)
+        if tools and not self.calls:
+            raise Refused("How this model calls its tools is not something read here")
         try:
-            return self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, extra_context=more)
+            return self.tokenizer.apply_chat_template(messages, add_generation_prompt=True, tools=tools or None,
+                                                      extra_context=more)
         except RuntimeError as error:
             raise Refused(f"The model's template refused: {reason(error)}") from error
 
@@ -206,35 +312,55 @@ class Model:
 
     def reply(self, body, say):
         """Writes the reply, handing `say` each piece and the voice it is in.
-        `say` is False once nobody listens. The end is why it ended and how
-        much was read and written."""
+        `say` is False once nobody listens. A call is said whole, as its name
+        and its arguments. The end is why it ended and how much was read and
+        written."""
         text = self.prompt(body)
         tokens = self.tokenizer.encode(text, add_special_tokens=False)
         read = int(tokens.input_ids.shape[1])
         # A block or so is worked in beside what is read and written.
         room = self.context - read
         if room < 1:
-            raise Refused(f"The prompt is {read} tokens long, and the context holds {self.context}")
-        voices = Voices() if self.marked else Plain()
+            raise Refused(f"The prompt is {read} tokens long, and the context length is {self.context}")
+        tools = offered(body)
+        marks = [mark for mark, wanted in ((MARK, self.marked), (CALL, tools)) if wanted]
+        voices = Voices(re.compile("|".join(mark.pattern for mark in marks)),
+                        text.endswith("<|start|>assistant")) if marks else Plain()
         status = self.genai.StreamingStatus
+        one_call = body.get("parallel_tool_calls") is False
+        made = 0
+
+        def pass_on(piece, last=False):
+            nonlocal made
+            heard = True
+            for voice, words in voices.feed(piece, last):
+                if one_call and made:
+                    break
+                if voice == "call":
+                    call = read_call(*words, tools)
+                    # One that cannot be read is what it said, like any other words.
+                    voice, words = ("call", call) if call else ("content", words[1])
+                    made += voice == "call"
+                heard = say(voice, words) and heard
+            return heard
 
         def on(piece):
             # Called from its own thread, which an exception would end.
             try:
-                heard = all(say(voice, words) for voice, words in voices.feed(piece))
+                heard = pass_on(piece)
             except Exception:  # noqa: BLE001 - whoever listened is gone, in whichever way
                 heard = False
-            return status.RUNNING if heard else status.CANCEL
+            # Asked for one call at a time, there is nothing to wait for after one.
+            return status.CANCEL if not heard else status.STOP if one_call and made else status.RUNNING
 
         streamer = self.genai.TextStreamer(self.tokenizer, on, {"skip_special_tokens": not self.marked})
         # With pictures it takes the prompt as text and nothing else.
         done = self.pipeline.generate(text if self.sees else tokens, generation_config=self.settings(body, room),
                                       streamer=streamer)
-        for voice, words in voices.feed("", last=True):
-            say(voice, words)
+        pass_on("", last=True)
         wrote = int(done.perf_metrics.get_num_generated_tokens())
         ended = [str(one) for one in getattr(done, "finish_reasons", None) or []]
-        return ("length" if ended and "LENGTH" in ended[0] else "stop"), read, wrote
+        return ("tool_calls" if made else "length" if ended and "LENGTH" in ended[0] else "stop"), read, wrote
 
 
 # --- the server -------------------------------------------------------------------
@@ -285,8 +411,9 @@ class Handler(BaseHTTPRequestHandler):
     def _chat(self, body):
         base = {"id": f"chatcmpl-{time.time_ns():x}", "created": int(time.time()), "model": NAME}
         streamed = bool(body.get("stream"))
-        said = {"content": "", "reasoning": ""}
+        said = {"content": "", "reasoning": "", "call": []}
         begun = False
+        calls = 0
 
         def begin():
             nonlocal begun
@@ -300,14 +427,23 @@ class Handler(BaseHTTPRequestHandler):
             self._event({**base, "object": "chat.completion.chunk",
                          "choices": [{"index": 0, "delta": delta, "finish_reason": ended}]})
 
+        def called(call):
+            nonlocal calls
+            calls += 1
+            return {"index": calls - 1, "id": f"call_{time.time_ns():x}{calls}", "type": "function",
+                    "function": {"name": call[0], "arguments": call[1]}}
+
         def say(voice, words):
             if streamed:
                 if not begun:
                     begin()
                     piece({"role": "assistant", "content": ""})
-                piece({"reasoning_content" if voice == "reasoning" else "content": words})
+                if voice == "call":
+                    piece({"tool_calls": [called(words)]})
+                else:
+                    piece({"reasoning_content" if voice == "reasoning" else "content": words})
             else:
-                said[voice] += words
+                said[voice] += [called(words)] if voice == "call" else words
             return True
 
         try:
@@ -326,6 +462,8 @@ class Handler(BaseHTTPRequestHandler):
             message = {"role": "assistant", "content": said["content"]}
             if said["reasoning"]:
                 message["reasoning_content"] = said["reasoning"]
+            if said["call"]:
+                message["tool_calls"] = said["call"]
             return self._whole(200, {**base, "object": "chat.completion", "usage": usage,
                                      "choices": [{"index": 0, "message": message, "finish_reason": ended}]})
         if not begun:

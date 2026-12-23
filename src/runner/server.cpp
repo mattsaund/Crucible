@@ -453,7 +453,7 @@ void Server::stop() {
 }
 
 bool Server::start(const Ask& ask, const Installed& version, const std::function<bool()>& cancel,
-                   std::string& error) {
+                   std::string& error, bool tools) {
     stop();
     const Runner&     runner = *ask.runner;
     const std::string what   = ask.model.filename().string();
@@ -478,6 +478,7 @@ bool Server::start(const Ask& ask, const Installed& version, const std::function
     launch.context = ask.context;
     launch.cards   = ask.cards;
     launch.work    = work;
+    launch.tools   = tools;
     Command command;
     if (!runner.command(launch, command, error)) {
         return false;
@@ -497,8 +498,9 @@ bool Server::start(const Ask& ask, const Installed& version, const std::function
         error = std::string(runner.name) + " could not be started: " + error;
         return false;
     }
-    ask_  = ask;
-    name_ = command.model;
+    ask_   = ask;
+    name_  = command.model;
+    tools_ = command.tools;
     {
         const std::lock_guard<std::mutex> lock(tail_mutex_);
         tail_.clear();
@@ -648,7 +650,13 @@ bool Server::serve(const Ask& ask, const std::function<bool()>& cancel, std::str
         error = std::string(ask.runner->name) + " is not installed";
         return false;
     }
-    if (start(ask, *here, cancel, error)) {
+    // The reader for a model's calls has a name, which one version may not
+    // know. Without one the model is asked in words.
+    const auto come_up = [&](const Installed& version) {
+        return start(ask, version, cancel, error)
+            || (detail::knows_no_reader(error) && start(ask, version, cancel, error, /*tools=*/false));
+    };
+    if (come_up(*here)) {
         worked(ask.runner->id, *here);
         return true;
     }
@@ -659,7 +667,7 @@ bool Server::serve(const Ask& ask, const std::function<bool()>& cancel, std::str
     // is new and has yet to start anything.
     if (const std::optional<Installed> older = before(ask.runner->id, *here)) {
         const std::string first = error;
-        if (start(ask, *older, cancel, error)) {
+        if (come_up(*older)) {
             go_back(ask.runner->id, *here, *older);
             return true;
         }

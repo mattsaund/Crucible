@@ -172,6 +172,11 @@ bool inside_thinking(const std::string& opening, const std::string& open, const 
 /// cannot be read.
 bool goes_by_its_template(const std::string& source);
 
+/// Whether a model with the chat template `source` can be offered tools in its
+/// own format: the template writes them into the prompt, and the calls made to
+/// them. False for a template that cannot be read.
+bool speaks_tools(const std::string& source);
+
 /// `messages` as the chat template `source` writes them when it is told how
 /// hard to think, by an effort and by thinking switched on or off as
 /// ChatRequest has them. `opened`, when given, is the start tag of a thinking

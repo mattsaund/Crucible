@@ -47,13 +47,33 @@ inline std::filesystem::path bring_stand_in(const std::string& version, bool bro
     return folder;
 }
 
-/// A model for it: see stand_in_runtime.cpp for what may be in `does`.
-inline std::filesystem::path stand_in_model(const std::filesystem::path& file, const nlohmann::json& does) {
+/// A model for it: see stand_in_runtime.cpp for what may be in `does`. One
+/// with a chat template has a GGUF's header, for the template to be read from,
+/// and what it does on the line after that.
+inline std::filesystem::path stand_in_model(const std::filesystem::path& file, const nlohmann::json& does,
+                                            const std::string& chat_template = {}) {
     std::error_code ec;
     std::filesystem::create_directories(file.parent_path(), ec);
-    std::ofstream(file, std::ios::binary) << "GGUF" << does.dump();
+    if (chat_template.empty()) {
+        std::ofstream(file, std::ios::binary) << "GGUF" << does.dump();
+        return file;
+    }
+    gguf_context* header = gguf_init_empty();
+    gguf_set_val_str(header, "tokenizer.chat_template", chat_template.c_str());
+    CHECK(gguf_write_to_file(header, file.string().c_str(), /*only_meta=*/true));
+    gguf_free(header);
+    std::ofstream(file, std::ios::binary | std::ios::app) << '\n' << does.dump();
     return file;
 }
+
+/// How Qwen's writes tools and calls to them, in short.
+inline constexpr const char* kToolTemplate = R"({%- if tools %}{{- '<|im_start|>system\n# Tools\n<tools>' }}
+{%- for tool in tools %}{{- '\n' + (tool | tojson) }}{%- endfor %}{{- '\n</tools><|im_end|>\n' }}{%- endif %}
+{%- for message in messages %}{{- '<|im_start|>' + message.role + '\n' }}{%- if message.content %}{{- message.content }}{%- endif %}
+{%- for call in message.tool_calls or [] %}
+{{- '\n<tool_call>\n{"name": "' + call.function.name + '", "arguments": ' + (call.function.arguments | tojson) + '}\n</tool_call>' }}
+{%- endfor %}{{- '<|im_end|>\n' }}{%- endfor %}
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %})";
 
 /// What it kept beside a model: a line for every start and every question.
 inline std::vector<nlohmann::json> stand_in_log(const std::filesystem::path& model) {

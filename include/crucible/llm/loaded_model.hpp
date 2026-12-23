@@ -224,11 +224,11 @@ public:
     /// the request requires, holds the answer to a grammar from the first
     /// token; tools the model may call or not, from where a call starts.
     /// See open_chat.hpp.
-    OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink);
+    OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink) override;
 
     /// Whether this model's chat template can write tools and the calls made
     /// to them, so that open_chat can offer it tools in its own format.
-    bool speaks_tools();
+    bool speaks_tools() override;
 
     /// Each of `texts` as an embedding: the model's hidden state pooled over
     /// the text the way the model says to -- an embedding model's file names

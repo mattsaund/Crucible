@@ -684,6 +684,52 @@ TEST(every_runtime_is_started_for_this_machine_alone_and_with_the_context_asked_
                 harness::report_failure(__FILE__, __LINE__, std::string(one.id) + " is started with: " + all);
             }
             CHECK(all.find("0.0.0.0") == std::string::npos);
+            // Refuses a prompt that does not fit, rather than drop its middle.
+            CHECK_EQ(one.id == "smallm", all.find("--overflow stop") != std::string::npos);
+        }
+        // The one that drops its start says how long a prompt is when asked.
+        CHECK_EQ(one.id == "koboldcpp", !one.counts.empty());
+    }
+}
+
+TEST(a_runtime_is_told_how_the_model_writes_its_calls) {
+    const auto readers = [](std::string_view chat_template) {
+        const runner::detail::CallReader one = runner::detail::call_reader(chat_template);
+        return std::string(one.vllm) + "/" + std::string(one.lmdeploy) + "/" + std::string(one.sglang);
+    };
+    CHECK_EQ(readers(kToolTemplate), std::string("hermes/qwen3/qwen"));
+    CHECK_EQ(readers("<tool_call>\n<function=' + name + '>\n<parameter="), std::string("qwen3_coder/qwen3coder/auto"));
+    CHECK_EQ(readers("<tool_call>{{ name }}<arg_key>"), std::string("glm47/glm47/auto"));
+    CHECK_EQ(readers("<|tool_call>call:"), std::string("gemma4//auto"));
+    CHECK_EQ(readers("<|channel|>commentary to=functions."), std::string("openai//auto"));
+    CHECK_EQ(readers("<|start_header_id|> {\"name\": x, \"parameters\": y}"), std::string("llama3_json/llama3/llama3"));
+    CHECK_EQ(readers("{{ message.content }}"), std::string("//auto"));
+
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    for (const bool calls : {true, false}) {
+        const std::filesystem::path folder = dir.path() / (calls ? "calls" : "plain");
+        write(folder / "config.json", "{}");
+        write(folder / "model.safetensors", weights("pt"));
+        write(folder / "chat_template.jinja", calls ? kToolTemplate : "{{ messages[0].content }}");
+        for (const auto& [id, name] : {std::pair{"vllm", "hermes"}, {"lmdeploy", "qwen3"}, {"sglang", "qwen"}}) {
+            runner::Launch launch;
+            launch.program = dir.path() / "bin" / "program";
+            launch.format  = Format::Safetensors;
+            launch.model   = folder;
+            launch.cards   = {{"NVIDIA card", "GPU-x", "", 16 * kGiB, 15 * kGiB}};
+            const auto told = [&] {
+                runner::Command command;
+                std::string     error;
+                CHECK(runner::find(id)->command(launch, command, error));
+                const auto at = std::find(command.argv.begin(), command.argv.end(), "--tool-call-parser");
+                CHECK_EQ(command.tools, at != command.argv.end());
+                return at == command.argv.end() ? std::string() : *(at + 1);
+            };
+            const std::string auto_or_none = std::string(id) == "sglang" ? "auto" : "";
+            CHECK_EQ(told(), calls ? std::string(name) : auto_or_none);
+            launch.tools = false;
+            CHECK_EQ(told(), std::string());
         }
     }
 }
@@ -771,7 +817,7 @@ TEST(a_model_in_a_litert_file_thinks_as_its_template_says) {
 {%- endif -%})";
     const auto file = dir.path() / "qwen.litertlm";
     write(file, litert(4096, qwen));
-    CHECK_EQ(runner::litert_template(file), qwen);
+    CHECK_EQ(runner::chat_template(file), qwen);
     CHECK_EQ(runner::context_limit(file), std::uint64_t{4096});
     CHECK(reasoning::of_local_model(file, false).can_switch());
     // One that opens its thinking whatever it is told: only a prompt written
@@ -789,7 +835,7 @@ TEST(a_model_in_a_litert_file_thinks_as_its_template_says) {
     CHECK(reasoning::of_local_model(opens, true).can_switch());
     CHECK(reasoning::of_local_model(opens, false).thinking == reasoning::Thinking::Always);
     write(dir.path() / "plain.litertlm", litert(4096));
-    CHECK_EQ(runner::litert_template(dir.path() / "plain.litertlm"), std::string());
+    CHECK_EQ(runner::chat_template(dir.path() / "plain.litertlm"), std::string());
     CHECK(reasoning::of_local_model(dir.path() / "plain.litertlm", false).thinking == reasoning::Thinking::None);
 }
 
@@ -1208,6 +1254,46 @@ TEST(a_runtime_that_ends_in_the_middle_of_an_answer_says_why) {
     // And it comes up again when it is asked for.
     CHECK(server.serve(ask_for(model), {}, error));
     CHECK(!server.ended());
+}
+
+TEST(a_version_with_no_reader_for_the_models_calls_starts_without_one) {
+    // As the three that are told of one say it.
+    for (const char* said : {"KeyError: 'invalid tool call parser: qwen9 (chose from { hermes })'",
+                             "launch_server.py: error: argument --tool-call-parser: invalid choice: 'qwen9'",
+                             "ValueError: The tool parser qwen9 is not in the parser list: dict_keys([])"}) {
+        CHECK(runner::detail::knows_no_reader(said));
+    }
+    CHECK(!runner::detail::knows_no_reader("torch.OutOfMemoryError: CUDA out of memory"));
+
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    bring_stand_in("0.8.3");
+    // SmaLLM's stand-in, told of a reader, which SmaLLM itself never is.
+    runner::Runner reader = *runner::find("smallm");
+    reader.command        = [](const runner::Launch& launch, runner::Command& out, std::string&) {
+        out.argv  = {launch.program.string(), "serve", launch.model.string(), "--port", std::to_string(launch.port)};
+        out.ready = "/health";
+        out.tools = launch.tools;
+        if (out.tools) {
+            out.argv.insert(out.argv.end(), {"--tool-call-parser", "qwen9"});
+        }
+        return true;
+    };
+    const auto model = stand_in_model(dir.path() / "tiny.gguf", {{"unread", "error: no such tool call parser: qwen9"}});
+    runner::Server::Ask ask = ask_for(model);
+    ask.runner              = &reader;
+    runner::Server server;
+    std::string    error;
+    CHECK(server.serve(ask, {}, error));
+    CHECK(!server.reads_calls());
+    CHECK_EQ(stand_in_starts(model), std::size_t{2});
+    server.stop();
+
+    const auto fine = stand_in_model(dir.path() / "other" / "tiny.gguf", json::object());
+    ask.model       = fine;
+    CHECK(server.serve(ask, {}, error));
+    CHECK(server.reads_calls());
+    CHECK_EQ(stand_in_starts(fine), std::size_t{1});
 }
 
 TEST(a_new_version_that_starts_nothing_gives_way_to_the_one_before_it) {

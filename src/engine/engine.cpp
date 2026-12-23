@@ -2263,6 +2263,8 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
     served.plain_sampling = runner.plain_sampling;
     served.off_is_none    = runner.off_is_none;
     served.same_lots      = runner.same_lots;
+    served.counts         = std::string(runner.counts);
+    served.tools          = runner_.reads_calls();
     return hub_.local_server(served);
 }
 

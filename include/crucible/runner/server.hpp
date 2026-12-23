@@ -105,13 +105,17 @@ public:
     /// What a request calls the model there.
     std::string model_name() const { return name_; }
 
+    /// Whether it reads the calls the model makes: see Command.
+    bool reads_calls() const { return tools_; }
+
     /// What there is to say of one that was up and ended by itself, for when
     /// an answer broke off in the middle. Nothing while it runs, looked at for
     /// a moment: the connection goes just before the program does.
     std::optional<std::string> ended() const;
 
 private:
-    bool start(const Ask& ask, const Installed& version, const std::function<bool()>& cancel, std::string& error);
+    bool start(const Ask& ask, const Installed& version, const std::function<bool()>& cancel, std::string& error,
+               bool tools = true);
 
     /// End whatever the server started that is still there once it is gone.
     void end_rest() const;
@@ -127,6 +131,7 @@ private:
     std::atomic<bool>                 drained_{true};   ///< all it printed has been read
     Ask                               ask_;
     std::string                       name_ = "default_model";
+    bool                              tools_ = false;
     int                               port_ = 0;
     mutable std::int64_t              group_ = 0;   ///< its process group, while anything of it may be there
 

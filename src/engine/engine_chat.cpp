@@ -378,11 +378,12 @@ struct Engine::ChatTurn {
     tools::WorkshopSettings workshop;
 
     /// The seated model is offered the tools as functions, through its own
-    /// chat template, and calls them the way it was trained to. See
-    /// tools/native_tools.hpp. One with no tools in its template, and a
-    /// provider's, reads the `VERB:` lines instead.
+    /// chat template, and calls them the way it was trained to, on whichever
+    /// runtime it is. See tools/native_tools.hpp. One with no tools in its
+    /// template, and a provider's, reads the `VERB:` lines instead.
     bool                   native = false;
     nlohmann::ordered_json native_tools;
+    int                    native_tokens = 0;   ///< what they take of the context, which is in no message
 
     /// What the seated model takes of an effort and a thinking switch, and
     /// what the box asked of this seat (its own setting, or the box's).
@@ -621,13 +622,17 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                 wake_();
             }
         }
-        const ChatModel& model       = *chat->held.model;
+        ChatModel& model             = *chat->held.model;
         chat->workshop.sees_pictures = model.sees_images();
-        auto* const local            = dynamic_cast<LoadedModel*>(chat->held.model);
-        chat->native                 = chat->workshop.enabled && local != nullptr && local->speaks_tools();
+        chat->native                 = chat->workshop.enabled && model.speaks_tools();
         chat->native_tools           = chat->native
                                            ? tools::native_tools(chat->workshop, chat->config.tools.web_search)
                                            : nlohmann::ordered_json();
+        chat->native_tokens          = 0;
+        if (chat->native) {
+            const std::vector<ChatMessage> offered{ChatMessage{"system", chat->native_tools.dump()}};
+            chat->native_tokens = model.prompt_tokens(offered);
+        }
         chat->reasoning              = model.reasoning();
         chat->asked_for              = reasoning::asked_of(chat->config, chat->params);
         const std::string lines      = tools::workshop_instructions(chat->workshop);
@@ -647,6 +652,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
     // --- the conversation ----------------------------------------------------
     if (method == "turn.open") {
         ChatModel& model = *chat->held.model;
+        const int  size  = model.context_size();
         std::vector<ChatMessage> messages{{"system", params.value("system", std::string())}};
         {
             const std::lock_guard<std::mutex> lock(mutex_);
@@ -657,10 +663,12 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         ChatMessage asked{"user", chat->prompt};
         if (!chat->attachments.empty()) {
             // Read for this model: how much of a long document fits is a
-            // question about its context, less what the conversation takes.
+            // question about its context, less what the conversation takes,
+            // and the tools.
             messages.push_back(asked);
-            attach::Composed composed =
-                read_attachments(chat->attachments, model, messages, params.value("share", 0.75));
+            const double     tools    = size > 0 ? static_cast<double>(chat->native_tokens) / size : 0.0;
+            attach::Composed composed = read_attachments(chat->attachments, model, messages,
+                                                         std::max(0.0, params.value("share", 0.75) - tools));
             messages.pop_back();
             asked.content = composed.text + chat->prompt;
             for (attach::Image& image : composed.images) {
@@ -670,19 +678,23 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         messages.push_back(asked);
         chat->asked   = std::move(asked);
         chat->opening = std::move(messages);
-        return json{{"used", model.prompt_tokens(chat->opening)}, {"size", model.context_size()}};
+        return json{{"used", model.prompt_tokens(chat->opening) + chat->native_tokens},
+                    {"size", size},
+                    {"older", chat->opening.size() - 2}};
     }
     if (method == "turn.fit") {
         // The expert's own tokenizer through its own chat template, which is
         // the only count that means anything. See overflow.hpp.
         ChatModel& model = *chat->held.model;
-        const TokenCounter counter = [&model](const std::vector<ChatMessage>& what) {
-            return model.prompt_tokens(what);
+        const TokenCounter counter = [&](const std::vector<ChatMessage>& what) {
+            return model.prompt_tokens(what) + chat->native_tokens;
         };
         const std::size_t dropped = trim_to_budget(overflow_from_id(params.value("policy", std::string())),
                                                    chat->opening, counter, params.value("budget", 0));
-        state_.set_context_used(model.prompt_tokens(chat->opening), model.context_size());
-        return json{{"dropped", dropped}};
+        const int used = counter(chat->opening);
+        const int size = model.context_size();
+        state_.set_context_used(std::min(used, size), size);
+        return json{{"dropped", dropped}, {"used", used}};
     }
 
     // --- one round -------------------------------------------------------------
@@ -996,14 +1008,14 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     }
                 }
             };
-            const OpenChatResult result = dynamic_cast<LoadedModel&>(model).open_chat(open, open_sink);
+            const OpenChatResult result = model.open_chat(open, open_sink);
             outcome.stats = result.stats;
             too_long      = result.too_long;
             // A template that will not take this conversation, or these tools,
             // leaves the lines every model can be told to write.
             no_native = result.refused || result.untemplated;
-            if (!no_native && too_long == 0) {
-                outcome.error = result.error;
+            if (!no_native && too_long == 0 && !result.error.empty()) {
+                outcome.error = runner_failure(chat->expert, result.error);
             }
             for (const ToolCall& call : result.calls) {
                 calls.push_back(json{{"id", call.id}, {"name", call.name}, {"arguments", call.arguments}});

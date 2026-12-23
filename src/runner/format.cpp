@@ -5,14 +5,18 @@
 #include <array>
 #include <cctype>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <regex>
 #include <string>
 #include <system_error>
 #include <utility>
 
 #include <nlohmann/json.hpp>
+
+#include "crucible/util/gguf.hpp"
 
 namespace crucible::runner {
 namespace {
@@ -373,7 +377,36 @@ std::uint64_t context_limit(const std::filesystem::path& path) {
     return 0;
 }
 
-std::string litert_template(const std::filesystem::path& file) { return about_litert(file).chat_template; }
+std::string chat_template(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        if (std::ifstream jinja(path / "chat_template.jinja", std::ios::binary); jinja) {
+            return std::string(std::istreambuf_iterator<char>(jinja), std::istreambuf_iterator<char>());
+        }
+        const json config = read_json(path / "tokenizer_config.json");
+        const auto found  = config.is_object() ? config.find("chat_template") : config.end();
+        if (!config.is_object() || found == config.end()) {
+            return {};
+        }
+        if (found->is_string()) {
+            return found->get<std::string>();
+        }
+        // A list of named templates, of which "default" is the chat's.
+        if (found->is_array()) {
+            for (const json& one : *found) {
+                if (one.is_object() && one.value("name", std::string()) == "default") {
+                    return one.value("template", std::string());
+                }
+            }
+        }
+        return {};
+    }
+    if (format_of(path) == Format::LiteRt) {
+        return about_litert(path).chat_template;
+    }
+    const std::optional<gguf::File> header = gguf::File::read(path);
+    return header ? header->text("tokenizer.chat_template") : std::string();
+}
 
 std::uintmax_t model_bytes(const std::filesystem::path& path) {
     std::error_code ec;

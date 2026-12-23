@@ -56,9 +56,10 @@ std::string quant_name(std::string_view method);
 /// GGUF, which whatever runs it reads itself.
 std::uint64_t context_limit(const std::filesystem::path& path);
 
-/// The chat template in a .litertlm file, which no file beside it has. Empty
-/// when it has none.
-std::string litert_template(const std::filesystem::path& file);
+/// The chat template the model at `path` was made with, in Jinja: a GGUF's
+/// own, a LiteRT file's, or a folder's, which is in chat_template.jinja or in
+/// tokenizer_config.json. Empty when it has none to read.
+std::string chat_template(const std::filesystem::path& path);
 
 /// The size of its weights, a file's or everything in a folder that holds
 /// them. Zero when it cannot be read.

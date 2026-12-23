@@ -94,7 +94,7 @@ class ScriptedCore:
 
     def __init__(self, rounds, seat=None, has_model=True, cancel=False, auto_edits=False,
                  approve=True, used=100, size=1000, dropped=0, results=1, pictures="",
-                 sees=True):
+                 sees=True, older=0):
         self.rounds = list(rounds)
         self.seat = {"ok": True, "remote": False, "sees_images": True, "takes_effort": False,
                      "workshop": True, "tools": "\n\nTOOLS"}
@@ -106,6 +106,7 @@ class ScriptedCore:
         self.used = used
         self.size = size
         self.dropped = dropped
+        self.older = older     # messages from before the prompt, which take what is used by twos
         self.results = results
         self.pictures = pictures
         self.sees = sees
@@ -161,10 +162,15 @@ class ScriptedCore:
         if method == "turn.open":
             self.opened = params
             self.opens += 1
-            return {"used": self.used, "size": self.size}
+            return {"used": self.used, "size": self.size, "older": self.older}
         if method == "turn.fit":
             self.fitted = params
-            return {"dropped": self.dropped}
+            dropped = self.dropped
+            while self.older >= 2 and self.used > params["budget"] and params["policy"] != "stop":
+                self.used -= 200
+                self.older -= 2
+                dropped += 2
+            return {"dropped": dropped, "used": self.used}
         if method == "turn.round":
             self.round_params.append(dict(params))
             if params.get("quiet"):
@@ -1027,6 +1033,31 @@ class OneRound(unittest.TestCase):
         nothing = run(ScriptedCore([said("", output_tokens=0)]))
         self.assertNotIn("reply", nothing.ended)
 
+    def test_a_reply_cut_off_says_which_setting_ran_out(self):
+        # 300 tokens of prompt in a context of 1000: 40 more is the longest
+        # reply, and 690 is all there was room for.
+        for tokens, setting in ((40, '"Longest reply"'), (690, '"Context"')):
+            cut = dict(hit_limit=True, prompt_tokens=300, output_tokens=tokens)
+            for seat in ({}, {"workshop": False, "tools": ""}):
+                core = run(ScriptedCore([said("One, two, thr", **cut)], seat=seat))
+                self.assertEqual(core.reply, "One, two, thr")
+                self.assertEqual(core.actions, ["cut short: %s ran out" % setting])
+                self.assertEqual(core.ended["state"], "finished")
+                self.assertTrue(core.ended["remember"])
+                core = run(ScriptedCore([said("", **cut)], seat=seat))
+                self.assertEqual(core.ended["reply"], "(thought until %s ran out. Raise it in Settings, "
+                                                      "Generation, or lower the effort)" % setting)
+                self.assertEqual(core.actions, [])
+        # It is said of the answer on screen, not of a look at the work after it.
+        wrote = said("WRITE: a.txt\n```\nx\n```")
+        cut = dict(hit_limit=True, prompt_tokens=300, output_tokens=40)
+        for answer, check, says in ((said("Made a.txt."), said("It is all there, and", **cut), False),
+                                    (said("Made a.txt, whi", **cut), said("DONE"), True)):
+            core = run(ScriptedCore([wrote, answer, check], auto_edits=True), prompt="Make a.txt")
+            self.assertEqual(len(core.quiet), 1)
+            self.assertEqual(core.reply, answer["answer"])
+            self.assertEqual(any("cut short" in line for line in core.actions), says)
+
     def test_a_round_with_no_tools_that_says_nothing_is_asked_for_its_answer(self):
         # gpt-oss lost its way in a message's header, so all it wrote was
         # thinking, and a plain chat ended there with nothing to show.
@@ -1099,12 +1130,15 @@ class Routing(unittest.TestCase):
 
 class Fitting(unittest.TestCase):
     def test_a_conversation_over_its_share_is_refused_when_set_to_stop(self):
-        core = run(ScriptedCore([said("Never.")], used=800, size=1000), overflow="stop")
+        core = run(ScriptedCore([said("Never.")], used=800, size=1000, older=2), overflow="stop")
         self.assertEqual(core.ended["reason"], 'this conversation no longer fits: 800 of 1000 tokens. '
                                                'Raise "Context" in Settings, Generation, or start a '
                                                'new chat.')
         self.assertEqual(core.ended["status"], "context full")
         self.assertEqual(core.sent, [])
+        # A new chat would be no shorter than one with nothing said in it yet.
+        core = run(ScriptedCore([said("It fits.")], used=800, size=1000), overflow="stop")
+        self.assertEqual(core.reply, "It fits.")
 
     def test_a_conversation_within_its_share_is_fitted_and_what_went_is_said(self):
         core = run(ScriptedCore([said("Fine.")], used=750, size=1000, dropped=4), overflow="stop")
@@ -1114,6 +1148,35 @@ class Fitting(unittest.TestCase):
         self.assertEqual(one.actions[0], "dropped 1 earlier exchange to stay inside the context")
         none = run(ScriptedCore([said("Fine.")]))
         self.assertEqual(none.actions, [])
+
+    def test_what_the_runtime_counts_longer_is_made_room_for_with_the_chats_older_exchanges(self):
+        # Seven hundred tokens by our count and 1,100 by its own: 350 over what
+        # a prompt may take, which two exchanges of 200 make up for.
+        core = run(ScriptedCore([said("", too_long=1100), said("Fine.")], used=700, older=6))
+        self.assertEqual(core.reply, "Fine.")
+        self.assertEqual(core.fitted["budget"], 350)
+        self.assertEqual(core.actions, ["dropped 2 earlier exchanges to stay inside the context"])
+        self.assertEqual(core.ended["state"], "finished")
+        # As often as it takes, and then there is nothing left to let go.
+        core = run(ScriptedCore([said("", too_long=1100)] * 5, used=700, older=6))
+        self.assertEqual(core.ended["reason"], "this request no longer fits the context: 1100 tokens")
+        self.assertEqual(len(core.sent), 3)
+        self.assertEqual(core.older, 0)
+        # Nor is any for one who would rather be told.
+        core = run(ScriptedCore([said("", too_long=1100), said("Never.")], used=700, older=6), overflow="stop")
+        self.assertEqual(core.ended["state"], "failed")
+        self.assertEqual(core.older, 6)
+
+    def test_work_under_way_takes_the_room_of_what_was_said_before_it(self):
+        # Past six hundred of the thousand it is crowded. The chat's older
+        # exchanges go together, and what the prompt has done so far stays.
+        rounds = [said("READ: f%d.txt" % i, prompt_tokens=tokens) for i, tokens in enumerate((560, 700, 350))]
+        core = run(ScriptedCore([*rounds, said("Read them.", prompt_tokens=400)], used=500, older=4))
+        self.assertEqual(core.reply, "Read them.")
+        self.assertEqual([one for one in core.actions if "dropped" in one],
+                         ["dropped 2 earlier exchanges to stay inside the context"])
+        self.assertEqual([len(sent) for sent in core.sent], [0, 2, 4, 6])
+        self.assertEqual(core.notes, ["", "", "", ""])
 
 
 class Tools(unittest.TestCase):

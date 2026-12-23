@@ -1450,6 +1450,305 @@ TEST(an_mlx_model_is_told_the_effort_and_thinking_its_own_template_takes) {
     }
 }
 
+TEST(a_model_on_another_runtime_is_offered_tools_as_its_template_writes_them) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir dir;
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    const json     refused{{"status", 400}, {"error", "This model does not support tools"}};
+    ScriptedServer server(
+        dir.path(),
+        script({json{{"reasoning", "\n\n"},
+                     {"content", "\n\nHere it is."},
+                     {"calls", json::array({json{{"name", "write_file"}, {"arguments", {{"path", "a"}, {"content", "b"}}}}})},
+                     {"pieces", 7},
+                     {"finish", "tool_calls"}},
+                json{{"status", 400}, {"error", "a function cannot be asked for by name"}}, reply("One."), reply("Two."),
+                json{{"status", 400}, {"error", "Prompt length 9000 exceeds the available context size of 4096 tokens "
+                                                "(this model's maximum context length)"}},
+                refused}),
+        python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    ChatModel* model      = hub.local_server(served);
+    CHECK(model->speaks_tools());
+
+    OpenChat open;
+    open.messages          = json::array({json{{"role", "user"}, {"content", "Make a file"}}});
+    open.tools_text        = R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{}}}}])";
+    open.params.max_tokens = -1;
+    std::string  shown;
+    std::string  thought;
+    std::string  written;
+    int          named = 0;
+    OpenChatSink sink;
+    sink.on_delta = [&](const OpenChatDelta& delta) {
+        shown += delta.content;
+        thought += delta.reasoning;
+        written += delta.tool.arguments;
+        named += delta.tool.name == "write_file" ? 1 : 0;
+    };
+    // The calls come back whole, and as they were written on the way. The
+    // blank lines around thinking there was none of are nobody's.
+    OpenChatResult result = model->open_chat(open, sink);
+    CHECK_EQ(result.error, std::string());
+    CHECK_EQ(shown, std::string("Here it is."));
+    CHECK_EQ(thought, std::string());
+    CHECK_EQ(named, 1);
+    CHECK_EQ(result.calls.size(), std::size_t{1});
+    if (!result.calls.empty()) {
+        CHECK_EQ(result.calls[0].id, std::string("call_0"));
+        CHECK_EQ(result.calls[0].name, std::string("write_file"));
+        CHECK_EQ(result.calls[0].arguments, written);
+        CHECK_EQ(json::parse(written), json({{"path", "a"}, {"content", "b"}}));
+    }
+
+    // A server that will not have a tool named is asked again without, and
+    // not that way again.
+    open.must_call = "write_file";
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    CHECK_EQ(shown, std::string("Here it is.One.Two."));
+    const std::vector<json> asked = server.requests();
+    CHECK_EQ(asked.size(), std::size_t{4});
+    if (asked.size() == 4) {
+        CHECK(asked[1]["tool_choice"].is_object());
+        CHECK_EQ(asked[2]["tool_choice"], json("auto"));
+        CHECK_EQ(asked[3]["tool_choice"], json("auto"));
+    }
+
+    // Too long for the context is that, and no reason to ask in words. One
+    // that says it takes no tools is.
+    result = model->open_chat(open, sink);
+    CHECK(result.too_long > 0);
+    CHECK(!result.refused);
+    CHECK(model->speaks_tools());
+    result = model->open_chat(open, sink);
+    CHECK_EQ(result.too_long, 0);
+    CHECK(result.refused);
+    CHECK(has(result.error, "does not support tools"));
+    CHECK(!model->speaks_tools());
+    CHECK(model->open_chat(open, sink).refused);
+    CHECK_EQ(server.requests().size(), std::size_t{6});
+
+    // Nor are any offered to a model whose template has no words for them, or
+    // by a runtime that does not read its calls.
+    write_file(dir.path() / "Plain" / "config.json", "{}");
+    write_file(dir.path() / "Plain" / "chat_template.jinja", kQwenTemplate);
+    served.model = dir.path() / "Plain";
+    CHECK(!hub.local_server(served)->speaks_tools());
+    write_file(dir.path() / "Other" / "config.json", "{}");
+    write_file(dir.path() / "Other" / "chat_template.jinja", kToolTemplate);
+    served.model = dir.path() / "Other";
+    served.tools = false;
+    CHECK(!hub.local_server(served)->speaks_tools());
+
+    // One that reads a message as a list of parts alone, as those in LiteRT's
+    // files do, says it by what it writes: with tools, and without.
+    std::string parts = kToolTemplate;
+    const std::string plain_text = "{{- message.content }}";
+    CHECK(has(parts, plain_text));
+    parts.replace(parts.find(plain_text), plain_text.size(),
+                  "{%- for item in message.content %}{%- if item['type'] == 'text' %}{{- item['text'] }}{%- endif %}{%- endfor %}");
+    CHECK(detail::speaks_tools(kToolTemplate));
+    CHECK(detail::speaks_tools(parts));
+    const std::string calls = "message.tool_calls or []";
+    CHECK(has(parts, calls));
+    parts.replace(parts.find(calls), calls.size(), "[]");
+    CHECK(!detail::speaks_tools(parts));
+    CHECK(!detail::speaks_tools(kQwenTemplate));
+    CHECK(!detail::speaks_tools(""));
+}
+
+TEST(what_a_server_here_counts_puts_the_estimate_of_a_prompt_right) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir        dir;
+    ScriptedServer server(dir.path(),
+                          script({json{{"content", "One."}, {"prompt", 1500}}, json{{"content", "Two."}, {"prompt", 12}},
+                                  json{{"content", "Three."}, {"prompt", 1200}}}),
+                          python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    ChatModel* model      = hub.local_server(served);
+
+    // Three bytes a token to begin with: a thousand of what was said, and as
+    // many of the tools.
+    const std::vector<ChatMessage> words{{"user", std::string(3000, 'x')}};
+    const int                      guess = model->prompt_tokens(words);
+    CHECK(guess > 1000 && guess < 1050);
+    OpenChat open;
+    open.messages   = json::array({json{{"role", "user"}, {"content", words[0].content}}});
+    open.tools_text = R"([{"type":"function","function":{"name":"look","description":")" + std::string(2900, 'x')
+                    + R"(","parameters":{"type":"object","properties":{}}}}])";
+    // By its own count both came to 1,500. Next time it counts only what it
+    // had not read before, which says nothing.
+    CHECK_EQ(model->open_chat(open, {}).error, std::string());
+    const int put_right = model->prompt_tokens(words);
+    CHECK(put_right > 740 && put_right < 780);
+    CHECK_EQ(model->open_chat(open, {}).error, std::string());
+    CHECK_EQ(model->prompt_tokens(words), put_right);
+    // Asked in words, it is the same.
+    CHECK_EQ(model->chat(ChatRequest{words, open.params, {}, {}, false}, {}).error, std::string());
+    CHECK_EQ(model->prompt_tokens(words), 1200);
+}
+
+TEST(a_reply_that_comes_to_the_end_of_the_context_is_cut_short_and_not_an_error) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    // mistral.rs says it as an error, one token over, and of a call it was
+    // writing shows nothing. A prompt that did not fit is over by any number.
+    const char* over = "Sequence 3 with 4097 tokens exceeds the total KV cache capacity of 4096 tokens.";
+    TempDir        dir;
+    ScriptedServer server(dir.path(),
+                          script({json{{"content", "One, two, thr"}, {"error", over}}, json{{"error", over}},
+                                  json{{"error", "Sequence 4 with 4599 tokens exceeds the total KV cache capacity of "
+                                                 "4096 tokens."}}}),
+                          python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    ChatModel* model      = hub.local_server(served);
+
+    OpenChat open;
+    open.messages          = json::array({json{{"role", "user"}, {"content", "Count to 5000"}}});
+    open.tools_text        = R"([{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{}}}}])";
+    open.params.max_tokens = -1;
+    std::string  shown;
+    OpenChatSink sink;
+    sink.on_delta = [&](const OpenChatDelta& delta) { shown += delta.content; };
+    for (const char* wrote : {"One, two, thr", ""}) {
+        shown.clear();
+        const OpenChatResult cut = model->open_chat(open, sink);
+        CHECK_EQ(cut.error, std::string());
+        CHECK_EQ(shown, std::string(wrote));
+        CHECK(cut.stats.hit_limit);
+        CHECK(!cut.refused);
+        CHECK_EQ(cut.too_long, 0);
+        // It had the whole of the context, which is how the turn knows which
+        // setting to name.
+        CHECK_EQ(cut.stats.prompt_tokens + cut.stats.output_tokens, 4096);
+    }
+    const OpenChatResult refused = model->open_chat(open, sink);
+    CHECK_EQ(refused.too_long, 4599);
+    CHECK(!refused.stats.hit_limit);
+}
+
+TEST(a_server_that_would_drop_the_start_of_a_prompt_is_asked_how_long_it_is_first) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir dir;
+    json    told     = script({reply("One."), reply("Two."), reply("Three."), reply("Four.")});
+    told["counts"]   = {1000, 4000, 1000, 4090, -1};
+    ScriptedServer server(dir.path(), told, python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    served.counts         = "/api/extra/tokencount";
+    ChatModel* model      = hub.local_server(served);
+
+    OpenChat open;
+    open.messages   = json::array({json{{"role", "user"}, {"content", "Hello"}}});
+    open.tools_text = R"([{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{}}}}])";
+    std::string  shown;
+    OpenChatSink sink;
+    sink.on_delta = [&](const OpenChatDelta& delta) { shown += delta.content; };
+
+    // The rest of the context is what a reply may take, whether or not a
+    // longest reply is set, and a shorter one that is set stays.
+    open.params.max_tokens = -1;
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    open.params.max_tokens = 500;
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    std::vector<json> asked = server.requests();
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK_EQ(asked[0]["max_tokens"], json(3088));
+        CHECK_EQ(asked[1]["max_tokens"], json(88));
+        CHECK_EQ(asked[2]["max_tokens"], json(500));
+    }
+
+    // With none left it is not asked at all, and the length said is the real
+    // one. A server that will not say is asked as it was before.
+    const OpenChatResult over = model->open_chat(open, sink);
+    CHECK_EQ(over.too_long, 4090);
+    CHECK(!over.refused);
+    CHECK_EQ(over.error, std::string("This model's context is 4096 tokens, and the request is 4090"));
+    CHECK_EQ(server.requests().size(), std::size_t{3});
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    asked = server.requests();
+    CHECK_EQ(asked.size(), std::size_t{4});
+    if (asked.size() == 4) {
+        CHECK_EQ(asked[3]["max_tokens"], json(500));
+    }
+    CHECK_EQ(shown, std::string("One.Two.Three.Four."));
+
+    // What it counts is the whole of the request, tools and all.
+    std::size_t counted = 0;
+    for (const json& entry : server.log()) {
+        if (entry.contains("count")) {
+            ++counted;
+            CHECK_EQ(entry["path"], json("/api/extra/tokencount"));
+            CHECK(entry["count"].contains("messages") && entry["count"].contains("tools"));
+        }
+    }
+    CHECK_EQ(counted, std::size_t{5});
+}
+
 TEST(what_a_claude_takes_is_kept_once_its_models_api_has_said_and_by_the_key_that_asked) {
     const std::string python = test_python();
     if (python.empty()) {
@@ -2518,10 +2817,157 @@ TEST(an_expert_answers_on_the_runtime_chosen_for_it) {
     runner::detail::settle();
 }
 
+/// What the stand-in was asked, without the word it is asked before it is
+/// called ready.
+std::vector<json> stand_in_asked(const std::filesystem::path& model) {
+    std::vector<json> out;
+    for (const json& one : stand_in_log(model)) {
+        if (one.contains("asked") && one["asked"].value("stream", false)) {
+            out.push_back(one["asked"]);
+        }
+    }
+    return out;
+}
+
+TEST(an_expert_on_another_runtime_calls_tools_in_its_own_format) {
+    TempDir                     models;
+    const json                  call{{"name", "write_file"}, {"arguments", {{"path", "hello.txt"}, {"content", "hi there\n"}}}};
+    const std::filesystem::path tiny = stand_in_model(models.path() / "a" / "tiny.gguf",
+                                                      {{"calls", {call}}, {"says", "Made hello.txt."}}, kToolTemplate);
+    const std::filesystem::path none = stand_in_model(
+        models.path() / "b" / "none.gguf", {{"untooled", "this model does not support tools"}, {"says", "In words."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", tiny);
+        local_seat(config, "writing", none);
+        config.runtimes["gguf"]    = "smallm";
+        config.tools.auto_edits    = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("Make hello.txt, which says hi there", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK(has(turn.reply, "Made hello.txt."));
+    CHECK_EQ(read_file(rig.project() / "hello.txt"), std::string("hi there\n"));
+    std::vector<json> asked = stand_in_asked(tiny);
+    CHECK(asked.size() >= 2);
+    if (asked.size() >= 2) {
+        // Functions, and no lines to write in the instructions. The call and
+        // what came of it are in the conversation the way it made it.
+        CHECK(asked[0]["tools"].is_array());
+        CHECK(!has(text_of(asked[0]["messages"][0]), "WRITE:"));
+        const json& messages = asked[1]["messages"];
+        CHECK_EQ(messages.back().value("role", ""), std::string("tool"));
+        CHECK_EQ(messages[messages.size() - 2]["tool_calls"][0]["function"]["name"], json("write_file"));
+    }
+
+    // One that takes none is told the lines, from its first answer on.
+    CHECK_EQ(rig.ask("What does the readme say?", ExpertId("writing")).reply, std::string("In words."));
+    CHECK_EQ(rig.ask("And the rest of it?", ExpertId("writing")).reply, std::string("In words."));
+    asked = stand_in_asked(none);
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK(asked[0].contains("tools"));
+        CHECK(!asked[1].contains("tools") && !asked[2].contains("tools"));
+        CHECK(has(text_of(asked[1]["messages"][0]), "WRITE:"));
+        CHECK(has(text_of(asked[2]["messages"][0]), "WRITE:"));
+    }
+}
+
+TEST(a_chat_that_outgrew_the_context_lets_go_of_what_was_said_first) {
+    // The tools a model is given in its own format are in none of the
+    // messages, and are counted with them all the same. What is said of them is
+    // an estimate on another runtime, which its server may put right.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(models.path() / "tiny.gguf",
+                                                       {{"holds", 12000}, {"says", "It fits now."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", model);
+        config.runtimes["gguf"]                  = "smallm";
+        config.experts["programming"].n_ctx      = 8192;
+        config.experts["programming"].max_tokens = -1;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    CHECK_EQ(rig.ask("What is here?", ExpertId("programming")).reply, std::string("It fits now."));
+    std::vector<json> asked = stand_in_asked(model);
+    CHECK_EQ(asked.size(), std::size_t{1});
+    if (asked.empty()) {
+        return;
+    }
+    const std::size_t tools = asked[0]["tools"].dump().size();
+    CHECK(static_cast<std::size_t>(rig.snapshot().context_used) > tools / 3);
+
+    std::vector<ChatMessage> before;
+    for (int i = 0; i < 4; ++i) {
+        before.push_back({"user", "question " + std::to_string(i) + " " + std::string(2400, 'x')});
+        before.push_back({"assistant", "answer " + std::to_string(i)});
+    }
+    rig.engine().restore_history(before);
+    const Turn turn = rig.ask("And now?", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("It fits now."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    if (!turn.actions.empty()) {
+        CHECK(has(turn.actions[0].summary, " to stay inside the context"));
+    }
+    asked = stand_in_asked(model);
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK_EQ(asked[1]["messages"].size(), std::size_t{10});
+        CHECK(asked[2]["messages"].size() < std::size_t{10});
+        CHECK(has(text_of(asked[2]["messages"].back()), "And now?"));
+    }
+}
+
+TEST(the_api_server_offers_tools_to_a_model_on_another_runtime) {
+    TempDir                     models;
+    const json                  call{{"name", "get_weather"}, {"arguments", {{"city", "Paris"}}}};
+    const std::filesystem::path model = stand_in_model(models.path() / "tiny.gguf", {{"calls", {call}}}, kToolTemplate);
+    Rig rig(script({}), [&](Config& config) {
+        config.server.enabled   = true;
+        config.server.port      = 0;
+        config.server.model     = model.string();
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    CHECK(eventually([&rig] { return rig.engine().server_status().port != 0; }, 10.0));
+    util::http::Request request;
+    request.method          = "POST";
+    request.url             = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port) + "/v1/chat/completions";
+    request.timeout_seconds = 60;
+    request.headers.push_back({"Content-Type", "application/json"});
+    json body{{"model", "tiny.gguf"},
+              {"messages", {{{"role", "user"}, {"content", "How is the weather in Paris?"}}}},
+              {"tools", {{{"type", "function"}, {"function", {{"name", "get_weather"}, {"parameters", {{"type", "object"}}}}}}}}};
+    request.body = body.dump();
+    const util::http::Response called = util::http::send(request);
+    CHECK_EQ(called.status, 200);
+    const json message = json::parse(called.body, nullptr, false)["choices"][0]["message"];
+    CHECK_EQ(message["tool_calls"][0]["function"]["name"], json("get_weather"));
+    CHECK_EQ(message["tool_calls"][0]["function"]["arguments"], json(R"({"city":"Paris"})"));
+
+    // And with what came of it, the answer.
+    body["messages"].push_back(message);
+    body["messages"].push_back({{"role", "tool"}, {"tool_call_id", message["tool_calls"][0]["id"]}, {"content", "Sunny"}});
+    request.body = body.dump();
+    CHECK(has(util::http::send(request).body, "Hello from the stand-in."));
+}
+
 MODEL_TEST(the_api_server_asks_llama_cpp_for_what_only_it_can_do) {
     // A GGUF on another runtime is asked there, as the chat asks it. Text
-    // completions, tools, schemas and embeddings are not to be had that way,
-    // and were refused for a file llama.cpp reads as well.
+    // completions, schemas and embeddings are not to be had that way, nor are
+    // tools where that runtime or the model's template takes none, and they
+    // were refused for a file llama.cpp reads as well.
     TempDir                     models;
     const std::filesystem::path model = another_name_for(harness::test_model(), models.path());
     Rig rig(script({}),
@@ -2562,6 +3008,10 @@ MODEL_TEST(the_api_server_asks_llama_cpp_for_what_only_it_can_do) {
     answered = post("/v1/embeddings", json{{"input", "Once upon a time"}});
     CHECK_EQ(answered.status, 200);
     CHECK(has(answered.body, "embedding"));
+    answered = post("/v1/chat/completions",
+                    json{{"messages", hello}, {"max_tokens", 4}, {"tools", {{{"type", "function"}, {"function", {{"name", "wave"}}}}}}});
+    CHECK(!has(answered.body, "stand-in"));
+    CHECK(!has(answered.body, "takes no tools on"));
 
     // And the chat is still where it was.
     answered = post("/v1/chat/completions", json{{"messages", hello}});

@@ -10,20 +10,24 @@ what the expert was sent, round by round, and with which key.
 
     scripted_provider.py <script.json> <log.jsonl>
 
-The script is {"replies": [...], "results": [...], "models": {...}}. A reply
+The script is {"replies": [...], "results": [...], "models": {...}}, and may
+have "counts": [...]. A reply
 is any of
 
     {"content": "...", "reasoning": "...", "finish": "stop", "pieces": 3,
      "pause": 0.2, "status": 200, "error": "...", "refusal": "...",
      "whole": true, "details": {...}, "declined": "...", "fallback": "...",
-     "sticky": "..."}
+     "sticky": "...", "calls": [{"name": "...", "arguments": {...}}],
+     "prompt": 10}
 
 where `pieces` is how many parts the content arrives in, `pause` is how long
 to wait before each, `status` other than 200 refuses the request with `error`
 as the reason, and `error` with a 200 breaks off the stream after the content.
 `refusal` is a model's own words declining, in the field OpenAI's models put
 them in, and `whole` answers in one document rather than a stream, the way a
-server that does not stream would.
+server that does not stream would. `calls` are the tools it calls after what it
+says, in chat completions alone, the arguments of each in `pieces` parts, and
+`prompt` is how many tokens it says the prompt was.
 
 For the Messages API, `finish` is the stop reason ("end_turn" unless given)
 and `details` its stop_details. `fallback` names a model that takes over from
@@ -31,6 +35,10 @@ the one asked, which declines after writing `declined`, or before writing
 anything when there is none. `sticky` names one that answers in its place
 without the one asked running at all, which is how a conversation that fell
 back before is answered.
+
+A POST to .../tokencount, where KoboldCpp says how long the prompt of a request
+is, is answered with the next of the script's "counts" and takes no reply. The
+last of them is the answer from then on.
 
 A request past the end of the script is answered "(out of script)". A GET of a
 model's own entry, .../models/<id>, is answered with the script's models[id]
@@ -62,6 +70,7 @@ def main():
     replies = list(script.get("replies") or [])
     results = script.get("results") or []
     models = script.get("models") or {}
+    counts = list(script.get("counts") or [])
     lock = threading.Lock()
 
     def record(entry):
@@ -106,6 +115,12 @@ def main():
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if self.path.endswith("/tokencount"):
+                with lock:
+                    value = (counts.pop(0) if len(counts) > 1 else counts[0]) if counts else -1
+                record({"count": body, "path": self.path})
+                self.send_json(200 if value >= 0 else 400, {"value": value})
+                return
             with lock:
                 reply = replies.pop(0) if replies else {"content": "(out of script)"}
             record({"path": self.path, "body": body, "headers": self.logged_headers()})
@@ -143,11 +158,17 @@ def main():
                 self.event({"choices": [{"delta": {"content": piece}}]})
             for piece in pieces(refusal, reply):
                 self.event({"choices": [{"delta": {"content": None, "refusal": piece}}]})
+            for index, call in enumerate(reply.get("calls") or []):
+                named = {"index": index, "id": "call_%d" % index, "type": "function",
+                         "function": {"name": call["name"], "arguments": ""}}
+                self.event({"choices": [{"delta": {"tool_calls": [named]}}]})
+                for piece in pieces(json.dumps(call.get("arguments") or {}), reply):
+                    self.event({"choices": [{"delta": {"tool_calls": [{"index": index, "function": {"arguments": piece}}]}}]})
             if reply.get("error"):
                 self.event({"error": {"message": reply["error"]}})
                 return
             self.event({"choices": [{"delta": {}, "finish_reason": reply.get("finish", "stop")}],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": tokens(reply)}})
+                        "usage": {"prompt_tokens": reply.get("prompt", 10), "completion_tokens": tokens(reply)}})
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
 

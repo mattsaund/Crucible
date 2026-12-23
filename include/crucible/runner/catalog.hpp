@@ -47,6 +47,7 @@ struct Launch {
     int                   context = 8192;
     std::vector<Card>     cards;     ///< the ones to use. None: the processor
     std::filesystem::path work;      ///< an empty folder for whatever it needs to be given in a file
+    bool                  tools = true;   ///< whether it is told how to read the model's calls: see Command
 };
 
 /// How to start one.
@@ -56,6 +57,11 @@ struct Command {
 
     std::string model = "default_model";   ///< what a request calls the model
     std::string ready = "/v1/models";      ///< answers 200 once the server listens
+
+    /// It reads the calls this model makes to the tools it is offered, and
+    /// hands them back apart from its words. Whether the model can make any
+    /// is for its template to say.
+    bool tools = true;
 
     /// What is left to do once it listens and before it is asked anything:
     /// Ollama is told of the model then. Empty for nothing.
@@ -127,6 +133,10 @@ struct Runner {
     /// Thinking is switched off by an effort of "none", not through the
     /// model's template.
     bool off_is_none = false;
+    /// Where its server says how long the prompt of a request is, for one
+    /// that would drop the start of the prompt to make room for the longest
+    /// reply allowed, and not say so.
+    std::string_view counts;
     /// It draws the same lots every time, and writes the same reply to the
     /// same prompt, unless each request says where to start.
     bool same_lots = false;
@@ -144,7 +154,7 @@ struct Runner {
 };
 
 /// llama.cpp's id: the one that is always here, and the only one that makes
-/// embeddings and answers the API server's tools and schemas.
+/// embeddings and answers the API server's schemas.
 inline constexpr const char* kLlama = "llama.cpp";
 
 /// Every runtime, llama.cpp first, in the order they are listed.
@@ -185,6 +195,19 @@ double share_of_rest(const Launch& launch);
 /// The numbers `smallm devices` gives `cards`, "2" or "1,2", out of what it
 /// printed. Empty when one of them is not in it.
 std::string smallm_devices(const std::string& printed, const std::vector<Card>& cards);
+
+/// What each of the three that want to be told calls the way a model writes a
+/// call to a tool, by its chat template: "hermes", "qwen3" and "qwen" for a
+/// Qwen 3. Empty is one it has no reader for. SGLang works most out itself.
+struct CallReader {
+    std::string_view vllm;
+    std::string_view lmdeploy;
+    std::string_view sglang = "auto";
+};
+CallReader call_reader(std::string_view chat_template);
+
+/// Whether `error` is of a version that has no reader by the name it was told.
+bool knows_no_reader(std::string_view error);
 
 }  // namespace detail
 

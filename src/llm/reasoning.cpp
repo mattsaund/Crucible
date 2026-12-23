@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
-#include <fstream>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -19,7 +18,6 @@
 
 #include "crucible/runner/format.hpp"
 #include "crucible/util/format.hpp"
-#include "crucible/util/gguf.hpp"
 
 namespace crucible::reasoning {
 namespace {
@@ -295,45 +293,6 @@ Profile from_template(const std::string& source, bool shut_here) {
     return profile;
 }
 
-namespace {
-
-/// The chat template a model on this machine was made with: a GGUF's own, a
-/// LiteRT file's, or a folder's, which is in chat_template.jinja or in
-/// tokenizer_config.json. Empty when it has none to read.
-std::string template_of(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec)) {
-        if (std::ifstream jinja(path / "chat_template.jinja", std::ios::binary); jinja) {
-            return std::string(std::istreambuf_iterator<char>(jinja), std::istreambuf_iterator<char>());
-        }
-        std::ifstream config(path / "tokenizer_config.json", std::ios::binary);
-        const json    doc = json::parse(config, nullptr, /*allow_exceptions=*/false);
-        const auto    found = doc.is_object() ? doc.find("chat_template") : doc.end();
-        if (!doc.is_object() || found == doc.end()) {
-            return {};
-        }
-        if (found->is_string()) {
-            return found->get<std::string>();
-        }
-        // A list of named templates, of which "default" is the chat's.
-        if (found->is_array()) {
-            for (const json& one : *found) {
-                if (one.is_object() && one.value("name", std::string()) == "default") {
-                    return one.value("template", std::string());
-                }
-            }
-        }
-        return {};
-    }
-    if (runner::format_of(path) == runner::Format::LiteRt) {
-        return runner::litert_template(path);
-    }
-    const std::optional<gguf::File> header = gguf::File::read(path);
-    return header ? header->text("tokenizer.chat_template") : std::string();
-}
-
-}  // namespace
-
 Profile of_local_model(const std::filesystem::path& path, bool shut_here) {
     // Kept for as long as the file is the same: rendering a template a dozen
     // times is a moment, and the box asks every time an expert is chosen in
@@ -352,7 +311,7 @@ Profile of_local_model(const std::filesystem::path& path, bool shut_here) {
     // A folder's is rendered by the server that runs it, which is told only
     // what the template's variables can say.
     std::error_code folder;
-    Profile profile = from_template(template_of(path), shut_here && !std::filesystem::is_directory(path, folder));
+    Profile profile = from_template(runner::chat_template(path), shut_here && !std::filesystem::is_directory(path, folder));
     const std::lock_guard<std::mutex> lock(mutex);
     if (known.size() > 64) {
         known.clear();

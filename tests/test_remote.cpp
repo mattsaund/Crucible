@@ -327,6 +327,91 @@ TEST(an_unbounded_chat_completions_reply_names_no_limit) {
     CHECK(!body.contains("max_completion_tokens"));
 }
 
+TEST(tools_go_to_a_server_in_the_order_they_were_written) {
+    crucible::OpenChat offered;
+    offered.messages = json::parse(R"([{"role": "system", "content": "Be brief."},
+        {"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "media_marker"}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "write_file", "arguments": "{\"path\": \"a\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Wrote a"}])");
+    offered.tools_text = R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object",)"
+                         R"("properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}])";
+    offered.parallel_tool_calls = false;
+    const std::vector<ChatMessage> none;
+    const ModelParams              params;
+    const ChatRequest              request{none, params, ""};
+    const auto                     body = [&](const Quirks& quirks = {}) {
+        return wire::openai_body("served", request, {}, quirks, {}, &offered);
+    };
+    // The path before the contents, which is not the order of the alphabet.
+    CHECK(body().find(offered.tools_text) != std::string::npos);
+    json asked = json::parse(body());
+    CHECK_EQ(asked["tools"].size(), std::size_t{1});
+    CHECK_EQ(asked["tool_choice"], json("auto"));
+    CHECK_EQ(asked["parallel_tool_calls"], json(false));
+    // The conversation as it is, calls and what came of them, but for the
+    // picture, which is a line that says there was one.
+    CHECK_EQ(asked["messages"].size(), std::size_t{4});
+    CHECK_EQ(asked["messages"][1]["content"], json("What is this?\n\n[A picture this model was not sent]"));
+    CHECK_EQ(asked["messages"][2], offered.messages[2]);
+    CHECK_EQ(asked["messages"][3], offered.messages[3]);
+
+    // One it must call is named, unless the server has said it cannot be.
+    offered.must_call = "write_file";
+    asked             = json::parse(body());
+    CHECK_EQ(asked["tool_choice"]["function"]["name"], json("write_file"));
+    Quirks quirks;
+    quirks.no_named_tool = true;
+    asked                = json::parse(body(quirks));
+    CHECK_EQ(asked["tool_choice"], json("auto"));
+
+    // Nothing is said of tools in a round that is offered none.
+    offered.tool_choice = "none";
+    asked               = json::parse(body());
+    CHECK(!asked.contains("tools") && !asked.contains("tool_choice") && !asked.contains("parallel_tool_calls"));
+    offered.tool_choice = "auto";
+    offered.tools_text.clear();
+    CHECK(!json::parse(body()).contains("tools"));
+}
+
+TEST(a_prompt_that_does_not_fit_is_known_in_every_servers_words) {
+    // As each of them says it of 4599 tokens for a context of 2048.
+    for (const char* said : {
+             "request (4599 tokens) exceeds the available context size (2048 tokens), try increasing it",
+             "the prompt does not fit in the context window",
+             "Sequence 3 with 4599 tokens exceeds the total KV cache capacity of 2048 tokens.",
+             "The prompt has 4599 tokens, but the model takes at most 2048, prompt and answer (`--max-model-len`).",
+             "Prompt length 4597 exceeds the available context size of 2048 tokens (this model's maximum context length)",
+             "litert_lm._ffi.LiteRtLmError: RESOURCE_EXHAUSTED: Input token ids are too long. Exceeding the maximum "
+             "number of tokens allowed: 4599 >= 2048",
+             "This model's maximum context length is 2048 tokens. However, your prompt contains at least 2049 input "
+             "tokens, which exceeds this limit even without any output tokens.",
+             "Requested token count exceeds the model's maximum context length. You requested a total of 3009 tokens: "
+             "1109 tokens from the input messages and 1900 tokens for the completion.",
+             "Input length (4579) must be smaller than the model context length (2048).",
+             "The prompt is 4599 tokens long, and the context length is 2048",
+         }) {
+        if (!wire::over_context(said)) {
+            harness::report_failure(__FILE__, __LINE__, std::string("not known to be too long: ") + said);
+        }
+    }
+    CHECK(!wire::over_context("This model does not support tools"));
+    CHECK(!wire::over_context("max_tokens must be at least 1"));
+    CHECK(!wire::over_context(""));
+
+    CHECK_EQ(wire::largest_number("request (4599 tokens) exceeds the available context size (2048 tokens)"), 4599);
+    CHECK_EQ(wire::largest_number("Input length (4579) must be smaller than the model context length (2048)."), 4579);
+    CHECK_EQ(wire::largest_number("the prompt does not fit in the context window"), 0);
+    CHECK_EQ(wire::largest_number("at 99999999999999999999999"), 1'000'000'000);
+
+    // Two of them say so in a stream that began as if all were well, one as an
+    // object and one as text.
+    CHECK_EQ(wire::parse_openai(R"({"error":{"message":"Sequence 3 with 4599 tokens exceeds","code":null}})").error,
+             std::string("Sequence 3 with 4599 tokens exceeds"));
+    CHECK_EQ(wire::parse_openai(R"({"error": "Input token ids are too long."})").error,
+             std::string("Input token ids are too long."));
+}
+
 TEST(a_quirk_reshapes_a_chat_completions_request) {
     ModelParams params;
     params.max_tokens = 300;
@@ -473,6 +558,36 @@ TEST(a_chat_completions_stream_reports_usage_from_the_chunk_with_no_choices) {
     CHECK_EQ(event.thought, -1);
     CHECK_EQ(wire::parse_openai(R"({"choices":[],"usage":{"prompt_tokens":25,"completion_tokens":70,
         "completion_tokens_details":{"reasoning_tokens":61}}})").thought, 61);
+}
+
+TEST(a_call_is_read_in_every_shape_a_server_sends_one) {
+    // Its name first and its arguments in pieces, as OpenAI does.
+    const auto first = wire::parse_openai(R"({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c9","type":"function",
+        "function":{"name":"read_file","arguments":""}}]}}]})");
+    CHECK_EQ(first.calls.size(), std::size_t{1});
+    if (!first.calls.empty()) {
+        CHECK_EQ(first.calls[0].index, 1);
+        CHECK_EQ(first.calls[0].id, std::string("c9"));
+        CHECK_EQ(first.calls[0].name, std::string("read_file"));
+        CHECK(first.calls[0].arguments.empty());
+    }
+    const auto more = wire::parse_openai(
+        R"({"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"pa"}}]}}]})");
+    CHECK(more.calls.size() == 1 && more.calls[0].name.empty() && more.calls[0].arguments == "{\"pa");
+    // Whole, two at once and not numbered, with the arguments as they are.
+    const auto whole = wire::parse_openai(R"({"choices":[{"delta":{"content":null,"tool_calls":[
+        {"id":"a","function":{"name":"one","arguments":{"path":"x"}}},
+        {"id":"b","function":{"name":"two","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})");
+    CHECK_EQ(whole.calls.size(), std::size_t{2});
+    if (whole.calls.size() == 2) {
+        CHECK_EQ(whole.calls[0].arguments, std::string(R"({"path":"x"})"));
+        CHECK_EQ(whole.calls[1].index, 1);
+    }
+    CHECK_EQ(whole.stop, std::string("tool_calls"));
+    // And with an answer that did not stream.
+    const auto answered = wire::parse_reply("openai", R"({"choices":[{"message":{"content":null,
+        "tool_calls":[{"id":"a","type":"function","function":{"name":"one","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})");
+    CHECK(answered.size() == 1 && answered[0].calls.size() == 1 && answered[0].calls[0].name == "one");
 }
 
 TEST(a_chat_completions_refusal_is_read_in_both_its_shapes) {
