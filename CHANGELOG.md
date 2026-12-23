@@ -50,7 +50,13 @@ brought up to the app.
   expert is shown stay out of what it writes back, and "EDIT: Added a note" is
   its answer rather than a call that fails.
 - **A prompt is not over while a file it asked for is missing.** The expert is
-  told which one, or that none of its edits went in, before it may finish.
+  told which one, or that nothing was changed at all, before it may finish. One
+  that keeps the work is reminded of the next step it named itself.
+- **A poem, a guide or a letter is written once.** Asked for one, gpt-oss was
+  sent back to check its files, wrote all of it again into one, and a line
+  about that file took the place of the text you were reading.
+- **flint's builds do not end with nothing done.** It put its own tags round the
+  line that reads or writes a file, and none of those calls were run.
 - **Two files in one reply are two files.** The second was written into the end
   of the first.
 - **A provider that cannot be asked passes the prompt on** to the next best
@@ -68,6 +74,9 @@ brought up to the app.
 - **A model that will not load says why**, however llama.cpp puts it, and the
   next expert takes the prompt. It used to leave its seat loading for good.
 - **Picking an expert leaves the API server's embeddings model loaded.**
+- **Drop-downs, sliders and the Bench chart look like the rest of the app.** The
+  drop-downs were the desktop's gray boxes, the training sliders were blue, and
+  the chart's labels ran past the edge.
 - **The log says where the time went.** Each part of the start, each load with
   how much went to which card and how fast, and anything that held the window
   for more than 80 ms. The log of the run before is kept beside it.
