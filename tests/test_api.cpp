@@ -167,9 +167,12 @@ TEST(the_surface_lists_what_it_understands) {
     // that drifts from the implementation is worse than no list, because an
     // interface believes it. Asked in a data folder of its own: trainer.remove
     // takes no parameters, and asked here it took away the training
-    // environment of whoever ran the suite.
+    // environment of whoever ran the suite. And with nobody to ask what is
+    // newest: GitHub answers an address sixty times an hour.
     const TempDir        temp;
     const ScopedDataHome scoped(temp.path());
+    const ScopedSetting  runners("CRUCIBLE_RUNNERS_URL", "file://" + (temp.path() / "nobody").generic_string());
+    const ScopedSetting  llama("CRUCIBLE_RELEASES_URL", "file://" + (temp.path() / "nobody").generic_string());
     for (const std::string& method : listed) {
         const json one = ask(surface, json{{"id", 1}, {"method", method}}.dump());
         const std::string error = one.value("error", std::string{});
@@ -230,7 +233,7 @@ TEST(an_action_with_something_slow_in_it_leaves_that_for_another_thread) {
 
     // What waits on the network is a lookup, which never has the window's
     // thread at all.
-    for (const char* const method : {"llama.check", "mlx.check", "llama.remove", "shelf.archive"}) {
+    for (const char* const method : {"llama.check", "mlx.check", "runners.check", "llama.remove", "shelf.archive"}) {
         CHECK(surface.prepare(json{{"id", 1}, {"method", method}}.dump()).background);
     }
 }

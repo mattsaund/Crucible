@@ -85,6 +85,8 @@ struct Quirks {
                                      ///< a server whose own default is short
     bool local_sampling    = false;  ///< a server on this machine, given top_k,
                                      ///< min_p and the repetition penalty too
+    bool effort_switches   = false;  ///< hears no switch for thinking but the
+                                     ///< effort "none": Ollama
 
     // The Messages shape, through a gateway that is not Anthropic's own.
     bool no_fallbacks     = false;
@@ -131,14 +133,26 @@ public:
     /// a turn may be halfway through a request on one.
     ChatModel* model(const ModelParams& params, std::string& error);
 
-    /// A model served on this machine by something that speaks the
-    /// chat-completions API at `base_url` -- MLX's server, see
-    /// mlx_server.hpp. Text only, with the context `context_tokens` it was
+    /// A model served on this machine by one of the runtimes in
+    /// runner/catalog.hpp, which all speak the chat-completions API.
+    struct LocalServer {
+        std::string           base_url;                      ///< "http://127.0.0.1:1234/v1"
+        std::string           id         = "mlx";            ///< the runtime, and what it is
+        std::string           name       = "MLX";            ///< called when something fails
+        std::string           model_name = "default_model";  ///< what a request calls the model
+        std::filesystem::path model;             ///< the file or folder it serves
+        int                   context_tokens = 0;            ///< what it was given
+        bool                  wants_limit    = true;    ///< see runner::Runner, for these three
+        bool                  plain_sampling = false;
+        bool                  off_is_none    = false;
+    };
+
+    /// The model such a server serves. Text only, with the context it was
     /// given rather than the 128k assumed of a provider that will not say,
-    /// and asked one request at a time: it is one model in one memory.
-    /// `model` is the folder it serves, whose template says what effort and
-    /// thinking it takes (reasoning::of_local_model).
-    ChatModel* local_server(const std::string& base_url, int context_tokens, const std::filesystem::path& model);
+    /// and asked one request at a time: it is one model in one memory. The
+    /// model's own template says what effort and thinking it takes
+    /// (reasoning::of_local_model).
+    ChatModel* local_server(const LocalServer& server);
 
     /// Take the provider list from `config`. What was learned about their
     /// models is kept unless the providers themselves changed.
@@ -292,6 +306,10 @@ std::vector<Event> parse_reply(std::string_view kind, std::string_view body);
 /// Whether a stop reason says the answer was withheld rather than finished:
 /// the model, or a filter in front of it, declined.
 bool withheld(std::string_view stop);
+
+/// Whether a refusal says the prompt and the longest reply allowed do not fit
+/// the model's context together.
+bool over_context(std::string_view message);
 
 /// Learn from a refused request. True when `quirks` changed, which is the
 /// signal that sending it again is worth doing.

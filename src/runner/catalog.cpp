@@ -1,0 +1,767 @@
+// SPDX-License-Identifier: MIT
+#include "crucible/runner/catalog.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <system_error>
+
+#include <nlohmann/json.hpp>
+
+#include "crucible/runner/ollama.hpp"
+#include "crucible/util/log.hpp"
+#include "crucible/util/subprocess.hpp"
+
+namespace crucible::runner {
+namespace {
+
+using json  = nlohmann::json;
+using Names = std::vector<std::string>;
+namespace fs = std::filesystem;
+
+// --- which machines ---------------------------------------------------------
+
+std::string runs_anywhere(const Machine&) { return {}; }
+
+/// CUDA 13's wheels, which is what the Python runtimes publish now.
+std::string needs_cuda13(const Machine& machine) {
+    if (machine.nvidia.empty()) {
+        return "Needs an NVIDIA card";
+    }
+    if (machine.cuda > 0 && machine.cuda < 130) {
+        return "Needs a newer NVIDIA driver, 580 or later";
+    }
+    return {};
+}
+
+std::string linux_with_cuda(const Machine& machine) {
+    return machine.linux() ? needs_cuda13(machine) : "Linux only";
+}
+
+/// SGLang compiles kernels for the card as it first runs them. It brings
+/// NVIDIA's compiler, which needs one for the rest of the code.
+std::string needs_sglang(const Machine& machine) {
+    const std::string first = linux_with_cuda(machine);
+    return !first.empty() ? first : machine.gxx.empty() ? "Needs g++ 15 or older" : std::string();
+}
+
+/// One file for every system starts, on a Mac, by compiling the part of
+/// itself that starts it.
+std::string needs_llamafile(const Machine& machine) {
+    return machine.macos() && !machine.mac_tools ? "Needs Apple's command line tools" : std::string();
+}
+
+// --- which files of a release ------------------------------------------------
+
+bool starts(std::string_view text, std::string_view with) { return text.substr(0, with.size()) == with; }
+
+bool ends(std::string_view text, std::string_view with) {
+    return text.size() >= with.size() && text.substr(text.size() - with.size()) == with;
+}
+
+/// The first of `wanted` that is in `names`, alone.
+Names first_of(const Names& names, const Names& wanted) {
+    for (const std::string& one : wanted) {
+        if (std::find(names.begin(), names.end(), one) != names.end()) {
+            return {one};
+        }
+    }
+    return {};
+}
+
+/// "x86_64-unknown-linux-gnu": what Rust's programs call this machine.
+std::string triple(const Machine& machine) {
+    const std::string arch = machine.arm64() ? "aarch64" : "x86_64";
+    return arch + (machine.macos() ? "-apple-darwin" : machine.windows() ? "-pc-windows-msvc" : "-unknown-linux-gnu");
+}
+
+Names pick_by_triple(const Names& names, const Machine& machine, const std::string& program) {
+    return first_of(names, {program + "-" + triple(machine) + (machine.windows() ? ".zip" : ".tar.gz")});
+}
+
+Names pick_smallm(const Machine& machine, const Names& names) { return pick_by_triple(names, machine, "smallm"); }
+
+Names pick_uv(const Machine& machine, const Names& names) { return pick_by_triple(names, machine, "uv"); }
+
+/// llama.cpp's own builds: "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz". For
+/// an NVIDIA card, the one for the newest CUDA its driver runs, and the CUDA
+/// libraries that go with it, which are an archive of their own.
+Names pick_llama_server(const Machine& machine, const Names& names) {
+    const std::string arch = machine.arm64() ? "-arm64" : "-x64";
+    const std::string tail = arch + (machine.windows() ? ".zip" : ".tar.gz");
+    const std::string system = machine.macos() ? "-bin-macos" : machine.windows() ? "-bin-win" : "-bin-ubuntu";
+    const auto        build  = [&](const std::string& kind) -> std::string {
+        for (const std::string& name : names) {
+            if (starts(name, "llama-") && ends(name, system + kind + tail)) {
+                return name;
+            }
+        }
+        return {};
+    };
+    if (machine.macos()) {
+        const std::string name = build("");
+        return name.empty() ? Names{} : Names{name};
+    }
+    if (machine.cuda > 0) {
+        // "...-cuda-13.5-x64...", the most this driver runs.
+        std::string best;
+        int         most = 0;
+        for (const std::string& name : names) {
+            const std::size_t at = name.find(system + "-cuda-");
+            if (!starts(name, "llama-") || at == std::string::npos || !ends(name, tail)) {
+                continue;
+            }
+            int major = 0;
+            int minor = 0;
+            if (std::sscanf(name.c_str() + at + system.size() + 6, "%d.%d", &major, &minor) != 2) {
+                continue;
+            }
+            if (const int cuda = major * 10 + minor; cuda <= machine.cuda && cuda > most) {
+                most = cuda;
+                best = name;
+            }
+        }
+        if (!best.empty()) {
+            const std::string wanted = best.substr(best.find("-cuda-"));
+            for (const std::string& name : names) {
+                if (starts(name, "cudart-") && ends(name, wanted)) {
+                    return {best, name};
+                }
+            }
+        }
+    }
+    if (machine.amd) {
+        for (const std::string& name : names) {
+            if (starts(name, "llama-") && name.find(system + "-rocm-") != std::string::npos && ends(name, tail)) {
+                return {name};
+            }
+        }
+    }
+    if (machine.intel && machine.nvidia.empty()) {
+        for (const char* kind : {"-sycl-fp16", "-sycl"}) {
+            if (const std::string name = build(kind); !name.empty()) {
+                return {name};
+            }
+        }
+    }
+    for (const char* kind : {"-vulkan", "", "-cpu"}) {
+        if (const std::string name = build(kind); !name.empty()) {
+            return {name};
+        }
+    }
+    return {};
+}
+
+Names pick_koboldcpp(const Machine& machine, const Names& names) {
+    if (machine.macos()) {
+        return machine.arm64() ? first_of(names, {"koboldcpp-mac-arm64"}) : Names{};
+    }
+    if (!machine.x64()) {
+        return {};
+    }
+    const bool cuda = machine.cuda >= 120;
+    if (machine.windows()) {
+        return first_of(names, cuda ? Names{"koboldcpp.exe"} : Names{"koboldcpp-nocuda.exe"});
+    }
+    return first_of(names, cuda ? Names{"koboldcpp-linux-x64"} : Names{"koboldcpp-linux-x64-nocuda"});
+}
+
+/// "llamafile-0.10.7", and neither the zip nor the one without its graphics
+/// libraries beside it.
+Names pick_llamafile(const Machine&, const Names& names) {
+    for (const std::string& name : names) {
+        if (starts(name, "llamafile-") && !ends(name, ".zip") && name.find("thin") == std::string::npos) {
+            return {name};
+        }
+    }
+    return {};
+}
+
+Names pick_ollama(const Machine& machine, const Names& names) {
+    if (machine.macos()) {
+        return first_of(names, {"ollama-darwin.tgz"});
+    }
+    const std::string base = std::string("ollama-") + (machine.windows() ? "windows-" : "linux-")
+                           + (machine.arm64() ? "arm64" : "amd64");
+    const std::string end  = machine.windows() ? ".zip" : ".tar.zst";
+    Names             out  = first_of(names, {base + end});
+    if (!out.empty() && machine.amd && machine.nvidia.empty()) {
+        for (const std::string& more : first_of(names, {base + "-rocm" + end})) {
+            out.push_back(more);
+        }
+    }
+    return out;
+}
+
+/// "mistralrs-cuda132-sm120-x86_64-unknown-linux-gnu.tar.gz": built for one
+/// CUDA and one generation of cards. A build runs on its own generation and
+/// the ones after it, so the machine's oldest card says which.
+Names pick_mistralrs(const Machine& machine, const Names& names) {
+    if (machine.macos()) {
+        return machine.arm64() ? first_of(names, {"mistralrs-metal-aarch64-apple-darwin.tar.gz"}) : Names{};
+    }
+    if (machine.linux() && machine.cuda > 0) {
+        const std::string tail = "-" + triple(machine) + ".tar.gz";
+        std::string       best;
+        int               best_cuda = 0;
+        int               best_card = 0;
+        for (const std::string& name : names) {
+            int cuda = 0;
+            int card = 0;
+            if (!ends(name, tail) || std::sscanf(name.c_str(), "mistralrs-cuda%d-sm%d-", &cuda, &card) != 2) {
+                continue;
+            }
+            if (cuda > machine.cuda || card > machine.least_capability()) {
+                continue;
+            }
+            if (cuda > best_cuda || (cuda == best_cuda && card > best_card)) {
+                best      = name;
+                best_cuda = cuda;
+                best_card = card;
+            }
+        }
+        if (!best.empty()) {
+            return {best};
+        }
+    }
+    return first_of(names, {"mistralrs-cpu-" + triple(machine) + (machine.windows() ? ".zip" : ".tar.gz")});
+}
+
+// --- what is left to do once the files are out ---------------------------------
+
+/// KoboldCpp is one file that unpacks itself into a temporary folder at every
+/// start, a gigabyte each time. It can do that once and for all, and is then
+/// started from where it is.
+bool settle_koboldcpp(const fs::path& folder, const std::function<bool()>& cancel, std::string& error) {
+    std::error_code ec;
+    fs::path        packed;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        if (starts(it->path().filename().string(), "koboldcpp")) {
+            packed = it->path();
+        }
+    }
+    if (packed.empty()) {
+        error = "the download holds no KoboldCpp";
+        return false;
+    }
+    const fs::path  out = folder / "app";
+    const util::Ran ran = util::run({packed.string(), "--unpack", out.string()}, folder, {}, 900, cancel);
+    if (ran.stopped) {
+        error = "stopped";
+        return false;
+    }
+    if (!ran.started || ran.status != 0 || !fs::is_directory(out, ec)) {
+        error = "KoboldCpp would not unpack" + (ran.error.empty() ? std::string() : ": " + ran.error);
+        return false;
+    }
+    fs::remove(packed, ec);
+    return true;
+}
+
+// --- how each is started ------------------------------------------------------
+
+/// The cards a program is to see: NVIDIA's by the names their driver gives
+/// them, and of others all there are, which is nearly always one. A program
+/// shown one card calls it its first, whichever it is.
+void show_cards(const Launch& launch, Command& out) {
+    std::string nvidia;
+    for (const Card& card : launch.cards) {
+        if (!card.uuid.empty()) {
+            nvidia += (nvidia.empty() ? "" : ",") + card.uuid;
+        }
+    }
+    out.env.push_back("CUDA_VISIBLE_DEVICES=" + nvidia);
+    if (launch.cards.empty()) {
+        // The processor alone, for the ones that look for cards themselves.
+        out.env.insert(out.env.end(), {"GGML_VK_VISIBLE_DEVICES=", "HIP_VISIBLE_DEVICES=", "ROCR_VISIBLE_DEVICES="});
+    }
+}
+
+bool on_nvidia(const Launch& launch) { return !launch.cards.empty() && !launch.cards.front().uuid.empty(); }
+
+/// The model under a name of its own in the runtime's working folder, for one
+/// that looks around the model's folder or wants it in a place of its own. A
+/// link, so nothing is copied.
+bool link_model(const fs::path& model, const fs::path& at, std::string& error) {
+    std::error_code ec;
+    fs::create_directories(at.parent_path(), ec);
+    fs::remove(at, ec);
+    fs::create_symlink(model, at, ec);
+    if (ec) {
+        // Windows gives links to administrators only, and a second name for a
+        // file on the same disk to everybody.
+        ec.clear();
+        fs::create_hard_link(model, at, ec);
+    }
+    if (ec) {
+        error = "the model could not be linked into " + at.parent_path().string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+/// mlx-lm's own server, in Crucible's training environment on a Mac.
+bool command_mlx(const Launch& launch, Command& out, std::string&) {
+    // "default_model" in every request is the model it was started with; the
+    // path is the one place the model is named.
+    out.argv = {launch.program.string(), "-m", "mlx_lm.server", "--model", launch.model.string(),
+                "--host", "127.0.0.1", "--port", std::to_string(launch.port)};
+    return true;
+}
+
+bool command_smallm(const Launch& launch, Command& out, std::string&) {
+    out.argv = {launch.program.string(), "serve", launch.model.string(), "--host", "127.0.0.1",
+                "--port", std::to_string(launch.port), "--ctx", std::to_string(launch.context), "--parallel", "1"};
+    out.ready = "/health";
+    if (launch.cards.empty()) {
+        out.argv.insert(out.argv.end(), {"--device", "cpu"});
+        return true;
+    }
+    // It has numbers of its own for the cards, which it prints.
+    const util::Ran   ran     = util::run({launch.program.string(), "devices"}, {}, {}, 30);
+    const std::string numbers = detail::smallm_devices(ran.output, launch.cards);
+    out.argv.insert(out.argv.end(), {"--device", numbers.empty() ? std::string("auto") : numbers});
+    return true;
+}
+
+bool command_llama_server(const Launch& launch, Command& out, std::string&) {
+    out.argv = {launch.program.string(), "--model", launch.model.string(), "--host", "127.0.0.1",
+                "--port", std::to_string(launch.port), "--ctx-size", std::to_string(launch.context),
+                "--parallel", "1", "--jinja", "--no-webui"};
+    out.ready = "/health";
+    if (launch.cards.empty()) {
+        out.argv.insert(out.argv.end(), {"--device", "none", "--n-gpu-layers", "0"});
+    }
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_koboldcpp(const Launch& launch, Command& out, std::string&) {
+    out.argv = {launch.program.string(), "--model", launch.model.string(), "--host", "127.0.0.1",
+                "--port", std::to_string(launch.port), "--contextsize", std::to_string(launch.context),
+                "--skiplauncher", "--quiet", "--jinja"};
+    if (launch.cards.empty()) {
+        out.argv.push_back("--usecpu");
+    } else if (on_nvidia(launch)) {
+        out.argv.push_back("--usecuda");
+        if (launch.cards.size() == 1) {
+            out.argv.push_back("0");
+        }
+    } else {
+        out.argv.push_back("--usevulkan");
+    }
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_llamafile(const Launch& launch, Command& out, std::string&) {
+#if !defined(_WIN32)
+    // One file for every system: to this one it is a shell script that
+    // starts the rest of itself.
+    out.argv = {"sh"};
+#endif
+    out.argv.insert(out.argv.end(),
+                    {launch.program.string(), "--server", "--model", launch.model.string(), "--host", "127.0.0.1",
+                     "--port", std::to_string(launch.port), "-c", std::to_string(launch.context), "--jinja"});
+    out.ready = "/health";
+    if (launch.cards.empty()) {
+        out.argv.insert(out.argv.end(), {"--gpu", "disable"});
+    }
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_ollama(const Launch& launch, Command& out, std::string&) {
+    // Its models live in a store of its own, where a model is named by what
+    // is in it. The file is linked in under that name rather than copied,
+    // and Ollama told of it once it listens.
+    const fs::path store = launch.folder.parent_path() / "store";
+    out.argv             = {launch.program.string(), "serve"};
+    out.model            = "crucible";
+    out.ready            = "/api/version";
+    out.env              = {"OLLAMA_HOST=127.0.0.1:" + std::to_string(launch.port),
+                            "OLLAMA_MODELS=" + store.string(),
+                            "OLLAMA_CONTEXT_LENGTH=" + std::to_string(launch.context),
+                            "OLLAMA_KEEP_ALIVE=-1",
+                            "OLLAMA_NUM_PARALLEL=1",
+                            "OLLAMA_MAX_LOADED_MODELS=1",
+                            "OLLAMA_NO_CLOUD=1",
+                            "OLLAMA_NOPRUNE=1"};
+    out.once_up = [store, model = launch.model, name = out.model](const std::string& base,
+                                                                  const std::function<bool()>& cancel,
+                                                                  std::string& error) {
+        return ollama::tell_of(base, store, model, name, cancel, error);
+    };
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_mistralrs(const Launch& launch, Command& out, std::string& error) {
+    out.argv = {launch.program.string(), "serve", "--host", "127.0.0.1", "--port", std::to_string(launch.port),
+                "--no-ui", "--token-source", "none", "--max-seqs", "1",
+                // Its own choice is nearly the whole card, and what is left is
+                // then too little to work in.
+                "--kv-cache", std::to_string(launch.context) + "tokens"};
+    if (launch.format == Format::Gguf) {
+        // It looks for a projector beside the model, and gives up over a
+        // folder with several: a folder with the one model in it.
+        const fs::path alone = launch.work / launch.model.filename();
+        if (!link_model(launch.model, alone, error)) {
+            return false;
+        }
+        out.argv.insert(out.argv.end(), {"--max-model-len", std::to_string(launch.context), "--format", "gguf",
+                                         "-m", launch.work.string(), "-f", launch.model.filename().string()});
+    } else {
+        out.argv.insert(out.argv.end(), {"-m", launch.model.string()});
+    }
+    if (launch.cards.empty()) {
+        out.argv.push_back("--cpu");
+        // Without the cache made for cards, which the processor has none of.
+        const auto cache = std::find(out.argv.begin(), out.argv.end(), "--kv-cache");
+        out.argv.erase(cache, cache + 2);
+    }
+    out.model = "default";
+    show_cards(launch, out);
+#if defined(__linux__)
+    out.env.push_back("LD_LIBRARY_PATH=" + (launch.program.parent_path() / "lib").string());
+#endif
+    return true;
+}
+
+/// Its environment's folder of programs first on PATH: some of these start
+/// tools they installed by name.
+void in_environment(const Launch& launch, Command& out) {
+    const char* path = std::getenv("PATH");
+#if defined(_WIN32)
+    const char separator = ';';
+#else
+    const char separator = ':';
+#endif
+    out.env.push_back("PATH=" + launch.program.parent_path().string()
+                      + (path != nullptr ? separator + std::string(path) : std::string()));
+}
+
+/// Where sockets go: a path of more than about a hundred letters cannot name
+/// one, and the runtime's own folder is well past that.
+std::string short_folder() {
+    std::error_code ec;
+    const fs::path  folder = fs::temp_directory_path(ec);
+    return ec ? std::string("/tmp") : folder.string();
+}
+
+std::string figure(double value) {
+    std::ostringstream out;
+    out.precision(3);
+    out << std::fixed << value;
+    return out.str();
+}
+
+bool command_vllm(const Launch& launch, Command& out, std::string&) {
+    out.argv = {launch.program.string(), "-m", "vllm.entrypoints.cli.main", "serve", launch.model.string(),
+                "--served-model-name", out.model, "--host", "127.0.0.1", "--port", std::to_string(launch.port),
+                "--max-model-len", std::to_string(launch.context), "--max-num-seqs", "1",
+                "--gpu-memory-utilization", figure(detail::share_of_card(launch))};
+    out.env = {"VLLM_NO_USAGE_STATS=1", "VLLM_RPC_BASE_PATH=" + short_folder()};
+    in_environment(launch, out);
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_sglang(const Launch& launch, Command& out, std::string&) {
+    out.argv = {launch.program.string(), "-m", "sglang.launch_server", "--model-path", launch.model.string(),
+                "--served-model-name", out.model, "--host", "127.0.0.1", "--port", std::to_string(launch.port),
+                "--context-length", std::to_string(launch.context), "--max-running-requests", "1",
+                "--mem-fraction-static", figure(detail::share_of_card(launch)), "--log-level", "warning",
+                // Its other choices want NVIDIA's whole toolkit installed.
+                "--attention-backend", "triton", "--sampling-backend", "pytorch"};
+    // So does a kernel for DeepSeek's largest, to be so much as looked at.
+    out.env = {"SGLANG_ENABLE_JIT_DEEPGEMM=0"};
+    if (const std::string gxx = machine_here().gxx; !gxx.empty()) {
+        out.env.insert(out.env.end(), {"CXX=" + gxx, "NVCC_CCBIN=" + gxx});
+    }
+    in_environment(launch, out);
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_transformers(const Launch& launch, Command& out, std::string&) {
+    const fs::path script = launch.program.parent_path()
+#if defined(_WIN32)
+                          / "transformers.exe";
+    out.argv = {script.string()};
+#else
+                          / "transformers";
+    out.argv = {launch.program.string(), script.string()};
+#endif
+    out.argv.insert(out.argv.end(), {"serve", launch.model.string(), "--host", "127.0.0.1", "--port",
+                                     std::to_string(launch.port), "--max-model-len", std::to_string(launch.context),
+                                     "--device", launch.cards.empty() ? "cpu" : "auto"});
+    out.model = launch.model.string();
+    // Kernels it would fetch from the hub as the model loads.
+    out.env = {"USE_HUB_KERNELS=NO"};
+    in_environment(launch, out);
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_exllamav3(const Launch& launch, Command& out, std::string& error) {
+    // TabbyAPI is told everything in a file.
+    const json config{
+        {"network", {{"host", "127.0.0.1"}, {"port", launch.port}, {"disable_auth", true},
+                     {"allowed_origins", json::array()}, {"disable_fetch_requests", true}, {"web_ui", false}}},
+        {"model", {{"model_dir", launch.model.parent_path().string()}, {"model_name", launch.model.filename().string()},
+                   {"max_seq_len", launch.context}, {"cache_size", launch.context}}}};
+    const fs::path file = launch.work / "config.yml";
+    std::ofstream  write(file, std::ios::binary | std::ios::trunc);
+    write << config.dump(2) << '\n';   // JSON is YAML
+    write.close();
+    if (!write) {
+        error = file.string() + " could not be written";
+        return false;
+    }
+    out.argv  = {launch.program.string(), (launch.folder / "app" / "main.py").string(), "--config", file.string()};
+    out.model = launch.model.filename().string();
+    in_environment(launch, out);
+    show_cards(launch, out);
+    return true;
+}
+
+// --- the packages of the Python ones -------------------------------------------
+
+Packages packages_vllm(const Machine&) { return {"vllm", {}, "3.12", {}, false, {}}; }
+Packages packages_sglang(const Machine&) { return {"sglang", {}, "3.12", {}, false, {}}; }
+
+Packages packages_transformers(const Machine&) {
+    return {"transformers", "serving", "3.12", {"torch", "accelerate"}, true, {}};
+}
+
+Packages packages_exllamav3(const Machine& machine) {
+    return {"exllamav3", machine.cuda >= 130 ? "cu13" : "cu12", "3.12", {}, false, "theroyallab/tabbyAPI"};
+}
+
+std::string needs_exllamav3(const Machine& machine) {
+    if (machine.macos() || !machine.x64()) {
+        return "Linux and Windows only";
+    }
+    return machine.nvidia.empty() ? "Needs an NVIDIA card" : std::string();
+}
+
+std::string needs_mac(const Machine& machine) {
+    return machine.macos() && machine.arm64() ? std::string() : "Apple silicon only";
+}
+
+std::vector<Runner> make_catalog() {
+    std::vector<Runner> all;
+    const auto add = [&all]() -> Runner& { return all.emplace_back(); };
+    {
+        Runner& r = add();
+        r.id = kLlama, r.name = "llama.cpp", r.about = "Built in", r.terms = "MIT";
+        r.page  = "https://github.com/ggml-org/llama.cpp";
+        r.reads = {Format::Gguf}, r.source = Source::BuiltIn, r.needs = runs_anywhere;
+    }
+    {
+        Runner& r = add();
+        r.id = "mlx", r.name = "MLX", r.about = "Apple's own", r.terms = "MIT";
+        r.page  = "https://github.com/ml-explore/mlx-lm";
+        r.reads = {Format::Mlx, Format::Safetensors}, r.source = Source::Trainer, r.needs = needs_mac;
+        r.command = command_mlx, r.wants_limit = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "smallm", r.name = "SmaLLM", r.about = "Small models, any card or processor", r.terms = "MIT";
+        r.page       = "https://github.com/mattsaund/SmaLLM";
+        r.reads      = {Format::Gguf}, r.needs = runs_anywhere;
+        r.repository = "mattsaund/SmaLLM", r.pick = pick_smallm, r.program = "smallm", r.command = command_smallm;
+        r.divides    = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "llama-server", r.name = "llama-server", r.about = "llama.cpp's own, for AMD and Intel cards too";
+        r.page  = "https://github.com/ggml-org/llama.cpp/tree/master/tools/server", r.terms = "MIT";
+        r.reads = {Format::Gguf}, r.needs = runs_anywhere;
+        r.repository = "ggml-org/llama.cpp", r.points_to = "nightly-tag.txt";
+        r.pick = pick_llama_server, r.program = "llama-server", r.command = command_llama_server;
+        r.divides = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "koboldcpp", r.name = "KoboldCpp", r.about = "llama.cpp for long chats and stories";
+        r.page  = "https://github.com/LostRuins/koboldcpp", r.terms = "AGPL-3.0";
+        r.reads = {Format::Gguf};
+        r.needs = [](const Machine& m) {
+            return m.windows() || m.macos() == m.arm64() ? std::string() : std::string("No build for this machine");
+        };
+        r.repository = "LostRuins/koboldcpp", r.pick = pick_koboldcpp, r.program = "koboldcpp-launcher";
+        r.settle = settle_koboldcpp, r.command = command_koboldcpp, r.wants_limit = true, r.divides = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "llamafile", r.name = "llamafile", r.about = "llama.cpp in one file, from Mozilla", r.terms = "Apache-2.0";
+        r.page  = "https://github.com/mozilla-ai/llamafile";
+        r.reads = {Format::Gguf}, r.needs = needs_llamafile;
+        r.repository = "mozilla-ai/llamafile", r.pick = pick_llamafile, r.program = "llamafile";
+        r.command = command_llamafile, r.divides = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "ollama", r.name = "Ollama", r.about = "With a store of its own", r.terms = "MIT";
+        r.page  = "https://github.com/ollama/ollama";
+        r.reads = {Format::Gguf}, r.needs = runs_anywhere;
+        r.repository = "ollama/ollama", r.pick = pick_ollama, r.program = "ollama";
+        r.command = command_ollama, r.off_is_none = true, r.divides = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "mistralrs", r.name = "mistral.rs", r.about = "GGUF and Huggingface models, in Rust", r.terms = "MIT";
+        r.page  = "https://github.com/EricLBuehler/mistral.rs";
+        r.reads = {Format::Gguf, Format::Safetensors}, r.needs = runs_anywhere;
+        r.repository = "EricLBuehler/mistral.rs", r.pick = pick_mistralrs, r.program = "mistralrs";
+        r.command = command_mistralrs, r.divides = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "transformers", r.name = "Transformers", r.about = "Runs nearly every model, slowly";
+        r.page  = "https://github.com/huggingface/transformers", r.terms = "Apache-2.0";
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = runs_anywhere;
+        r.packages = packages_transformers, r.command = command_transformers, r.wants_limit = true;
+        r.divides = true, r.plain_sampling = true, r.download = 3'200'000'000ULL;
+    }
+    {
+        Runner& r = add();
+        r.id = "vllm", r.name = "vLLM", r.about = "Fast, slow to start", r.terms = "Apache-2.0";
+        r.page  = "https://github.com/vllm-project/vllm";
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda;
+        r.packages = packages_vllm, r.command = command_vllm, r.card_only = true, r.download = 4'160'000'000ULL;
+    }
+    {
+        Runner& r = add();
+        r.id = "sglang", r.name = "SGLang", r.about = "Fast, slow to start", r.terms = "Apache-2.0";
+        r.page  = "https://github.com/sgl-project/sglang";
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = needs_sglang;
+        r.packages = packages_sglang, r.command = command_sglang, r.card_only = true, r.download = 4'120'000'000ULL;
+    }
+    {
+        Runner& r = add();
+        r.id = "exllamav3", r.name = "ExLlamaV3", r.about = "EXL3 models, through TabbyAPI", r.terms = "AGPL-3.0";
+        r.page  = "https://github.com/theroyallab/tabbyAPI";
+        r.reads = {Format::Exl3}, r.source = Source::Packages, r.needs = needs_exllamav3;
+        r.packages = packages_exllamav3, r.command = command_exllamav3, r.card_only = true;
+        r.download = 3'300'000'000ULL;
+    }
+    return all;
+}
+
+}  // namespace
+
+bool Runner::reads_format(Format format) const {
+    return std::find(reads.begin(), reads.end(), format) != reads.end();
+}
+
+const std::vector<Runner>& catalog() {
+    static const std::vector<Runner> all = make_catalog();
+    return all;
+}
+
+const Runner* find(std::string_view id) {
+    for (const Runner& one : catalog()) {
+        if (one.id == id) {
+            return &one;
+        }
+    }
+    return id == uv().id ? &uv() : nullptr;
+}
+
+bool any_reads(Format format) {
+    const std::vector<Runner>& all = catalog();
+    return std::any_of(all.begin(), all.end(), [format](const Runner& one) { return one.reads_format(format); });
+}
+
+const Runner& uv() {
+    static const Runner row = [] {
+        Runner r;
+        r.id = "uv", r.name = "uv", r.about = "Installs the Python ones", r.terms = "MIT OR Apache-2.0";
+        r.page = "https://github.com/astral-sh/uv", r.needs = runs_anywhere;
+        r.repository = "astral-sh/uv", r.pick = pick_uv, r.program = "uv";
+        return r;
+    }();
+    return row;
+}
+
+namespace detail {
+
+std::uint64_t context_bytes_per_token(const fs::path& folder) {
+    std::ifstream in(folder / "config.json", std::ios::binary);
+    json          config = in ? json::parse(in, nullptr, /*allow_exceptions=*/false) : json();
+    if (!config.is_object()) {
+        return 0;
+    }
+    // A model that also sees or hears keeps its text model's figures apart.
+    if (const auto text = config.find("text_config"); text != config.end() && text->is_object()) {
+        config = json(*text);
+    }
+    const auto number = [&config](const char* key) -> std::uint64_t {
+        const auto found = config.find(key);
+        return found != config.end() && found->is_number_unsigned() ? found->get<std::uint64_t>() : 0;
+    };
+    const std::uint64_t layers = number("num_hidden_layers");
+    const std::uint64_t heads  = number("num_attention_heads");
+    const std::uint64_t kept   = number("num_key_value_heads") > 0 ? number("num_key_value_heads") : heads;
+    const std::uint64_t width  = number("head_dim") > 0 ? number("head_dim") : heads > 0 ? number("hidden_size") / heads : 0;
+    return 2 * layers * kept * width * 2;   // a key and a value, sixteen bits each
+}
+
+double share_of_card(const Launch& launch) {
+    constexpr double kLeast = 0.05;
+    constexpr double kMost  = 0.92;
+    if (launch.cards.empty() || launch.cards.front().total == 0) {
+        return 0.8;
+    }
+    const Card&  card    = launch.cards.front();
+    const double weights = static_cast<double>(model_bytes(launch.model));
+    const double context = static_cast<double>(context_bytes_per_token(launch.model)) * launch.context;
+    // A tenth over the weights and the context, and two gigabytes to work in.
+    const double wanted  = (weights + context) * 1.1 + 2.0e9;
+    const double total   = static_cast<double>(card.total);
+    const double free    = card.free > 0 ? static_cast<double>(card.free) / total - 0.03 : kMost;
+    return std::clamp(wanted / total, kLeast, std::clamp(free, kLeast, kMost));
+}
+
+std::string smallm_devices(const std::string& printed, const std::vector<Card>& cards) {
+    // "2  NVIDIA GeForce RTX 5060 Ti  (graphics card, Vulkan, 16.6 GB of ...)"
+    std::vector<std::pair<std::string, std::string>> rows;   // name, number
+    std::string line;
+    for (std::istringstream lines(printed); std::getline(lines, line);) {
+        std::size_t digits = 0;
+        while (digits < line.size() && std::isdigit(static_cast<unsigned char>(line[digits])) != 0) {
+            ++digits;
+        }
+        const std::size_t name = line.find_first_not_of(' ', digits);
+        const std::size_t end  = line.find("  (", digits);
+        if (digits == 0 || name == std::string::npos || end == std::string::npos || end <= name) {
+            continue;
+        }
+        rows.emplace_back(line.substr(name, end - name), line.substr(0, digits));
+    }
+    std::string out;
+    for (const Card& card : cards) {
+        // Two of one card share a name, and go in the order they are listed.
+        const auto found = std::find_if(rows.begin(), rows.end(), [&card](const auto& row) {
+            return row.first == card.name;
+        });
+        if (found == rows.end()) {
+            return {};
+        }
+        out += (out.empty() ? "" : ",") + found->second;
+        rows.erase(found);
+    }
+    return out;
+}
+
+}  // namespace detail
+
+}  // namespace crucible::runner

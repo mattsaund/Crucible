@@ -80,7 +80,8 @@ void conversation_methods(std::vector<Method>& table);  ///< talking, and histor
 void project_methods(std::vector<Method>& table);       ///< which folder, and may we
 void roster_methods(std::vector<Method>& table);        ///< experts and where they are answered
 void settings_methods(std::vector<Method>& table);      ///< the configuration and the machine
-void install_methods(std::vector<Method>& table);       ///< runtimes and the trainer
+void install_methods(std::vector<Method>& table);
+void runner_methods(std::vector<Method>& table);        ///< the other runtimes to run models on
 void lab_methods(std::vector<Method>& table);           ///< making an expert
 void source_methods(std::vector<Method>& table);        ///< the project's files, git, a preview
 void market_methods(std::vector<Method>& table);        ///< models to download, and their downloads

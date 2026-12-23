@@ -10,7 +10,7 @@
 // helper of its own instead, scripts/mlx/delegator.py, which loads the model
 // with mlx-lm and answers format, score and generate.
 //
-// It runs the way MLX's server does (mlx_server.hpp), on Crucible's Python,
+// It runs the way MLX's server does (mlx_model.hpp), on Crucible's Python,
 // which has mlx-lm on a Mac, in a process the core starts when the delegator
 // is an MLX folder and stops when it changes or is let go. The two speak one
 // JSON object a line over its standard input and output, and it keeps the

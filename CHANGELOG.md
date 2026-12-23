@@ -120,6 +120,11 @@ out, and the terminal brought up to the app.
   much they can read.
 - **A model that will not load says why**, however llama.cpp puts it, and the
   next expert takes the prompt. It used to leave its seat loading for good.
+- **An answer that breaks off says so.** When a provider's connection dropped in
+  the middle, half an answer passed for a whole one. The reply keeps what came
+  and says why there is no more.
+- **A file made on Windows keeps its line ends** when an expert writes it again,
+  as it did when an expert edited it.
 - **What fits a card is asked of llama.cpp.** Where a model's file leaves open
   how much room it needs, llama.cpp plans the load without loading anything,
   which takes about 20 ms. Crucible used to guess, and could fill a card to the

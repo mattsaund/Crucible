@@ -28,7 +28,7 @@
 #include "crucible/config/config.hpp"
 #include "crucible/engine/leases.hpp"
 #include "crucible/llm/mlx_delegator.hpp"
-#include "crucible/llm/mlx_server.hpp"
+#include "crucible/runner/server.hpp"
 #include "crucible/llm/model_host.hpp"
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/orchestra/link.hpp"
@@ -91,6 +91,11 @@ public:
     ///
     /// Whatever is needed comes back on the next prompt.
     void release_all();
+
+    /// Delete a runtime that is not llama.cpp, by its id, once no turn is
+    /// using it: its server is stopped first. How it went is on its own row,
+    /// see runner::Status.
+    void remove_runner(std::string id);
 
     /// Where the box sends prompts from now on: one expert, or the delegator
     /// (nullopt). With `load`, that one is loaded now, so the first prompt
@@ -243,7 +248,7 @@ private:
     /// expert releases on the same queue as prompts, so they are applied in
     /// order and never race with a generation in flight.
     enum class RequestKind { Prompt, ReleaseExpert, ReleaseAll, ReloadModels,
-                             ApplyConfig, WriteExamples, NameSession };
+                             ApplyConfig, WriteExamples, NameSession, RemoveRunner };
 
     struct Request {
         RequestKind             kind = RequestKind::Prompt;
@@ -251,6 +256,7 @@ private:
         std::optional<ExpertId> pinned;
         Config                  config;
         ExpertId                expert;  ///< for WriteExamples
+        std::string             runner;  ///< for RemoveRunner
 
         // for Prompt
         std::vector<attach::Attachment> attachments;
@@ -287,9 +293,9 @@ private:
     /// Stop is cleared, and then tidy_models.
     void settle();
 
-    /// With the delegator on demand: bring it back, and stop an MLX model
-    /// nobody is using. Experts stay while there is room for them: the next
-    /// prompt is as likely as not for the same one. Called once a prompt or
+    /// With the delegator on demand: bring it back. Experts stay while there
+    /// is room for them, whatever they run on: the next prompt is as likely
+    /// as not for the same one. Called once a prompt or
     /// a benchmark is over, so the window is free to take the next prompt
     /// while it happens -- the prompt simply waits its turn behind the load.
     /// Any thread.
@@ -354,10 +360,6 @@ private:
     /// only one that changes the configuration.
     void plan_cards();
     void do_write_examples(const ExpertId& id);
-
-    /// The model file of the expert chosen in the box (see choose()), when
-    /// one is chosen and it is a model on this machine; else empty.
-    std::string chosen_path() const;
 
     /// Whether an expert is chosen in the box, a provider's included: then
     /// nothing is routed, and the delegator has no business being loaded.
@@ -548,12 +550,12 @@ private:
                          const CancelCallback& cancel, long& load_ms, std::string& error,
                          const std::function<void()>& waiting);
 
-    /// hold_local's two halves, with host_mutex_ held: an MLX model brought
-    /// up in its server, or a GGUF loaded onto the cards. Null with
-    /// `crowded` set when the models in use leave it no room.
-    ChatModel* serve_mlx(const ExpertId& id, const ModelParams& params, const std::string& name,
-                         const CancelCallback& cancel, long& load_ms, std::string& error,
-                         bool& crowded);
+    /// hold_local's two halves, with host_mutex_ held: a model brought up on
+    /// a runtime of its own, or a GGUF loaded onto the cards by llama.cpp.
+    /// Null with `crowded` set when the models in use leave it no room.
+    ChatModel* serve_on(const runner::Runner& runner, const ExpertId& id, const ModelParams& params,
+                        const std::string& name, const CancelCallback& cancel, long& load_ms,
+                        std::string& error, bool& crowded);
     ChatModel* load_gguf(const ExpertId& id, const ModelParams& params, const std::string& name,
                          const CancelCallback& cancel, long& load_ms, std::string& error,
                          bool& crowded);
@@ -561,7 +563,7 @@ private:
     /// What the host must not free: every model somebody holds a lease on.
     ModelHost::Keep in_use() const;
 
-    /// Guards host_ and the MLX server: a load, a free, the delegator's
+    /// Guards host_ and the other runtimes' server: a load, a free, the delegator's
     /// scoring. Never held while an expert generates -- a lease keeps that
     /// model in memory, and the model takes its own turns.
     std::mutex host_mutex_;
@@ -600,16 +602,35 @@ private:
     /// every one of them costs. See remote_model.hpp.
     remote::Hub                hub_;
 
-    /// An MLX model's server, when the seat with the turn is one, and which
-    /// seat that is. One model in memory at a time holds for these too: a
-    /// GGUF taking the seat stops it, and it stops whatever GGUF was here.
-    /// See mlx_server.hpp.
-    mlx::Server                mlx_;
-    std::optional<ExpertId>    mlx_seat_;
+    /// A model on a runtime that is not llama.cpp, one at a time, and which
+    /// seat it is there for. It stays beside the GGUF experts while there is
+    /// room for both, and whichever nobody is using goes when there is not.
+    /// See runner/server.hpp.
+    runner::Server             runner_;
+    std::optional<ExpertId>    runner_seat_;
+    bool                       runner_last_  = false;   ///< it was asked for after any GGUF expert
+    bool                       runner_stale_ = false;   ///< a setting it was started with changed while it was in use
 
-    /// Stop the MLX server, and put its seat back to dormant. With
-    /// host_mutex_ held, and only when nobody holds a lease on its model.
-    void stop_mlx();
+    /// The expert last asked for of the ones in memory, whatever each runs
+    /// on. With host_mutex_ held.
+    std::optional<ExpertId> resident_now() const;
+
+    /// Stop that server, and put its seat back to dormant. With host_mutex_
+    /// held, and only when nobody holds a lease on its model.
+    void stop_runner();
+
+    /// The runtime `params`' model runs on, as its seat and the config say.
+    /// Null when nothing reads it.
+    const runner::Runner* runner_of(const ModelParams& params) const;
+
+    /// About what a model takes on one, and where it goes on the cards as
+    /// they are now.
+    static std::uint64_t runner_bytes(const runner::Runner& runner, const ModelParams& params);
+    runner::Placement    runner_place(const runner::Runner& runner, const ModelParams& params) const;
+
+    /// `error` as it was, or what the runtime `id`'s model is on said when it
+    /// ended in the middle of an answer.
+    std::string runner_failure(const ExpertId& id, std::string error);
 
     /// The delegator, when it is an MLX model. It runs in a helper of its own,
     /// since MLX's server cannot score, started and stopped with host_mutex_
@@ -617,7 +638,7 @@ private:
     mlx::Delegator             mlx_delegator_;
 
     /// Tell the state what is in memory now: the delegator, the resident
-    /// experts, an MLX model's server. With host_mutex_ held, after anything
+    /// experts, another runtime's model. With host_mutex_ held, after anything
     /// that loads or lets go of one.
     void show_loaded();
 

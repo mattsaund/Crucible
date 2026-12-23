@@ -6,7 +6,7 @@
 
 #include "../src/gui/webkit_choice.hpp"
 
-#include "crucible/llm/mlx_server.hpp"
+#include "crucible/llm/mlx_model.hpp"
 
 // ---------------------------------------------------------------------------
 // Config
@@ -347,9 +347,15 @@ TEST(a_model_split_in_parts_is_one_model_named_by_its_first) {
     }
 }
 
+namespace {
+/// What MLX's converter leaves in the config of a model it made smaller.
+constexpr const char* kMlxConfig = "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}";
+}  // namespace
+
 TEST(scanning_finds_mlx_folders_and_models_a_level_or_two_down) {
     // The way LM Studio lays a folder out: publisher/model/, holding either a
     // GGUF or an MLX model -- a config.json and its weights as .safetensors.
+    // Such a folder without MLX's marks is one for the other runtimes.
     TempDir dir;
     const auto write = [](const std::filesystem::path& file, std::size_t bytes) {
         std::filesystem::create_directories(file.parent_path());
@@ -359,8 +365,11 @@ TEST(scanning_finds_mlx_folders_and_models_a_level_or_two_down) {
     write(dir.path() / "top.gguf", 10);
     write(dir.path() / "lmstudio-community" / "Phi-4-GGUF" / "phi-4-Q4_K_M.gguf", 20);
     write(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "config.json", 5);
+    std::ofstream(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "config.json", std::ios::binary) << kMlxConfig;
     write(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "model.safetensors", 300);
     write(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "tokenizer.json", 7);
+    write(dir.path() / "Qwen" / "Qwen3-4B" / "config.json", 5);
+    write(dir.path() / "Qwen" / "Qwen3-4B" / "model.safetensors", 400);
     // A config with no weights is not a model; a hidden folder is not looked
     // in; five levels down is further than anybody keeps one.
     write(dir.path() / "half" / "config.json", 5);
@@ -372,12 +381,14 @@ TEST(scanning_finds_mlx_folders_and_models_a_level_or_two_down) {
     for (const ModelFile& file : found) {
         names.push_back(file.name + ":" + file.format);
     }
-    CHECK_EQ(names.size(), std::size_t{3});
-    if (names.size() == 3) {
-        CHECK_EQ(names[0], std::string("lmstudio-community/Phi-4-GGUF/phi-4-Q4_K_M.gguf:gguf"));
-        CHECK_EQ(names[1], std::string("mlx-community/Qwen3-4B-4bit:mlx"));
-        CHECK_EQ(names[2], std::string("top.gguf:gguf"));
-        CHECK_EQ(found[1].bytes, std::uintmax_t{300});   // the weights
+    CHECK_EQ(names.size(), std::size_t{4});
+    if (names.size() == 4) {
+        CHECK_EQ(names[0], std::string("Qwen/Qwen3-4B:safetensors"));
+        CHECK_EQ(names[1], std::string("lmstudio-community/Phi-4-GGUF/phi-4-Q4_K_M.gguf:gguf"));
+        CHECK_EQ(names[2], std::string("mlx-community/Qwen3-4B-4bit:mlx"));
+        CHECK_EQ(names[3], std::string("top.gguf:gguf"));
+        CHECK_EQ(found[0].bytes, std::uintmax_t{400});   // the weights
+        CHECK_EQ(found[2].bytes, std::uintmax_t{300});
     }
     // A nested name is a path inside the models directory, and resolves there.
     CHECK_EQ(resolve_model_ref(dir.path(), "mlx-community/Qwen3-4B-4bit"),
@@ -399,6 +410,7 @@ TEST(a_folder_of_mlx_folders_is_found_however_it_is_nested) {
     };
     const auto mlx_model = [&write](const std::filesystem::path& folder) {
         write(folder / "config.json", 5);
+        std::ofstream(folder / "config.json", std::ios::binary) << kMlxConfig;
         write(folder / "model-00001-of-00002.safetensors", 100);
         write(folder / "model-00002-of-00002.safetensors", 100);
         write(folder / "tokenizer.json", 7);
@@ -410,6 +422,7 @@ TEST(a_folder_of_mlx_folders_is_found_however_it_is_nested) {
     const auto snapshot = dir.path() / "hub" / "models--mlx-community--Phi-4-mini-4bit" / "snapshots" / "abc123";
     write(dir.path() / "hub" / "blobs" / "weights", 200);
     write(snapshot / "config.json", 5);
+    std::ofstream(snapshot / "config.json", std::ios::binary) << kMlxConfig;
     std::error_code linked;
     std::filesystem::create_symlink(dir.path() / "hub" / "blobs" / "weights",
                                     snapshot / "model.safetensors", linked);

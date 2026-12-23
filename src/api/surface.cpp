@@ -62,6 +62,7 @@ const std::vector<Method>& table() {
         roster_methods(out);
         settings_methods(out);
         install_methods(out);
+        runner_methods(out);
         lab_methods(out);
         source_methods(out);
         market_methods(out);

@@ -15,6 +15,7 @@
 // round (see scripted_provider.py), so every way a turn can go is one a test
 // can walk, in a second. The orchestrator runs as it does under the window,
 // on a Python from CRUCIBLE_PYTHON or PATH; with neither, these are skipped.
+#include "runner_stand_in.hpp"
 #include "test_helpers.hpp"
 
 #include <algorithm>
@@ -1425,7 +1426,11 @@ TEST(an_mlx_model_is_told_the_effort_and_thinking_its_own_template_takes) {
         return;
     }
     remote::Hub hub;
-    ChatModel*  model = hub.local_server(server.url() + "/v1", 4096, folder);
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    ChatModel* model      = hub.local_server(served);
     // What the box offers for it, and what the turn's instructions say.
     CHECK(model->reasoning().can_switch());
     CHECK(model->takes_effort());
@@ -1736,7 +1741,7 @@ TEST(an_mlx_delegator_routes_the_turn_from_a_helper_of_its_own) {
     // best, where the words alone would say Programming, and likes answering.
     TempDir models;
     const std::filesystem::path folder = models.path() / "Tiny-MLX";
-    write_file(folder / "config.json", "{}");
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
     write_file(folder / "model.safetensors", "weights");
     write_file(folder / "scripted.json",
                json{{"scores", {{"Writing", -0.1}, {"Answer", -0.1}}}, {"otherwise", -6.0}}.dump());
@@ -1814,7 +1819,7 @@ TEST(the_delegator_reads_the_roster_before_there_is_a_prompt_to_route) {
     // Read cold it was most of the first route: 2.1 of 2.4 s on a processor.
     TempDir                     models;
     const std::filesystem::path folder = models.path() / "Tiny-MLX";
-    write_file(folder / "config.json", "{}");
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
     write_file(folder / "model.safetensors", "weights");
     write_file(folder / "scripted.json", json{{"scores", {{"Writing", -0.1}}}, {"otherwise", -6.0}}.dump());
     const ScopedMlxStandIn stand_in;
@@ -1864,7 +1869,7 @@ TEST(the_delegator_reads_the_roster_before_there_is_a_prompt_to_route) {
 TEST(what_comes_while_the_delegator_reads_ahead_does_not_wait_for_all_of_it) {
     TempDir                     models;
     const std::filesystem::path folder = models.path() / "Tiny-MLX";
-    write_file(folder / "config.json", "{}");
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
     write_file(folder / "model.safetensors", "weights");
     const auto paused = [&folder](double seconds) {
         write_file(folder / "scripted.json",
@@ -2295,21 +2300,19 @@ MODEL_TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_pic
 }
 
 #if !defined(_WIN32)
-TEST(an_mlx_expert_picked_in_the_box_is_not_stopped_for_the_choice_before_it) {
-    // What tidies the models up as a turn ends stops MLX's server unless it
-    // is the box's expert's. It read which expert that was and then waited
-    // for the models' lock, so one picked while it waited was stopped for
-    // the choice before it, the moment its server was up.
+TEST(an_mlx_expert_stays_until_its_room_is_wanted) {
+    // Its server was stopped after every turn it was not chosen for in the
+    // box, and once for the choice before the one just made, so a question
+    // to it was a load. It stays now as any expert does, and goes when
+    // another model is chosen.
     TempDir                     models;
     const std::filesystem::path folder = models.path() / "Tiny-MLX";
-    write_file(folder / "config.json", "{}");
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
     write_file(folder / "model.safetensors", "weights");
     const auto starts = [&folder] {
         const std::string log = read_file(folder / "starts.txt");
         return std::count(log.begin(), log.end(), '\n');
     };
-    std::atomic<bool> up{false};
-    std::atomic<bool> go_on{false};
     Rig rig(script({reply("One."), reply("Two."), reply("Three.")}), [&folder](Config& config) {
         local_seat(config, "programming", folder);
         bring_mlx_stand_in(test_python());
@@ -2321,7 +2324,8 @@ TEST(an_mlx_expert_picked_in_the_box_is_not_stopped_for_the_choice_before_it) {
     const auto here  = [&rig] { return held_for(rig.snapshot(), "programming"); };
     const auto asked = [&rig] { return rig.ask("What does the readme say?", ExpertId("writing")).reply; };
 
-    // Picked, it is brought up. Nobody's choice any more, it goes.
+    // Picked, it is brought up. Nobody's choice any more, it stays, through
+    // a turn that is another's and is a provider's.
     rig.engine().choose(ExpertId("programming"), true);
     CHECK(eventually(here, 60.0));
     if (!here()) {
@@ -2329,31 +2333,23 @@ TEST(an_mlx_expert_picked_in_the_box_is_not_stopped_for_the_choice_before_it) {
         return;
     }
     CHECK_EQ(starts(), 1);
-    rig.engine().choose(std::nullopt, false);
-    CHECK(eventually([&here] { return !here(); }, 30.0));
-
-    // Picked again, and held with the models' lock as its server comes up.
-    // Taken back while it is, a turn ends, and what tidies up after it waits
-    // for that lock. Then it is picked once more.
-    rig.throw_when([&up, &go_on](const Snapshot& now) {
-        if (held_for(now, "programming") && !up.exchange(true)) {
-            eventually([&go_on] { return go_on.load(); }, 30.0);
-        }
-        return false;
-    });
-    rig.engine().choose(ExpertId("programming"), true);
-    CHECK(eventually([&up] { return up.load(); }, 60.0));
+    CHECK(rig.snapshot().resident == ExpertId("programming"));
     rig.engine().choose(std::nullopt, false);
     CHECK_EQ(asked(), std::string("One."));
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    rig.engine().choose(ExpertId("programming"), false);
-    go_on = true;
-    // It is there after that turn, and after one that ended with it chosen.
     // A turn is begun once what tidies up after the last is done.
     CHECK_EQ(asked(), std::string("Two."));
+    CHECK(here());
+    CHECK_EQ(starts(), 1);
+
+    // Another picked, it goes, and picked again it is started again.
+    rig.engine().choose(ExpertId("writing"), false);
+    CHECK(eventually([&here] { return !here(); }, 30.0));
+    CHECK(!rig.snapshot().resident);
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually(here, 60.0));
+    CHECK_EQ(starts(), 2);
     CHECK_EQ(asked(), std::string("Three."));
     CHECK(here());
-    CHECK_EQ(starts(), 2);
 }
 #endif
 
@@ -2409,49 +2405,193 @@ TEST(a_turn_says_how_long_it_waited_for_a_model_that_did_not_load) {
     // what there was to say about it.
     TempDir                     models;
     const std::filesystem::path broken = models.path() / "broken.gguf";
-    const std::filesystem::path folder = models.path() / "Broken-MLX";
     write_file(broken, "GGUF, or so it says");
-    write_file(folder / "config.json", "{}");
-    write_file(folder / "model.safetensors", "weights");
-    for (const std::filesystem::path& model : {broken, folder}) {
-        Rig rig(script({reply("A loop repeats a block.")}),
-                [&](Config& config) { local_seat(config, "programming", model); });
-        if (!rig.ready()) {
-            skipped();
-            return;
-        }
-        // Nothing here can load it, with no runtime and no MLX, and a slow
-        // disk is a wake that dawdles.
-        const auto slowly = [](bool thrown) {
-            return [thrown](const Snapshot& now) {
-                if (seat_of(now, "programming").phase != SeatPhase::Loading) {
-                    return false;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                return thrown;
-            };
-        };
-        // Sent to one expert, the turn ends with its reason.
-        rig.throw_when(slowly(false));
-        const Turn refused = rig.ask("How do I write a python loop?", ExpertId("programming"));
-        CHECK(refused.failed);
-        CHECK(refused.load_ms >= 150);
-        CHECK(refused.load_ms < 30000);
-
-        rig.throw_when(slowly(true));
-        const Turn thrown = rig.ask("How do I write a python loop?", ExpertId("programming"));
-        CHECK(thrown.failed);
-        CHECK_EQ(thrown.reply, std::string("missing tensor"));
-        CHECK(thrown.load_ms >= 150);
-
-        // Taken by the next expert, it was waited for all the same.
-        rig.throw_when(slowly(false));
-        const Turn taken = rig.ask("How do I write a python loop?");
-        CHECK(!taken.failed);
-        CHECK_EQ(taken.reply, std::string("A loop repeats a block."));
-        CHECK(taken.load_ms >= 150);
-        rig.throw_when({});
+    Rig rig(script({reply("A loop repeats a block.")}),
+            [&](Config& config) { local_seat(config, "programming", broken); });
+    if (!rig.ready()) {
+        skipped();
+        return;
     }
+    // Nothing here can load it, with no runtime, and a slow disk is a wake
+    // that dawdles.
+    const auto slowly = [](bool thrown) {
+        return [thrown](const Snapshot& now) {
+            if (seat_of(now, "programming").phase != SeatPhase::Loading) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            return thrown;
+        };
+    };
+    // Sent to one expert, the turn ends with its reason.
+    rig.throw_when(slowly(false));
+    const Turn refused = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(refused.failed);
+    CHECK(refused.load_ms >= 150);
+    CHECK(refused.load_ms < 30000);
+
+    rig.throw_when(slowly(true));
+    const Turn thrown = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(thrown.failed);
+    CHECK_EQ(thrown.reply, std::string("missing tensor"));
+    CHECK(thrown.load_ms >= 150);
+
+    // Taken by the next expert, it was waited for all the same.
+    rig.throw_when(slowly(false));
+    const Turn taken = rig.ask("How do I write a python loop?");
+    CHECK(!taken.failed);
+    CHECK_EQ(taken.reply, std::string("A loop repeats a block."));
+    CHECK(taken.load_ms >= 150);
+    rig.throw_when({});
+}
+
+TEST(a_model_whose_runtime_is_not_here_is_refused_before_anything_is_loaded) {
+    // Named, and with no wait and no row that says Loading for a thing that
+    // was never going to load. MLX for its own folders, whatever this is.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Some-MLX";
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
+    write_file(folder / "model.safetensors", "weights");
+    Rig rig(script({reply("A loop repeats a block.")}),
+            [&](Config& config) { local_seat(config, "programming", folder); });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    bool loading = false;
+    const Turn turn = rig.ask("How do I write a python loop?", ExpertId("programming"), {}, [&](const Snapshot& now) {
+        loading = loading || seat_of(now, "programming").phase == SeatPhase::Loading;
+    });
+    CHECK(turn.failed);
+    CHECK(has(turn.reply, "MLX"));
+    CHECK(!loading);
+    CHECK_EQ(turn.load_ms, 0L);
+}
+
+TEST(an_expert_answers_on_the_runtime_chosen_for_it) {
+    // SmaLLM, played by the stand-in: chosen for the format, and for one
+    // expert against that.
+    TempDir                     models;
+    const std::filesystem::path tiny  = stand_in_model(models.path() / "a" / "tiny.gguf", {{"says", "From one."}});
+    const std::filesystem::path other = stand_in_model(models.path() / "b" / "other.gguf", {{"says", "From another."}});
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", tiny);
+        local_seat(config, "writing", other);
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn first = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(!first.failed);
+    CHECK_EQ(first.reply, std::string("From one."));
+    CHECK(held_for(rig.snapshot(), "programming"));
+    CHECK(rig.snapshot().resident == ExpertId("programming"));
+    const std::vector<std::string> said = rig.statuses();
+    CHECK(std::any_of(said.begin(), said.end(), [](const std::string& line) { return has(line, "on SmaLLM"); }));
+
+    // Asked again it is there already, and another model takes its place.
+    CHECK_EQ(rig.ask("And a python list?", ExpertId("programming")).reply, std::string("From one."));
+    CHECK_EQ(stand_in_starts(tiny), std::size_t{1});
+    CHECK_EQ(rig.ask("What does the readme say?", ExpertId("writing")).reply, std::string("From another."));
+    CHECK(held_for(rig.snapshot(), "writing"));
+    CHECK(!held_for(rig.snapshot(), "programming"));
+
+    // One of them on llama.cpp instead, which these are no models for. What
+    // is in memory on the other goes at once: nothing asks it any more.
+    Config edited = rig.engine().config();
+    edited.experts["writing"].runtime = "llama.cpp";
+    rig.engine().apply_config(edited);
+    CHECK(eventually([&rig] { return !held_for(rig.snapshot(), "writing"); }, 30.0));
+    const Turn own = rig.ask("What does the readme say?", ExpertId("writing"));
+    CHECK(own.failed);
+    CHECK_EQ(stand_in_starts(other), std::size_t{1});
+
+    // Deleted while its model is in memory, the model goes first.
+    CHECK_EQ(rig.ask("How do I write a python loop?", ExpertId("programming")).reply, std::string("From one."));
+    rig.engine().remove_runner("smallm");
+    CHECK(eventually([] { return !runner::installed("smallm"); }, 30.0));
+    CHECK(eventually([&rig] { return !held_for(rig.snapshot(), "programming"); }, 10.0));
+    CHECK(!runner::status(*runner::find("smallm")).removing);
+    runner::detail::settle();
+}
+
+MODEL_TEST(the_api_server_asks_llama_cpp_for_what_only_it_can_do) {
+    // A GGUF on another runtime is asked there, as the chat asks it. Text
+    // completions, tools, schemas and embeddings are not to be had that way,
+    // and were refused for a file llama.cpp reads as well.
+    TempDir                     models;
+    const std::filesystem::path model = another_name_for(harness::test_model(), models.path());
+    Rig rig(script({}),
+            [&](Config& config) {
+                config.server.enabled   = true;
+                config.server.port      = 0;
+                config.server.model     = model.string();
+                config.defaults.n_ctx   = 512;
+                config.runtimes["gguf"] = "smallm";
+                bring_stand_in("0.8.3");
+            },
+            true, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto post = [&](const std::string& path, json body) {
+        body["model"] = model.filename().string();
+        util::http::Request request;
+        request.method          = "POST";
+        request.url             = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port) + path;
+        request.body            = body.dump();
+        request.timeout_seconds = 120;
+        request.headers.push_back({"Content-Type", "application/json"});
+        return util::http::send(request);
+    };
+    const json hello = json::array({json{{"role", "user"}, {"content", "Hello"}}});
+    CHECK(eventually([&rig] { return rig.engine().server_status().port != 0; }, 10.0));
+
+    util::http::Response answered = post("/v1/chat/completions", json{{"messages", hello}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "Hello from the stand-in."));
+    CHECK_EQ(stand_in_starts(model), std::size_t{1});
+
+    answered = post("/v1/completions", json{{"prompt", "Once upon a time"}, {"max_tokens", 4}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(!has(answered.body, "stand-in"));
+    answered = post("/v1/embeddings", json{{"input", "Once upon a time"}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "embedding"));
+
+    // And the chat is still where it was.
+    answered = post("/v1/chat/completions", json{{"messages", hello}});
+    CHECK(has(answered.body, "Hello from the stand-in."));
+    CHECK_EQ(stand_in_starts(model), std::size_t{1});
+}
+
+TEST(a_runtime_that_ends_in_the_middle_says_why_in_the_turn) {
+    TempDir                     models;
+    const std::filesystem::path heavy =
+        stand_in_model(models.path() / "heavy.gguf", {{"says", "Half of this."}, {"breaks", "error: out of memory"}});
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", heavy);
+        config.experts["programming"].runtime = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(turn.failed);
+    // What came of it stays, and beside it why there is no more.
+    CHECK_EQ(turn.reply, std::string("Half o"));
+    CHECK(std::any_of(turn.actions.begin(), turn.actions.end(), [](const TurnAction& action) {
+        return has(action.summary, "SmaLLM stopped by itself: error: out of memory");
+    }));
+    // The row is let go of with it, and the next prompt brings it up again.
+    rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(stand_in_starts(heavy) >= 2);
 }
 
 TEST(an_expert_whose_file_is_gone_picked_in_the_box_lets_go_of_nothing_and_reads_as_missing) {
@@ -2462,7 +2602,7 @@ TEST(an_expert_whose_file_is_gone_picked_in_the_box_lets_go_of_nothing_and_reads
     // drawn as missing.
     TempDir                     models;
     const std::filesystem::path folder = models.path() / "Tiny-MLX";
-    write_file(folder / "config.json", "{}");
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
     write_file(folder / "model.safetensors", "weights");
     write_file(folder / "scripted.json",
                json{{"scores", {{"Programming", -0.1}, {"Answer", -0.1}}}, {"otherwise", -6.0}}.dump());

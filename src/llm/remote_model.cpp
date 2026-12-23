@@ -392,9 +392,13 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
             // on MLX's server wrote the same three lines until it was stopped.
             body["top_k"]              = request.params.top_k;
             body["min_p"]              = tidy(request.params.min_p);
+            // By both names it goes by: MLX, vLLM and most say the first,
+            // llama.cpp's own server and what is made of it the second.
             body["repetition_penalty"] = tidy(request.params.repeat_penalty);
+            body["repeat_penalty"]     = tidy(request.params.repeat_penalty);
             if (request.params.repeat_last_n > 0) {
                 body["repetition_context_size"] = request.params.repeat_last_n;
+                body["repeat_last_n"]           = request.params.repeat_last_n;
             }
         }
     }
@@ -448,6 +452,14 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
             // thinking.
             const bool templated = profile.source == "template";
             json       kwargs    = json::object();
+            if (quirks.effort_switches) {
+                if (off) {
+                    body["reasoning_effort"] = "none";
+                } else if (!effort.empty()) {
+                    body["reasoning_effort"] = effort;
+                }
+                break;
+            }
             if ((off || on) && !quirks.no_think_switch) {
                 kwargs["enable_thinking"] = on;
                 if (off && templated && profile.off_is_none) {
@@ -824,6 +836,13 @@ bool withheld(std::string_view stop) {
 // ---------------------------------------------------------------------------
 // Learning what a provider takes
 // ---------------------------------------------------------------------------
+
+bool over_context(std::string_view message) {
+    const std::string said = format::to_lower(message);
+    return contains(said, "context")
+        && (contains(said, "max_tokens") || contains(said, "maximum context") || contains(said, "context length")
+            || contains(said, "context window") || contains(said, "completion"));
+}
 
 bool adapt(Quirks& quirks, std::string_view kind, std::string_view message) {
     const std::string said = format::to_lower(message);
@@ -1276,8 +1295,19 @@ public:
         // not take and the request can be reshaped to do without it. Each
         // quirk is learned at most once, so this cannot go round forever; the
         // bound is belt and braces.
+        bool too_long = false;
         for (int attempt = 0; attempt < 5; ++attempt) {
-            if (!run(request, sink, result)) {
+            if (too_long) {
+                // The prompt and the longest reply allowed do not fit the
+                // context together. The reply is seldom that long, and ends
+                // where the context does.
+                ModelParams uncapped = request.params;
+                uncapped.max_tokens  = -1;
+                if (!run(ChatRequest{request.messages, uncapped, request.effort, request.thinking, request.passing},
+                         sink, result, too_long)) {
+                    break;
+                }
+            } else if (!run(request, sink, result, too_long)) {
                 break;
             }
         }
@@ -1397,7 +1427,7 @@ private:
     }
 
     /// One attempt. True when it should be made again with what was learned.
-    bool run(const ChatRequest& request, const ChatSink& sink, ChatResult& result) {
+    bool run(const ChatRequest& request, const ChatSink& sink, ChatResult& result, bool& too_long) {
         const bool anthropic = provider_.kind == "anthropic";
         ModelFacts facts;
         Quirks     quirks;
@@ -1549,12 +1579,28 @@ private:
             // request after half an answer would start the answer again
             // underneath the half already on screen.
             if (response.status == 400 && !any_piece) {
+                // A server on this machine counts the longest reply allowed
+                // against its context before the first word: vLLM, SGLang.
+                if (serial_ && !too_long && request.params.max_tokens > 0 && detail::over_context(said)) {
+                    too_long = true;
+                    return true;
+                }
                 const std::lock_guard<std::mutex> lock(learned_);
                 if (detail::adapt(quirks_, provider_.kind, said)) {
                     return true;
                 }
             }
             result.error = describe_failure(provider_, response.status, said);
+            return false;
+        }
+
+        if (!response.error.empty() && stop.empty()) {
+            // The connection went before the answer had ended: a network that
+            // dropped, a server that died. What came of it stays, and is not
+            // passed off as the whole.
+            result.error = provider_.label() + (any_piece ? " broke off in the middle of its answer: "
+                                                          : " broke off before it answered: ")
+                         + response.error;
             return false;
         }
 
@@ -1748,10 +1794,11 @@ ChatModel* Hub::model(const ModelParams& params, std::string& error) {
     return found->second.get();
 }
 
-ChatModel* Hub::local_server(const std::string& base_url, int context_tokens, const std::filesystem::path& model) {
-    // By the folder as well as the address: a port is free again once its
+ChatModel* Hub::local_server(const LocalServer& server) {
+    // By the model as well as the address: a port is free again once its
     // server stops, and the next model served may be given it.
-    const std::string key = "local\n" + base_url + '\n' + model.string();
+    const std::string key = "local\n" + server.base_url + '\n' + server.id + '\n' + server.model.string() + '\n'
+                          + std::to_string(server.context_tokens);
     {
         const std::lock_guard<std::mutex> lock(impl_->mutex);
         if (const auto found = impl_->clients.find(key); found != impl_->clients.end()) {
@@ -1760,24 +1807,25 @@ ChatModel* Hub::local_server(const std::string& base_url, int context_tokens, co
     }
     // What its template takes, which the server renders: read without the
     // lock, since a template is rendered a dozen times to find out.
-    const reasoning::Profile takes = reasoning::of_local_model(model);
+    const reasoning::Profile takes = reasoning::of_local_model(server.model);
     const std::lock_guard<std::mutex> lock(impl_->mutex);
     auto found = impl_->clients.find(key);
     if (found == impl_->clients.end()) {
         Provider provider;
-        provider.id       = "mlx";
-        provider.name     = "MLX";
+        provider.id       = server.id;
+        provider.name     = server.name;
         provider.kind     = "openai";
-        provider.base_url = base_url;
+        provider.base_url = server.base_url;
         ModelFacts facts;
-        facts.context_tokens = context_tokens;
+        facts.context_tokens = server.context_tokens;
         facts.reasoning      = takes;
         Quirks quirks;
         quirks.no_images         = true;
-        quirks.always_max_tokens = true;
-        quirks.local_sampling    = true;
+        quirks.always_max_tokens = server.wants_limit;
+        quirks.local_sampling    = !server.plain_sampling;
+        quirks.effort_switches   = server.off_is_none;
         found = impl_->clients
-                    .emplace(key, std::make_unique<Client>(provider, "default_model", impl_->flight,
+                    .emplace(key, std::make_unique<Client>(provider, server.model_name, impl_->flight,
                                                            facts, quirks, true))
                     .first;
     }

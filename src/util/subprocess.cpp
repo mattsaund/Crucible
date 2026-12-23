@@ -4,6 +4,7 @@
 #include "crucible/util/subprocess.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
@@ -23,6 +24,9 @@
 #  include <signal.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <crt_externs.h>   // _NSGetEnviron: a module has no `environ` there
+#  endif
 #endif
 
 namespace crucible::util {
@@ -204,6 +208,9 @@ bool Subprocess::start(const std::vector<std::string>& argv,
         if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
             ::_exit(127);
         }
+        for (const std::string& name : streams.without) {
+            ::unsetenv(name.c_str());
+        }
         for (const std::string& entry : extra_env) {
             ::putenv(const_cast<char*>(entry.c_str()));
         }
@@ -351,6 +358,8 @@ void Subprocess::interrupt() {
 bool Subprocess::running() const {
     return pid_ > 0;
 }
+
+std::int64_t Subprocess::id() const { return pid_ > 0 ? static_cast<std::int64_t>(pid_) : 0; }
 
 bool Subprocess::write_line(std::string_view line) {
     if (in_fd_ < 0) {
@@ -521,14 +530,24 @@ bool same_name(const std::wstring& a, const std::wstring& b) {
 }
 
 /// The child's environment: this process's, with `extra` -- "NAME=VALUE" --
-/// over it, as a block of its own. Set on this process instead, they were
-/// handed to every program started after the one they were for: a GitHub
-/// token to the next build's compiler.
-std::wstring environment_block(const std::vector<std::string>& extra) {
+/// over it and `without` left out, as a block of its own. Set on this process
+/// instead, they were handed to every program started after the one they were
+/// for: a GitHub token to the next build's compiler.
+std::wstring environment_block(const std::vector<std::string>& extra,
+                               const std::vector<std::string>& without) {
+    std::vector<std::wstring> hidden;
+    for (const std::string& name : without) {
+        hidden.push_back(wide_of(name));
+    }
     std::vector<std::wstring> entries;
     if (wchar_t* inherited = ::GetEnvironmentStringsW(); inherited != nullptr) {
         for (const wchar_t* at = inherited; *at != L'\0'; at += std::wcslen(at) + 1) {
-            entries.emplace_back(at);
+            const std::wstring entry(at);
+            const std::wstring name = name_of(entry);
+            if (std::none_of(hidden.begin(), hidden.end(),
+                             [&name](const std::wstring& one) { return same_name(one, name); })) {
+                entries.push_back(entry);
+            }
         }
         ::FreeEnvironmentStringsW(inherited);
     }
@@ -627,6 +646,10 @@ bool Subprocess::running() const {
     return process_ != nullptr && !reaped_;
 }
 
+std::int64_t Subprocess::id() const {
+    return running() ? static_cast<std::int64_t>(::GetProcessId(static_cast<HANDLE>(process_))) : 0;
+}
+
 bool Subprocess::start(const std::vector<std::string>& argv,
                        const std::filesystem::path& cwd,
                        const std::vector<std::string>& extra_env,
@@ -712,7 +735,9 @@ bool Subprocess::start(const std::vector<std::string>& argv,
 
     // The environment additions, as "NAME=VALUE" the way the POSIX side takes
     // them: in a block of the child's own, this process's left as it was.
-    std::wstring environment = extra_env.empty() ? std::wstring() : environment_block(extra_env);
+    std::wstring environment = extra_env.empty() && streams.without.empty()
+                                   ? std::wstring()
+                                   : environment_block(extra_env, streams.without);
 
     std::wstring line = command_line(argv);
     const std::wstring directory = cwd.empty() ? std::wstring() : cwd.wstring();
@@ -1019,6 +1044,67 @@ Ran run(const std::vector<std::string>& argv, const std::filesystem::path& cwd,
         ran.output += line;
     }
     return ran;
+}
+
+namespace detail {
+
+bool names_a_secret(std::string_view name) {
+    std::string upper(name);
+    std::transform(upper.begin(), upper.end(), upper.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    if (upper.rfind("TOKENIZERS_", 0) == 0) {
+        return false;   // Huggingface's settings for its tokenizers
+    }
+    for (const char* mark : {"API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+                             "CREDENTIAL"}) {
+        if (upper.find(mark) != std::string::npos) {
+            return true;
+        }
+    }
+    return upper == "SSH_AUTH_SOCK";
+}
+
+}  // namespace detail
+
+#if defined(_WIN32)
+namespace {
+std::string narrow_of(const wchar_t* text) {
+    const int   bytes = ::WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<std::size_t>(bytes > 0 ? bytes - 1 : 0), '\0');
+    if (!out.empty()) {
+        ::WideCharToMultiByte(CP_UTF8, 0, text, -1, out.data(), bytes, nullptr, nullptr);
+    }
+    return out;
+}
+}  // namespace
+#endif
+
+std::vector<std::string> secrets_here() {
+    std::vector<std::string> out;
+    const auto look_at = [&out](std::string_view entry) {
+        // Windows keeps a few of its own with an empty name: "=C:=C:\\here".
+        const std::size_t equals = entry.find('=', 1);
+        if (equals != std::string_view::npos && detail::names_a_secret(entry.substr(0, equals))) {
+            out.emplace_back(entry.substr(0, equals));
+        }
+    };
+#if defined(_WIN32)
+    if (wchar_t* here = ::GetEnvironmentStringsW(); here != nullptr) {
+        for (const wchar_t* at = here; *at != L'\0'; at += std::wcslen(at) + 1) {
+            look_at(narrow_of(at));
+        }
+        ::FreeEnvironmentStringsW(here);
+    }
+#elif defined(__APPLE__)
+    for (char** at = *::_NSGetEnviron(); at != nullptr && *at != nullptr; ++at) {
+        look_at(*at);
+    }
+#else
+    for (char** at = ::environ; at != nullptr && *at != nullptr; ++at) {
+        look_at(*at);
+    }
+#endif
+    return out;
 }
 
 }  // namespace crucible::util

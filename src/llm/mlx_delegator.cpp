@@ -14,7 +14,7 @@
 #include "crucible/lab/pyenv.hpp"
 #include "crucible/lab/python.hpp"
 #include "crucible/llm/loaded_model.hpp"
-#include "crucible/llm/mlx_server.hpp"
+#include "crucible/llm/mlx_model.hpp"
 #include "crucible/util/subprocess.hpp"
 
 namespace crucible::mlx {

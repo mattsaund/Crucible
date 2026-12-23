@@ -5,7 +5,7 @@
 
 #include "crucible/lab/python.hpp"
 
-#include "crucible/llm/mlx_server.hpp"
+#include "crucible/llm/mlx_model.hpp"
 
 #include <algorithm>
 #include <fstream>

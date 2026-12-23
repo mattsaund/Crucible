@@ -54,6 +54,11 @@ public:
         /// A protocol spoken on standard output wants the opposite: a warning
         /// written halfway through a message would corrupt the message.
         std::filesystem::path errors;
+
+        /// Variables this process has and the child is not to see: the API
+        /// keys and tokens around it, for a program that is somebody else's.
+        /// See secrets_here().
+        std::vector<std::string> without;
     };
 
     /// start() with the streams wired as asked.
@@ -102,6 +107,9 @@ public:
 
     bool running() const;
 
+    /// The child's process id, or 0 with none.
+    std::int64_t id() const;
+
 private:
     void close_pipe();
 
@@ -129,6 +137,16 @@ private:
     std::atomic<std::int64_t> stop_asked_ms_{0};   ///< when a stop was asked; 0 for never
     std::atomic<bool>         abandoned_{false};   ///< terminate() was called: read no more
 };
+
+/// The names of the variables around this process that look like a secret of
+/// the user's: keys, tokens, passwords. What a program that is not Crucible's
+/// own, and needs none of them, is started without.
+std::vector<std::string> secrets_here();
+
+namespace detail {
+/// Whether a variable of this name holds a secret, by the name alone.
+bool names_a_secret(std::string_view name);
+}  // namespace detail
 
 /// How a command run with run() ended, and what it printed.
 struct Ran {

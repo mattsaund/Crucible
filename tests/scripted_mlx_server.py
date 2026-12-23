@@ -10,8 +10,9 @@ when it stops one can be tested on any machine with a Python.
     python -m mlx_lm.server --model <folder> --host 127.0.0.1 --port <port>
 
 Every start is a line in starts.txt in the model's folder. It answers any GET
-with an empty list, which is how the core hears that the model is up, and
-serves until it is ended.
+with an empty list, which is how the core hears that the model is up, and any
+question with one word, which is how it hears that it can answer. It serves
+until it is ended.
 """
 
 import http.server
@@ -25,7 +26,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        body = b'{"object": "list", "data": []}'
+        self.answer(b'{"object": "list", "data": []}')
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        self.answer(b'{"choices": [{"index": 0, "message": {"role": "assistant", "content": "Yes"}, '
+                    b'"finish_reason": "stop"}]}')
+
+    def answer(self, body):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))

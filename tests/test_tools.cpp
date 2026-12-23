@@ -89,12 +89,49 @@ TEST(a_write_body_is_taken_from_a_fence_a_sentinel_or_the_rest) {
     CHECK_EQ(body("WRITE: a.txt\n```\nabc\n```\nThen run it:\n```bash\nnode a.js\n```\n"), std::string("abc"));
 }
 
+TEST(a_file_made_on_windows_keeps_its_line_ends_when_it_is_written_again) {
+    const TempDir dir;
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    const auto holds = [&dir](const char* name) {
+        std::ifstream in(dir.path() / name, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    { std::ofstream(dir.path() / "a.txt", std::ios::binary) << "one\r\ntwo\r\n"; }
+    tools::ToolCall call;
+    call.kind     = tools::ToolKind::Write;
+    call.argument = "a.txt";
+    call.content  = "one\ntwo";
+    CHECK_EQ(tools::run_tool(call, settings, {}, {}).summary, std::string("a.txt  unchanged"));
+
+    // One line of it changed is one line changed.
+    call.content = "one\nthree";
+    CHECK_EQ(tools::run_tool(call, settings, {}, {}).summary, std::string("updated a.txt  +1 -1"));
+    CHECK_EQ(holds("a.txt"), std::string("one\r\nthree\r\n"));
+
+    // And written with Windows' own ends it is not given them twice.
+    call.content = "one\r\nfour\r\n";
+    CHECK(tools::run_tool(call, settings, {}, {}).ok);
+    CHECK_EQ(holds("a.txt"), std::string("one\r\nfour\r\n"));
+
+    // A file with the usual ones keeps those, and a new one has them.
+    { std::ofstream(dir.path() / "b.txt", std::ios::binary) << "one\n"; }
+    call.argument = "b.txt";
+    call.content  = "two";
+    CHECK(tools::run_tool(call, settings, {}, {}).ok);
+    CHECK_EQ(holds("b.txt"), std::string("two\n"));
+    call.argument = "c.txt";
+    CHECK(tools::run_tool(call, settings, {}, {}).ok);
+    CHECK_EQ(holds("c.txt"), std::string("two\n"));
+}
+
 TEST(a_file_written_as_it_already_is_was_not_changed) {
     const TempDir dir;
     tools::WorkshopSettings settings;
     settings.enabled = true;
     settings.root    = dir.path();
-    { std::ofstream(dir.path() / "a.txt") << "one\ntwo\n"; }
+    { std::ofstream(dir.path() / "a.txt", std::ios::binary) << "one\ntwo\n"; }
     const auto written = std::filesystem::last_write_time(dir.path() / "a.txt");
     tools::ToolCall call;
     call.kind     = tools::ToolKind::Write;

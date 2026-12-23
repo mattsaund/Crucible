@@ -305,6 +305,7 @@ json config_to_json(const Config& config) {
         // "as the box says", which is what most seats are.
         if (!params.effort.empty())   { entry["effort"]   = params.effort; }
         if (!params.thinking.empty()) { entry["thinking"] = params.thinking; }
+        if (!params.runtime.empty())  { entry["runtime"]  = params.runtime; }
 
         experts.push_back(std::move(entry));
     }
@@ -340,6 +341,7 @@ json config_to_json(const Config& config) {
         {"defaults",      model_params_to_json(config.defaults, /*include_model=*/false)},
         {"experts",       experts},
         {"providers",     providers},
+        {"runtimes",      json(config.runtimes)},
         {"gpu", json{
             {"mode",      config.gpu.mode},
             {"priority",  config.gpu.priority},
@@ -585,6 +587,7 @@ void write_default_config(const std::filesystem::path& file) {
         {"defaults", model_params_to_json(defaults.defaults, /*include_model=*/false)},
         {"experts", experts},
         {"providers", json::array()},
+        {"runtimes", json::object()},
         {"gpu", json{
             {"mode",      defaults.gpu.mode},
             {"priority",  defaults.gpu.priority},
@@ -748,10 +751,12 @@ Config config_from_json(const json& doc, std::vector<std::string>& warnings) {
             if (params.remote() && !entry->contains("max_tokens")) {
                 params.max_tokens = -1;
             }
-            // The seat's own effort and thinking, never inherited: "defaults"
-            // describes how to load and sample, and has neither.
+            // The seat's own effort, thinking and runtime, never inherited:
+            // "defaults" describes how to load and sample, and has none.
             params.effort.clear();
             params.thinking.clear();
+            params.runtime.clear();
+            read_field(*entry, "runtime",  params.runtime,  id, warnings);
             read_field(*entry, "effort",   params.effort,   id, warnings);
             read_field(*entry, "thinking", params.thinking, id, warnings);
             none_is_no_thinking(params.effort, params.thinking);
@@ -766,6 +771,14 @@ Config config_from_json(const json& doc, std::vector<std::string>& warnings) {
             std::string error;
             if (!config.roster.add(std::move(expert), error)) {
                 warnings.emplace_back("experts: " + error);
+            }
+        }
+    }
+
+    if (const auto runtimes = doc.find("runtimes"); runtimes != doc.end() && runtimes->is_object()) {
+        for (const auto& [format, runtime] : runtimes->items()) {
+            if (runtime.is_string() && !runtime.get_ref<const std::string&>().empty()) {
+                config.runtimes[format] = runtime.get<std::string>();
             }
         }
     }

@@ -215,9 +215,18 @@ add_library(crucible_core STATIC
     src/llm/spend.cpp
     src/llm/prices.cpp
     src/llm/mlx_delegator.cpp
-    src/llm/mlx_server.cpp
+    src/llm/mlx_model.cpp
     src/llm/model_host.cpp
     src/llm/weights.cpp
+
+    # runner: the runtimes there are besides llama.cpp, fetched and started
+    src/runner/format.cpp
+    src/runner/machine.cpp
+    src/runner/cards.cpp
+    src/runner/catalog.cpp
+    src/runner/ollama.cpp
+    src/runner/installs.cpp
+    src/runner/server.cpp
 
     # engine: the delegation loop and the state the UI reads
     src/engine/overflow.cpp
@@ -243,6 +252,7 @@ add_library(crucible_core STATIC
     src/api/methods_market.cpp
     src/api/methods_bench.cpp
     src/api/methods_install.cpp
+    src/api/methods_runners.cpp
     src/api/methods_lab.cpp
     src/api/methods_source.cpp
 
@@ -557,8 +567,15 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_market.cpp
         tests/test_mcp.cpp
         tests/test_server.cpp
-        tests/test_bench.cpp)
+        tests/test_bench.cpp
+        tests/test_runners.cpp)
     target_link_libraries(crucible_tests PRIVATE crucible::core)
+    # What the tests run models on in place of another runtime: a program that
+    # is started as one is, and has no model in it.
+    add_executable(crucible_stand_in tests/stand_in_runtime.cpp)
+    target_link_libraries(crucible_stand_in PRIVATE crucible_httplib nlohmann_json::nlohmann_json Threads::Threads)
+    add_dependencies(crucible_tests crucible_stand_in)
+    target_compile_definitions(crucible_tests PRIVATE CRUCIBLE_STAND_IN="$<TARGET_FILE:crucible_stand_in>")
     # An archive the shelf writes is read back with miniz, as strict a
     # reader as any.
     target_link_libraries(crucible_tests PRIVATE crucible_miniz)

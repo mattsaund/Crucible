@@ -31,15 +31,18 @@
 
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "crucible/config/config.hpp"
 #include "crucible/llm/model_host.hpp"
 #include "crucible/llm/mlx_delegator.hpp"
-#include "crucible/llm/mlx_server.hpp"
+#include "crucible/llm/mlx_model.hpp"
+#include "crucible/runner/format.hpp"
 #include "crucible/config/paths.hpp"
 #include "crucible/routing/benchmark.hpp"
 #include "crucible/lab/python.hpp"
@@ -118,7 +121,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("%s\nMLX, %.1f GB\n\n", params.path.c_str(),
-                    static_cast<double>(mlx::model_bytes(params.path)) / (1024.0 * 1024.0 * 1024.0));
+                    static_cast<double>(runner::model_bytes(params.path)) / (1024.0 * 1024.0 * 1024.0));
     } else {
         model = host.acquire_router(params, [](float) {}, {}, error);
         if (model == nullptr) {

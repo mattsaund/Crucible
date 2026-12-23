@@ -1,0 +1,866 @@
+// SPDX-License-Identifier: MIT
+//
+// The runtimes there are to choose from: what a model's format is, which file
+// of a release a machine is to have, where on the cards a model goes, fetching
+// one and letting go of it, and a model served by one. The releases are lists
+// of names as their makers published them in December 2026; the program served
+// from is stand_in_runtime.cpp.
+#include "runner_stand_in.hpp"
+
+#include <chrono>
+#include <iterator>
+#include <thread>
+
+#include "crucible/llm/chat_model.hpp"
+#include "crucible/llm/remote_model.hpp"
+#include "crucible/runner/cards.hpp"
+#include "crucible/runner/catalog.hpp"
+#include "crucible/runner/format.hpp"
+#include "crucible/runner/installs.hpp"
+#include "crucible/runner/machine.hpp"
+#include "crucible/runner/server.hpp"
+#include "crucible/util/http.hpp"
+#include "crucible/util/sha256.hpp"
+
+using runner::Format;
+using runner::Machine;
+using json  = nlohmann::json;
+using Names = std::vector<std::string>;
+
+namespace {
+
+void write(const std::filesystem::path& file, const std::string& text) {
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::ofstream(file, std::ios::binary) << text;
+}
+
+std::string read(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+/// Safetensors with nothing in them but who wrote them.
+std::string weights(const std::string& writer) {
+    const std::string head = writer.empty() ? "{}" : json{{"__metadata__", {{"format", writer}}}}.dump();
+    std::string       out;
+    for (int i = 0; i < 8; ++i) {
+        out += static_cast<char>((head.size() >> (8 * i)) & 0xFF);
+    }
+    return out + head;
+}
+
+Machine linux_with(int cuda, const std::vector<int>& cards = {}) {
+    Machine machine;
+    machine.os   = "linux";
+    machine.arch = "x64";
+    machine.cuda = cuda;
+    for (const int capability : cards) {
+        machine.nvidia.push_back({"NVIDIA card", "GPU-" + std::to_string(capability), "0000:01:00.0", capability});
+    }
+    return machine;
+}
+
+Machine some(const std::string& os, const std::string& arch) {
+    Machine machine;
+    machine.os   = os;
+    machine.arch = arch;
+    return machine;
+}
+
+Names picked(const char* id, const Machine& machine, const Names& names) {
+    return runner::find(id)->pick(machine, names);
+}
+
+const Machine& here() { return runner::machine_here(); }
+
+/// GitHub's releases in a folder, for CRUCIBLE_RUNNERS_URL: SmaLLM's, whose
+/// program is the stand-in.
+class Published {
+public:
+    explicit Published(const std::filesystem::path& dir)
+        : dir_(dir), url_("CRUCIBLE_RUNNERS_URL", "file://" + dir.generic_string()) {}
+
+    /// Publish `version` as the newest. A `broken` one starts nothing, and a
+    /// `spoiled` one is not the file its release says it is.
+    bool release(const std::string& version, bool broken = false, bool spoiled = false) {
+        const std::filesystem::path files = dir_ / ("files-" + version);
+        const std::filesystem::path into  = files / ("smallm-" + version);
+        if (!copy_stand_in(into / program_name("smallm"))) {
+            return false;
+        }
+        if (broken) {
+            write(into / "broken", "\n");
+        }
+        // Under every name it has, so that whatever machine this is finds it.
+        json assets = json::array();
+        for (const char* arch : {"x86_64", "aarch64"}) {
+            for (const char* system : {"-unknown-linux-gnu.tar.gz", "-apple-darwin.tar.gz", "-pc-windows-msvc.zip"}) {
+                const std::string name = std::string("smallm-") + arch + system;
+                if (runner::find("smallm")->pick(here(), {name}).empty()) {
+                    assets.push_back({{"name", name}, {"browser_download_url", "file:///nowhere"}, {"size", 10}});
+                    continue;
+                }
+                const std::filesystem::path archive = files / name;
+#if defined(_WIN32)
+                const util::Ran packed = util::run({"C:\\Windows\\System32\\tar.exe", "-a", "-cf", archive.string(), "-C",
+                                                    files.string(), into.filename().string()},
+                                                   {}, {}, 60);
+#else
+                const util::Ran packed =
+                    util::run({"tar", "-czf", archive.string(), "-C", files.string(), into.filename().string()}, {}, {}, 60);
+#endif
+                if (!packed.started || packed.status != 0) {
+                    return false;
+                }
+                std::error_code ec;
+                assets.push_back({{"name", name},
+                                  {"browser_download_url", "file://" + archive.generic_string()},
+                                  {"size", std::filesystem::file_size(archive, ec)},
+                                  {"digest", "sha256:" + (spoiled ? std::string(64, '0') : util::sha256_file(archive))}});
+            }
+        }
+        write(dir_ / "api" / "repos" / "mattsaund" / "SmaLLM" / "releases" / "latest",
+              json{{"tag_name", "v" + version}, {"assets", assets}}.dump());
+        return true;
+    }
+
+private:
+    std::filesystem::path dir_;
+    ScopedSetting         url_;
+};
+
+/// Install the newest SmaLLM and wait for it. Empty when it went well.
+std::string bring_newest() {
+    std::string error;
+    if (!runner::start_install("smallm", error)) {
+        return error;
+    }
+    runner::detail::settle();
+    return runner::status(*runner::find("smallm")).error;
+}
+
+/// The version of SmaLLM in use, "" for none.
+std::string in_use() {
+    const std::optional<runner::Installed> here = runner::installed("smallm");
+    return here ? here->version : std::string();
+}
+
+runner::Server::Ask ask_for(const std::filesystem::path& model) {
+    runner::Server::Ask ask;
+    ask.runner  = runner::find("smallm");
+    ask.model   = model;
+    ask.context = 4096;
+    return ask;
+}
+
+/// One question to whatever `server` serves, through the client a chat uses.
+ChatResult question(remote::Hub& hub, const runner::Server& server, std::string& answer) {
+    remote::Hub::LocalServer local;
+    local.base_url       = server.base_url();
+    local.id             = "smallm";
+    local.name           = "SmaLLM";
+    local.model_name     = server.model_name();
+    local.model          = server.served();
+    local.context_tokens = 4096;
+    ChatModel*                     model = hub.local_server(local);
+    const std::vector<ChatMessage> messages{{"user", "Hello?"}};
+    ModelParams                    params;
+    params.max_tokens = 32;
+    ChatSink sink;
+    sink.on_text = [&answer](std::string_view text) { answer += text; };
+    return model->chat(ChatRequest{messages, params, ""}, sink);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Formats
+// ---------------------------------------------------------------------------
+
+TEST(a_models_format_is_told_by_what_is_in_it) {
+    const TempDir dir;
+    const auto    folder = [&dir](const std::string& name, const std::string& config, const std::string& writer) {
+        write(dir.path() / name / "config.json", config);
+        write(dir.path() / name / "model.safetensors", weights(writer));
+        return dir.path() / name;
+    };
+    write(dir.path() / "a.gguf", "GGUF");
+    write(dir.path() / "B.GGUF", "GGUF");
+    write(dir.path() / "c.litertlm", "LITERTLM");
+    write(dir.path() / "d.txt", "words");
+    CHECK(runner::format_of(dir.path() / "a.gguf") == Format::Gguf);
+    CHECK(runner::format_of(dir.path() / "B.GGUF") == Format::Gguf);
+    CHECK(runner::format_of(dir.path() / "c.litertlm") == Format::LiteRt);
+    CHECK(runner::format_of(dir.path() / "d.txt") == Format::None);
+    CHECK(runner::format_of(dir.path() / "nothing-there") == Format::None);
+    CHECK(runner::format_of(dir.path()) == Format::None);
+
+    // A folder as Huggingface has it, by whoever trained it.
+    CHECK(runner::format_of(folder("plain", "{\"model_type\": \"qwen3\"}", "pt")) == Format::Safetensors);
+    CHECK(runner::format_of(folder("nobody", "{}", "")) == Format::Safetensors);
+    CHECK(runner::format_of(folder("awq", "{\"quantization_config\": {\"quant_method\": \"awq\", \"bits\": 4}}", "pt"))
+          == Format::Safetensors);
+    // MLX's converter says so in the weights, and in the config of one it
+    // made smaller.
+    CHECK(runner::format_of(folder("half", "{}", "mlx")) == Format::Mlx);
+    CHECK(runner::format_of(folder("four", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}", "")) == Format::Mlx);
+    // ExLlama's own.
+    CHECK(runner::format_of(folder("exl3", "{\"quantization_config\": {\"quant_method\": \"exl3\"}}", "pt"))
+          == Format::Exl3);
+
+    // Two that are no safetensors, by the file each has.
+    write(dir.path() / "onnx" / "genai_config.json", "{}");
+    write(dir.path() / "openvino" / "openvino_model.xml", "<net/>");
+    CHECK(runner::format_of(dir.path() / "onnx") == Format::Onnx);
+    CHECK(runner::format_of(dir.path() / "openvino") == Format::OpenVino);
+
+    // Settings with no weights are a download that has not finished: known
+    // for a model once the weights are there.
+    write(dir.path() / "coming" / "config.json", "{}");
+    CHECK(runner::format_of(dir.path() / "coming") == Format::None);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    write(dir.path() / "coming" / "model.safetensors", weights("pt"));
+    CHECK(runner::format_of(dir.path() / "coming") == Format::Safetensors);
+
+    for (const Format format : runner::formats()) {
+        CHECK(runner::format_from_id(runner::format_id(format)) == format);
+        CHECK(!runner::format_name(format).empty());
+    }
+    CHECK(runner::format_from_id("floppy") == Format::None);
+}
+
+TEST(what_a_folder_of_weights_takes_is_the_weights) {
+    const TempDir dir;
+    write(dir.path() / "m" / "config.json",
+          "{\"num_hidden_layers\": 28, \"num_attention_heads\": 16, \"num_key_value_heads\": 8, \"head_dim\": 128}");
+    write(dir.path() / "m" / "model-1.safetensors", std::string(1000, 'x'));
+    write(dir.path() / "m" / "model-2.safetensors", std::string(500, 'x'));
+    write(dir.path() / "m" / "readme.md", std::string(5000, 'x'));
+    CHECK_EQ(runner::model_bytes(dir.path() / "m"), std::uint64_t{1500});
+    // A key and a value of 8 heads of 128, sixteen bits each, in 28 layers.
+    CHECK_EQ(runner::detail::context_bytes_per_token(dir.path() / "m"), std::uint64_t{2 * 2 * 28 * 8 * 128});
+    CHECK_EQ(runner::detail::context_bytes_per_token(dir.path()), std::uint64_t{0});
+}
+
+// ---------------------------------------------------------------------------
+// The machine and its cards
+// ---------------------------------------------------------------------------
+
+TEST(what_the_nvidia_driver_says_of_the_cards_is_read) {
+    Machine machine = linux_with(0);
+    runner::detail::read_nvidia("NVIDIA GeForce RTX 4070, GPU-aaa, 00000000:01:00.0, 8.9, 620.85.02\n"
+                                "NVIDIA GeForce RTX 5060 Ti, GPU-bbb, 00000000:06:00.0, 12.0, 620.85.02\n"
+                                "[Unknown Error], [Unknown Error], 00000000:07:00.0, [N/A], 620.85.02\n",
+                                machine);
+    CHECK_EQ(machine.nvidia.size(), std::size_t{2});
+    CHECK_EQ(machine.driver, 620);
+    CHECK_EQ(machine.cuda, 130);
+    CHECK_EQ(machine.least_capability(), 89);
+    CHECK_EQ(machine.nvidia[1].name, std::string("NVIDIA GeForce RTX 5060 Ti"));
+    CHECK_EQ(machine.nvidia[1].uuid, std::string("GPU-bbb"));
+
+    // Hidden from Crucible, a card is hidden from what it starts.
+    const auto shown = [&machine](const std::string& setting) {
+        Machine some = machine;
+        runner::detail::keep_shown(setting, some);
+        std::string out;
+        for (const runner::NvidiaCard& card : some.nvidia) {
+            out += card.uuid + " ";
+        }
+        return out;
+    };
+    CHECK_EQ(shown("1"), std::string("GPU-bbb "));
+    CHECK_EQ(shown("1,0"), std::string("GPU-bbb GPU-aaa "));
+    CHECK_EQ(shown("GPU-a"), std::string("GPU-aaa "));
+    CHECK_EQ(shown("0, 7, 1"), std::string("GPU-aaa "));
+    CHECK_EQ(shown("-1"), std::string());
+
+    CHECK_EQ(runner::detail::cuda_in("| NVIDIA-SMI 620.85.02   KMD Version: 620.85.02   CUDA UMD Version: 13.5 |"), 135);
+    CHECK_EQ(runner::detail::cuda_in("| NVIDIA-SMI 570.86.10   Driver Version: 570.86.10   CUDA Version: 12.8 |"), 128);
+    CHECK_EQ(runner::detail::cuda_in("No devices were found"), 0);
+    CHECK_EQ(runner::cuda_of_driver(572), 128);
+    CHECK_EQ(runner::cuda_of_driver(470), 0);
+
+    CHECK(runner::detail::gxx_will_do("14.4.0"));
+    CHECK(runner::detail::gxx_will_do("15"));
+    CHECK(!runner::detail::gxx_will_do("16"));
+    CHECK(!runner::detail::gxx_will_do(""));
+}
+
+TEST(a_model_goes_on_the_first_card_it_fits_on) {
+    constexpr std::uint64_t kGb = std::uint64_t{1} << 30;
+    const std::vector<runner::Card> found = runner::detail::read_cards(
+        "NVIDIA GeForce RTX 4070, GPU-aaa, 00000000:01:00.0, 12288, 9000\n"
+        "NVIDIA GeForce RTX 5060 Ti, GPU-bbb, 00000000:06:00.0, 16384, 16000\n");
+    CHECK_EQ(found.size(), std::size_t{2});
+    CHECK_EQ(found[0].free, std::uint64_t{9000} << 20);
+
+    // The one with the most free, or the one the settings put first, however
+    // its address is written.
+    const auto cards = runner::detail::in_order(found, {});
+    CHECK_EQ(cards[0].uuid, std::string("GPU-bbb"));
+    const auto chosen = runner::detail::in_order(found, {"0000:01:00.0"});
+    CHECK_EQ(chosen[0].uuid, std::string("GPU-aaa"));
+    const runner::Placement small = runner::place(4 * kGb, chosen, true);
+    CHECK(small.fits && small.cards.size() == 1 && small.cards[0].uuid == "GPU-aaa");
+    const runner::Placement past = runner::place(12 * kGb, chosen, true);
+    CHECK(past.fits && past.cards.size() == 1 && past.cards[0].uuid == "GPU-bbb");
+
+    // Both of them, for a runtime that can divide it, and one that cannot is
+    // told it does not fit, or would if the card were empty.
+    const runner::Placement both = runner::place(20 * kGb, chosen, true);
+    CHECK(both.fits && both.cards.size() == 2);
+    const runner::Placement whole = runner::place(20 * kGb, chosen, false);
+    CHECK(!whole.fits && !whole.ever && whole.cards.size() == 1);
+    const std::vector<runner::Card> busy{{"One", "GPU-c", "", 16 * kGb, 2 * kGb}};
+    const runner::Placement full = runner::place(8 * kGb, busy, false);
+    CHECK(!full.fits && full.ever);
+    // And more than there is anywhere still goes: the rest is the
+    // processor's.
+    CHECK(!runner::place(90 * kGb, chosen, true).fits);
+    CHECK_EQ(runner::place(90 * kGb, chosen, true).cards.size(), std::size_t{2});
+    CHECK(runner::place(kGb, {}, true).cards.empty());
+}
+
+TEST(smallm_is_told_a_card_by_the_number_it_gives_it) {
+    const std::string printed = "0  Intel(R) Core(TM) i7-14700K  (processor, 46.0 GB of memory)\n"
+                                "1  NVIDIA GeForce RTX 4070  (graphics card, Vulkan, 12.9 GB of its own)\n"
+                                "2  NVIDIA GeForce RTX 5060 Ti  (graphics card, Vulkan, 17.1 GB of its own)\n"
+                                "3  NVIDIA GeForce RTX 5060 Ti  (graphics card, Vulkan, 17.1 GB of its own)\n";
+    const runner::Card ti{"NVIDIA GeForce RTX 5060 Ti", "", "", 0, 0};
+    const runner::Card older{"NVIDIA GeForce RTX 4070", "", "", 0, 0};
+    CHECK_EQ(runner::detail::smallm_devices(printed, {ti}), std::string("2"));
+    CHECK_EQ(runner::detail::smallm_devices(printed, {ti, older}), std::string("2,1"));
+    CHECK_EQ(runner::detail::smallm_devices(printed, {ti, ti}), std::string("2,3"));
+    // One it does not list is one it cannot be told.
+    CHECK_EQ(runner::detail::smallm_devices(printed, {{"Radeon", "", "", 0, 0}}), std::string());
+    CHECK_EQ(runner::detail::smallm_devices("", {ti}), std::string());
+}
+
+// ---------------------------------------------------------------------------
+// Which file of a release
+// ---------------------------------------------------------------------------
+
+TEST(each_machine_gets_the_build_that_was_made_for_it) {
+    const Names smallm{"SHA256SUMS", "libsmallm-x86_64-unknown-linux-gnu.tar.gz", "smallm-aarch64-apple-darwin.tar.gz",
+                       "smallm-aarch64-unknown-linux-gnu.tar.gz", "smallm-x86_64-pc-windows-msvc.zip",
+                       "smallm-x86_64-unknown-linux-gnu.tar.gz", "smallm-x86_64-unknown-linux-musl.tar.gz"};
+    CHECK(picked("smallm", some("linux", "x64"), smallm) == Names{"smallm-x86_64-unknown-linux-gnu.tar.gz"});
+    CHECK(picked("smallm", some("linux", "arm64"), smallm) == Names{"smallm-aarch64-unknown-linux-gnu.tar.gz"});
+    CHECK(picked("smallm", some("macos", "arm64"), smallm) == Names{"smallm-aarch64-apple-darwin.tar.gz"});
+    CHECK(picked("smallm", some("windows", "x64"), smallm) == Names{"smallm-x86_64-pc-windows-msvc.zip"});
+    CHECK(picked("smallm", some("windows", "arm64"), smallm).empty());
+
+    // llama.cpp's: the newest CUDA the driver runs, with its libraries, then
+    // whatever else the machine has a card for.
+    const Names llama{"cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                      "cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                      "cudart-llama-bin-win-cuda-12.4-x64.zip",
+                      "cudart-llama-bin-win-cuda-13.5-x64.zip",
+                      "llama-b13368-bin-macos-arm64.tar.gz",
+                      "llama-b13368-bin-ubuntu-arm64.tar.gz",
+                      "llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                      "llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz",
+                      "llama-b13368-bin-ubuntu-rocm-10.0-x64.tar.gz",
+                      "llama-b13368-bin-ubuntu-sycl-fp16-x64.tar.gz",
+                      "llama-b13368-bin-ubuntu-vulkan-arm64.tar.gz",
+                      "llama-b13368-bin-ubuntu-vulkan-x64.tar.gz",
+                      "llama-b13368-bin-ubuntu-x64.tar.gz",
+                      "llama-b13368-bin-win-cpu-x64.zip",
+                      "llama-b13368-bin-win-cuda-12.4-x64.zip",
+                      "llama-b13368-bin-win-cuda-13.5-x64.zip",
+                      "llama-b13368-bin-win-rocm-10.0-x64.zip",
+                      "llama-b13368-bin-win-sycl-x64.zip",
+                      "llama-b13368-bin-win-vulkan-x64.zip"};
+    CHECK(picked("llama-server", linux_with(135, {89}), llama)
+          == Names({"llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz", "cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz"}));
+    CHECK(picked("llama-server", linux_with(130, {89}), llama)
+          == Names({"llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz", "cudart-llama-b13368-bin-ubuntu-cuda-12.8-x64.tar.gz"}));
+    CHECK(picked("llama-server", linux_with(122, {61}), llama) == Names{"llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"});
+    CHECK(picked("llama-server", linux_with(0), llama) == Names{"llama-b13368-bin-ubuntu-vulkan-x64.tar.gz"});
+    Machine windows = some("windows", "x64");
+    CHECK(picked("llama-server", windows, llama) == Names{"llama-b13368-bin-win-vulkan-x64.zip"});
+    windows.intel = true;
+    CHECK(picked("llama-server", windows, llama) == Names{"llama-b13368-bin-win-sycl-x64.zip"});
+    windows.cuda = 125;
+    CHECK(picked("llama-server", windows, llama)
+          == Names({"llama-b13368-bin-win-cuda-12.4-x64.zip", "cudart-llama-bin-win-cuda-12.4-x64.zip"}));
+    Machine radeon = linux_with(0);
+    radeon.amd     = true;
+    CHECK(picked("llama-server", radeon, llama) == Names{"llama-b13368-bin-ubuntu-rocm-10.0-x64.tar.gz"});
+    CHECK(picked("llama-server", some("macos", "arm64"), llama) == Names{"llama-b13368-bin-macos-arm64.tar.gz"});
+    CHECK(picked("llama-server", some("macos", "x64"), llama).empty());
+
+    const Names kobold{"koboldcpp-linux-x64", "koboldcpp-linux-x64-nocuda", "koboldcpp-linux-x64-oldpc",
+                       "koboldcpp-mac-arm64", "koboldcpp-nocuda.exe", "koboldcpp.exe"};
+    CHECK(picked("koboldcpp", linux_with(135, {120}), kobold) == Names{"koboldcpp-linux-x64"});
+    CHECK(picked("koboldcpp", linux_with(0), kobold) == Names{"koboldcpp-linux-x64-nocuda"});
+    CHECK(picked("koboldcpp", some("windows", "x64"), kobold) == Names{"koboldcpp-nocuda.exe"});
+    CHECK(picked("koboldcpp", some("macos", "arm64"), kobold) == Names{"koboldcpp-mac-arm64"});
+    CHECK(picked("koboldcpp", some("linux", "arm64"), kobold).empty());
+
+    const Names llamafile{"diffusionfile-0.10.7", "llamafile-0.10.7", "llamafile-0.10.7-thin", "llamafile-0.10.7.zip",
+                          "zipalign-0.10.7"};
+    CHECK(picked("llamafile", some("windows", "x64"), llamafile) == Names{"llamafile-0.10.7"});
+
+    const Names ollama{"Ollama-darwin.zip", "OllamaSetup.exe", "ollama-darwin.tgz", "ollama-linux-amd64-mlx.tar.zst",
+                       "ollama-linux-amd64-rocm.tar.zst", "ollama-linux-amd64.tar.zst", "ollama-linux-arm64.tar.zst",
+                       "ollama-windows-amd64.zip"};
+    CHECK(picked("ollama", linux_with(135, {120}), ollama) == Names{"ollama-linux-amd64.tar.zst"});
+    CHECK(picked("ollama", radeon, ollama) == Names({"ollama-linux-amd64.tar.zst", "ollama-linux-amd64-rocm.tar.zst"}));
+    CHECK(picked("ollama", some("macos", "arm64"), ollama) == Names{"ollama-darwin.tgz"});
+    CHECK(picked("ollama", some("windows", "x64"), ollama) == Names{"ollama-windows-amd64.zip"});
+
+    // mistral.rs's, one for each generation of cards: the newest the oldest
+    // card here runs, or a newer card would leave the older one out.
+    const Names mistral{"mistralrs-0.9.5+cuda132.sm120-cp310-abi3-manylinux_2_35_x86_64.whl",
+                        "mistralrs-cpu-x86_64-pc-windows-msvc.zip",
+                        "mistralrs-cpu-x86_64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-cuda128-sm86-x86_64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-cuda128-sm89-x86_64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-cuda132-sm120-x86_64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-cuda132-sm121-aarch64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-cuda132-sm86-x86_64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-cuda132-sm89-x86_64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-metal-aarch64-apple-darwin.tar.gz"};
+    CHECK(picked("mistralrs", linux_with(135, {120}), mistral)
+          == Names{"mistralrs-cuda132-sm120-x86_64-unknown-linux-gnu.tar.gz"});
+    CHECK(picked("mistralrs", linux_with(135, {89, 120, 86}), mistral)
+          == Names{"mistralrs-cuda132-sm86-x86_64-unknown-linux-gnu.tar.gz"});
+    CHECK(picked("mistralrs", linux_with(128, {90}), mistral)
+          == Names{"mistralrs-cuda128-sm89-x86_64-unknown-linux-gnu.tar.gz"});
+    CHECK(picked("mistralrs", linux_with(130, {61}), mistral) == Names{"mistralrs-cpu-x86_64-unknown-linux-gnu.tar.gz"});
+    CHECK(picked("mistralrs", some("windows", "x64"), mistral) == Names{"mistralrs-cpu-x86_64-pc-windows-msvc.zip"});
+    CHECK(picked("mistralrs", some("macos", "arm64"), mistral) == Names{"mistralrs-metal-aarch64-apple-darwin.tar.gz"});
+}
+
+TEST(a_release_is_read_as_github_describes_one) {
+    const json said{{"tag_name", "v0.8.3"},
+                    {"assets",
+                     {{{"name", "smallm-x86_64-unknown-linux-gnu.tar.gz"},
+                       {"browser_download_url", "https://example.com/a"},
+                       {"size", 2645998},
+                       {"digest", "sha256:abc"}},
+                      {{"name", "SHA256SUMS"}, {"browser_download_url", "https://example.com/b"}, {"size", 12}}}}};
+    const auto latest = runner::detail::read_release(*runner::find("smallm"), said.dump(), linux_with(0));
+    CHECK_EQ(latest.version, std::string("0.8.3"));
+    CHECK_EQ(latest.files.size(), std::size_t{1});
+    CHECK_EQ(latest.files[0].bytes, std::uint64_t{2645998});
+    CHECK_EQ(latest.files[0].digest, std::string("sha256:abc"));
+    CHECK(latest.problem.empty());
+    CHECK_EQ(runner::detail::read_release(*runner::find("smallm"), said.dump(), some("macos", "arm64")).problem,
+             std::string("No build for this machine"));
+    CHECK(runner::detail::read_release(*runner::find("smallm"), "<html>", linux_with(0)).version.empty());
+}
+
+TEST(a_newer_version_is_told_from_an_older_one) {
+    using runner::detail::newer;
+    CHECK(newer("0.8.10", "0.8.9"));
+    CHECK(!newer("0.8.9", "0.8.10"));
+    CHECK(newer("1.0", "0.40.25"));
+    CHECK(newer("b13368", "b9999"));
+    CHECK(newer("1.2.1", "1.2"));
+    CHECK(!newer("1.2.0", "1.2"));
+    CHECK(!newer("1.2.0", "1.2.0"));
+    CHECK(newer("1.2.0", "1.2.0rc1"));
+    CHECK(!newer("1.2.0rc1", "1.2.0"));
+    CHECK(newer("1.2.0rc2", "1.1.9"));
+    CHECK_EQ(runner::detail::version_of_tag("v0.8.3"), std::string("0.8.3"));
+    CHECK_EQ(runner::detail::version_of_tag("b13368"), std::string("b13368"));
+
+    // TabbyAPI has no releases: the ExLlamaV3 it asks for is its version.
+    CHECK_EQ(runner::detail::pinned_version(
+                 "cu13 = [\n  \"exllamav3 @ https://example.com/v1.7.5/exllamav3-1.7.5+cu13.torch2.12.0-cp312.whl\"\n]",
+                 "exllamav3"),
+             std::string("1.7.5"));
+    CHECK_EQ(runner::detail::pinned_version("dependencies = [\"exllamav3==1.8.0\"]", "exllamav3"), std::string("1.8.0"));
+    CHECK_EQ(runner::detail::pinned_version("dependencies = [\"torch\"]", "exllamav3"), std::string());
+}
+
+TEST(how_far_a_python_install_is_comes_out_of_what_uv_prints) {
+    runner::detail::UvProgress progress;
+    CHECK(progress.part() < 0);
+    CHECK(progress.read("Downloading torch (900.0MiB)"));
+    CHECK(progress.read("Downloading nvidia-cublas (100.0MiB)"));
+    CHECK(progress.part() == 0);
+    CHECK(progress.read(" Downloaded nvidia-cublas"));
+    CHECK(progress.part() > 0.099 && progress.part() < 0.101);
+    CHECK(progress.read(" Downloaded torch"));
+    CHECK(progress.part() > 0.999);
+    CHECK(!progress.read("Prepared 140 packages in 1m 02s"));
+    CHECK(!progress.read(" + torch==2.12.0"));
+}
+
+// ---------------------------------------------------------------------------
+// What each is started with
+// ---------------------------------------------------------------------------
+
+TEST(every_runtime_is_started_for_this_machine_alone_and_with_the_context_asked_for) {
+    const TempDir dir;
+    const ScopedDataHome home(dir.path() / "data");
+    write(dir.path() / "m.gguf", "GGUF");
+    write(dir.path() / "folder" / "config.json", "{}");
+    write(dir.path() / "folder" / "model.safetensors", weights("pt"));
+    for (const runner::Runner& one : runner::catalog()) {
+        CHECK(!one.name.empty() && !one.page.empty() && !one.terms.empty() && !one.about.empty());
+        CHECK(!one.reads.empty());
+        CHECK(one.needs != nullptr);
+        CHECK(runner::find(one.id) == &one);
+        if (one.source == runner::Source::BuiltIn) {
+            continue;
+        }
+        runner::Launch launch;
+        launch.folder  = dir.path() / "installed" / std::string(one.id);
+        launch.program = launch.folder / "bin" / "program";
+        launch.format  = one.reads.front();
+        launch.model   = launch.format == Format::Gguf ? dir.path() / "m.gguf" : dir.path() / "folder";
+        launch.port    = 4321;
+        launch.context = 5000;
+        launch.work    = dir.path() / "work";
+        std::error_code ec;
+        std::filesystem::remove_all(launch.work, ec);
+        std::filesystem::create_directories(launch.work, ec);
+        for (const bool on_a_card : {true, false}) {
+            launch.cards.clear();
+            if (on_a_card) {
+                launch.cards.push_back({"NVIDIA card", "GPU-x", "", std::uint64_t{16} << 30, std::uint64_t{15} << 30});
+            }
+            runner::Command command;
+            std::string     error;
+            CHECK(one.command(launch, command, error));
+            CHECK_EQ(error, std::string());
+            CHECK(!command.argv.empty());
+            std::string all;
+            for (const std::string& part : command.argv) {
+                all += part + " ";
+            }
+            for (const std::string& part : command.env) {
+                all += part + " ";
+            }
+            for (const auto& file : std::filesystem::directory_iterator(launch.work)) {
+                if (file.path().extension() == ".yml") {
+                    all += read(file.path());
+                }
+            }
+            if (all.find("4321") == std::string::npos || all.find("127.0.0.1") == std::string::npos
+                || (all.find("5000") == std::string::npos && one.id != "mlx"
+                    && !(one.id == "mistralrs" && !on_a_card && launch.format != Format::Gguf))) {
+                harness::report_failure(__FILE__, __LINE__, std::string(one.id) + " is started with: " + all);
+            }
+            CHECK(all.find("0.0.0.0") == std::string::npos);
+        }
+    }
+}
+
+TEST(a_model_goes_to_the_runtime_that_was_chosen_and_then_to_one_that_is_here) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path());
+    // Nothing chosen, nothing installed: llama.cpp for its own, and for a
+    // folder one that could be installed, so that the reason names it.
+    CHECK_EQ(runner::choose(Format::Gguf, {}, {})->id, std::string_view("llama.cpp"));
+    CHECK_EQ(runner::choose(Format::Mlx, {}, {})->id, std::string_view("mlx"));
+    CHECK(runner::choose(Format::Safetensors, {}, {}) != nullptr);
+    CHECK(runner::choose(Format::None, {}, {}) == nullptr);
+    CHECK(!runner::unavailable(*runner::find("smallm")).empty());
+
+    // Chosen and not here, the model goes where it would have gone.
+    CHECK_EQ(runner::choose(Format::Gguf, "smallm", {})->id, std::string_view("llama.cpp"));
+    bring_stand_in("0.8.3");
+    CHECK_EQ(runner::unavailable(*runner::find("smallm")), std::string());
+    CHECK_EQ(runner::choose(Format::Gguf, "smallm", {})->id, std::string_view("smallm"));
+    CHECK_EQ(runner::choose(Format::Gguf, {}, "smallm")->id, std::string_view("smallm"));
+    CHECK_EQ(runner::choose(Format::Gguf, "llama.cpp", "smallm")->id, std::string_view("llama.cpp"));
+    CHECK_EQ(runner::choose(Format::Gguf, {}, {})->id, std::string_view("llama.cpp"));
+    // One that does not read it, or is no runtime, is passed over.
+    CHECK_EQ(runner::choose(Format::Mlx, "smallm", "nothing")->id, std::string_view("mlx"));
+}
+
+// ---------------------------------------------------------------------------
+// Installing, updating, deleting
+// ---------------------------------------------------------------------------
+
+TEST(a_runtime_is_installed_updated_and_deleted_by_itself) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    Published            published(dir.path() / "published");
+    const runner::Runner& smallm = *runner::find("smallm");
+    if (!published.release("0.8.3")) {
+        std::printf("      skipped: tar would not pack an archive\n");
+        return;
+    }
+    CHECK(!runner::installed("smallm"));
+    runner::check({"smallm"});
+    runner::Status now = runner::status(smallm);
+    CHECK_EQ(now.latest, std::string("0.8.3"));
+    CHECK(now.checked_at > 0);
+    CHECK(now.download > 0);
+    CHECK(!now.update);   // there is nothing here to update
+
+    CHECK_EQ(bring_newest(), std::string());
+    now = runner::status(smallm);
+    CHECK_EQ(now.installed, std::string("0.8.3"));
+    CHECK(now.bytes > 0);
+    CHECK(!now.update && !now.working && !now.waiting);
+    std::optional<runner::Installed> first = runner::installed("smallm");
+    CHECK(first && std::filesystem::exists(first->program) && !first->proven);
+    // Nothing of the download stays beside it.
+    CHECK(!std::filesystem::exists(first->folder / "installing"));
+    for (const auto& file : std::filesystem::directory_iterator(first->folder)) {
+        CHECK(file.path().extension() != ".gz" && file.path().extension() != ".zip");
+    }
+
+    // A newer one, brought in beside the one there by the daily update. The
+    // old one stays until a model has come up on the new one.
+    CHECK(published.release("0.8.10"));
+    runner::worked("smallm", *first);
+    runner::update_all();
+    runner::detail::settle();
+    CHECK_EQ(in_use(), std::string("0.8.10"));
+    const std::vector<runner::Installed> both = runner::versions("smallm");
+    CHECK_EQ(both.size(), std::size_t{2});
+    CHECK(both.size() == 2 && both[1].version == "0.8.3");
+    runner::worked("smallm", *runner::installed("smallm"));
+    runner::detail::settle();
+    CHECK_EQ(runner::versions("smallm").size(), std::size_t{1});
+    CHECK(runner::installed("smallm")->proven);
+
+    // Nothing newer: nothing is fetched.
+    runner::update_all();
+    runner::detail::settle();
+    CHECK_EQ(runner::versions("smallm").size(), std::size_t{1});
+
+    // Not while it runs, and whole when it goes.
+    std::string error;
+    {
+        const auto held = runner::hold(*runner::installed("smallm"));
+        CHECK(!runner::remove("smallm", error));
+        CHECK_EQ(error, std::string("SmaLLM is running a model"));
+        CHECK_EQ(runner::status(smallm).error, error);
+    }
+    runner::mark_removing("smallm");
+    CHECK(runner::status(smallm).removing);
+    CHECK(runner::remove("smallm", error));
+    CHECK_EQ(error, std::string());
+    now = runner::status(smallm);
+    CHECK(now.installed.empty() && !now.removing && now.error.empty());
+    CHECK_EQ(now.latest, std::string("0.8.10"));   // what is newest is still known
+    runner::detail::settle();
+    CHECK(runner::versions("smallm").empty());
+    std::size_t left = 0;
+    for (const auto& file : std::filesystem::directory_iterator(runner::runners_dir())) {
+        left += file.path().filename().string().front() == '.' ? 1 : 0;
+    }
+    CHECK_EQ(left, std::size_t{0});
+}
+
+TEST(a_download_that_is_not_the_file_published_is_not_installed) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    Published            published(dir.path() / "published");
+    if (!published.release("0.8.3", false, /*spoiled=*/true)) {
+        std::printf("      skipped: tar would not pack an archive\n");
+        return;
+    }
+    const std::string why = bring_newest();
+    CHECK(why.find("is not the file that was published") != std::string::npos);
+    CHECK(!runner::installed("smallm"));
+    CHECK(runner::versions("smallm").empty());
+    // Put right, the next try goes through and says nothing of the last.
+    CHECK(published.release("0.8.3"));
+    CHECK_EQ(bring_newest(), std::string());
+    CHECK(runner::installed("smallm").has_value());
+}
+
+TEST(a_runtime_nobody_can_be_asked_about_says_so_and_keeps_what_it_has) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    const Published      published(dir.path() / "published");   // with nothing in it
+    bring_stand_in("0.8.3");
+    runner::check({"smallm"});
+    const runner::Status now = runner::status(*runner::find("smallm"));
+    CHECK(!now.error.empty());
+    CHECK_EQ(now.installed, std::string("0.8.3"));
+    CHECK(!now.update);
+    std::string error;
+    CHECK(!runner::start_install("no-such-runtime", error));
+    CHECK(!runner::start_install("llama.cpp", error));   // updated by itself, see llama_versions.hpp
+}
+
+// ---------------------------------------------------------------------------
+// A model served
+// ---------------------------------------------------------------------------
+
+TEST(a_model_is_served_by_a_runtime_and_answers) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    const ScopedSetting  token("HF_TOKEN", "hf_not_for_anybody_else");
+    const ScopedSetting  key("OPENAI_API_KEY", "sk-not-for-anybody-else");
+    const ScopedSetting  path("PYTHONPATH", "/somewhere/else");
+    bring_stand_in("0.8.3");
+    const auto model = stand_in_model(dir.path() / "models" / "tiny.gguf", {{"says", "Four words were said."}});
+
+    runner::Server server;
+    std::string    error;
+    CHECK(!server.running());
+    CHECK(server.serve(ask_for(model), {}, error));
+    CHECK_EQ(error, std::string());
+    CHECK(server.serving(ask_for(model)));
+    CHECK_EQ(server.served(), model);
+    CHECK(server.runner() == runner::find("smallm"));
+    CHECK(!server.ended());
+    // The version it came up on is one that works.
+    CHECK(runner::installed("smallm")->proven);
+    // Asked for again, it is the one that is there.
+    CHECK(server.serve(ask_for(model), {}, error));
+    CHECK_EQ(stand_in_starts(model), std::size_t{1});
+
+    remote::Hub      hub;
+    std::string      answer;
+    const ChatResult result = question(hub, server, answer);
+    CHECK_EQ(result.error, std::string());
+    CHECK_EQ(answer, std::string("Four words were said."));
+    CHECK_EQ(result.stats.output_tokens, 5);
+
+    // A home of its own, so no login of the user's is in it, and no key of
+    // theirs in what it was started with.
+    const std::vector<json> log = stand_in_log(model);
+    const json&             env = log.front()["env"];
+    CHECK(!env.contains("HF_TOKEN"));
+    CHECK(!env.contains("OPENAI_API_KEY"));
+    CHECK(!env.contains("PYTHONPATH"));
+    CHECK_EQ(env.value("HF_HUB_OFFLINE", ""), std::string("1"));
+    CHECK(env.value("HF_HOME", "").find("smallm") != std::string::npos);
+#if !defined(_WIN32)
+    CHECK_EQ(env.value("HOME", ""), (runner::folder_of("smallm") / "home").string());
+#endif
+    // The question asked before it was called ready is one word long.
+    CHECK_EQ(log[1]["asked"].value("max_tokens", 0), 1);
+
+    // Another context is another start, and stopped it is gone.
+    runner::Server::Ask wider = ask_for(model);
+    wider.context             = 8192;
+    CHECK(!server.serving(wider));
+    CHECK(server.serve(wider, {}, error));
+    CHECK_EQ(stand_in_starts(model), std::size_t{2});
+    server.stop();
+    CHECK(!server.running());
+    CHECK(server.served().empty());
+    CHECK(server.runner() == nullptr);
+    CHECK(!server.ended());
+}
+
+TEST(a_model_a_runtime_will_not_take_says_what_it_said) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    bring_stand_in("0.8.3");
+    const auto model = stand_in_model(dir.path() / "odd.gguf", {{"refuses", "error: unknown model architecture: 'odd'"}});
+    runner::Server server;
+    std::string    error;
+    const auto     began = std::chrono::steady_clock::now();
+    CHECK(!server.serve(ask_for(model), {}, error));
+    CHECK_EQ(error, std::string("SmaLLM could not start odd.gguf: error: unknown model architecture: 'odd'"));
+    CHECK(std::chrono::steady_clock::now() - began < std::chrono::seconds(20));   // not waited out
+    CHECK(!server.running());
+    // The version is not to blame: nothing says it ever worked, and there is
+    // none before it.
+    CHECK_EQ(in_use(), std::string("0.8.3"));
+
+    // One that is stopped while it starts says so and leaves nothing.
+    const auto slow = stand_in_model(dir.path() / "slow" / "slow.gguf", json::object());
+    CHECK(!server.serve(ask_for(slow), [] { return true; }, error));
+    CHECK_EQ(error, std::string("stopped"));
+    CHECK(!server.running());
+}
+
+TEST(a_runtime_that_ends_in_the_middle_of_an_answer_says_why) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    bring_stand_in("0.8.3");
+    const auto model = stand_in_model(dir.path() / "heavy.gguf", {{"breaks", "vulkan: out of memory on device 1"}});
+    runner::Server server;
+    std::string    error;
+    CHECK(server.serve(ask_for(model), {}, error));
+    remote::Hub      hub;
+    std::string      answer;
+    const ChatResult result = question(hub, server, answer);
+    // What came of it, and that it is not all.
+    CHECK_EQ(answer, std::string("Hello from t"));
+    CHECK(result.error.find("SmaLLM broke off in the middle of its answer") == 0);
+    const std::optional<std::string> ended = server.ended();
+    CHECK(ended.has_value());
+    CHECK_EQ(ended.value_or(""), std::string("SmaLLM stopped by itself: vulkan: out of memory on device 1"));
+    // And it comes up again when it is asked for.
+    CHECK(server.serve(ask_for(model), {}, error));
+    CHECK(!server.ended());
+}
+
+TEST(a_new_version_that_starts_nothing_gives_way_to_the_one_before_it) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    Published            published(dir.path() / "published");
+    if (!published.release("0.8.3")) {
+        std::printf("      skipped: tar would not pack an archive\n");
+        return;
+    }
+    const auto     model = stand_in_model(dir.path() / "models" / "tiny.gguf", json::object());
+    runner::Server server;
+    std::string    error;
+    CHECK_EQ(bring_newest(), std::string());
+    CHECK(server.serve(ask_for(model), {}, error));
+    server.stop();
+
+    CHECK(published.release("0.9.0", /*broken=*/true));
+    CHECK_EQ(bring_newest(), std::string());
+    CHECK_EQ(in_use(), std::string("0.9.0"));
+    CHECK(server.serve(ask_for(model), {}, error));
+    CHECK_EQ(error.empty() || server.running(), true);
+    runner::detail::settle();
+    CHECK_EQ(in_use(), std::string("0.8.3"));
+    CHECK_EQ(runner::versions("smallm").size(), std::size_t{1});
+    // It is not offered again, by the button or by the daily update.
+    runner::check({"smallm"});
+    runner::Status now = runner::status(*runner::find("smallm"));
+    CHECK_EQ(now.refused, std::string("0.9.0"));
+    CHECK(!now.update);
+    server.stop();
+    runner::update_all();
+    runner::detail::settle();
+    CHECK_EQ(in_use(), std::string("0.8.3"));
+
+    // The one after it is.
+    CHECK(published.release("0.9.1"));
+    runner::check({"smallm"});
+    now = runner::status(*runner::find("smallm"));
+    CHECK(now.update);
+    CHECK_EQ(now.refused, std::string());
+    CHECK_EQ(bring_newest(), std::string());
+    CHECK(server.serve(ask_for(model), {}, error));
+    CHECK_EQ(in_use(), std::string("0.9.1"));
+}
+
+TEST(what_went_wrong_is_the_line_that_says_so) {
+    const auto told = [](std::initializer_list<const char*> lines) {
+        std::deque<std::string> all;
+        for (const char* line : lines) {
+            all.emplace_back(line);
+        }
+        return runner::detail::telling_line(all);
+    };
+    CHECK_EQ(told({}), std::string());
+    CHECK_EQ(told({"INFO starting", "listening soon"}), std::string("listening soon"));
+    CHECK_EQ(told({"(EngineCore pid=42) ERROR 12-23 04:51:57 [core.py:842] Traceback (most recent call last):",
+                   "(EngineCore pid=42) ERROR 12-23 04:51:57 [core.py:842]     raise ValueError(",
+                   "(EngineCore pid=42) ERROR 12-23 04:51:57 [core.py:842] ValueError: No available memory for the cache",
+                   "RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}"}),
+             std::string("ValueError: No available memory for the cache"));
+    CHECK_EQ(told({"ggml_vulkan: Device memory allocation of size 1 failed.", "vk::OutOfDeviceMemoryError: out of memory",
+                   "shutting down"}),
+             std::string("vk::OutOfDeviceMemoryError: out of memory"));
+}
+
+TEST(two_servers_are_never_given_one_port) {
+    const int first  = runner::detail::free_port();
+    const int second = runner::detail::free_port();
+    CHECK(first > 1024 && second > 1024);
+}

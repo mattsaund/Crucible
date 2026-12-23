@@ -30,6 +30,7 @@
 #include "crucible/config/gpu_policy.hpp"
 #include "crucible/config/paths.hpp"
 #include "crucible/lab/python.hpp"
+#include "crucible/llm/mlx_model.hpp"
 #include "crucible/llm/response_filter.hpp"
 #include "crucible/tools/native_tools.hpp"
 #include "crucible/tools/workshop.hpp"
@@ -40,6 +41,7 @@
 #include "crucible/session/store.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/log.hpp"
+#include "crucible/util/resources.hpp"
 
 namespace crucible {
 namespace {
@@ -340,6 +342,18 @@ ModelHost::Keep Engine::in_use() const {
     return [this](const std::string& path) { return leases_.held(path); };
 }
 
+void Engine::remove_runner(std::string id) {
+    runner::mark_removing(id);
+    {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        Request request;
+        request.kind   = RequestKind::RemoveRunner;
+        request.runner = std::move(id);
+        pending_.push_back(std::move(request));
+    }
+    queued_.notify_one();
+}
+
 void Engine::release_all() {
     {
         const std::lock_guard<std::mutex> lock(mutex_);
@@ -491,20 +505,6 @@ void Engine::warm_delegator() {
         unread_.store(true);
     }
     warming_.store(false);
-}
-
-std::string Engine::chosen_path() const {
-    std::optional<ExpertId> seat;
-    {
-        const std::lock_guard<std::mutex> lock(chosen_mutex_);
-        seat = chosen_;
-    }
-    if (!seat) {
-        return {};
-    }
-    const Config       config = this->config();
-    const ModelParams& params = config.expert(*seat);
-    return params.model.empty() || params.remote() ? std::string() : params.path;
 }
 
 bool Engine::seat_chosen() const {
@@ -695,33 +695,25 @@ bool Engine::ask_about_edit(const tools::ToolCall& call,
     return approved;
 }
 
-void Engine::stop_mlx() {
-    mlx_.stop();
-    if (mlx_seat_) {
-        state_.set_seat(*mlx_seat_, SeatPhase::Dormant);
-        if (state_.snapshot().resident == mlx_seat_) {
-            state_.set_resident(std::nullopt);
+void Engine::stop_runner() {
+    runner_.stop();
+    runner_stale_ = false;
+    if (const std::optional<ExpertId> was = std::exchange(runner_seat_, std::nullopt)) {
+        state_.set_seat(*was, SeatPhase::Dormant);
+        if (state_.snapshot().resident == was) {
+            state_.set_resident(resident_now());
         }
-        mlx_seat_.reset();
     }
     show_loaded();
 }
 
+std::optional<ExpertId> Engine::resident_now() const {
+    const std::optional<ExpertId> loaded = host_ ? host_->loaded_expert() : std::nullopt;
+    return runner_seat_ && (runner_last_ || !loaded) && runner_.running() ? runner_seat_ : loaded;
+}
+
 void Engine::show_loaded() {
     const auto name = [](const std::string& path) { return std::filesystem::path(path).filename().string(); };
-    // A folder of weights in a process of its own holds about what the
-    // folder does.
-    const auto folder_bytes = [](const std::filesystem::path& folder) {
-        std::uint64_t bytes = 0;
-        std::error_code ec;
-        for (std::filesystem::recursive_directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-            std::error_code each;
-            if (it->is_regular_file(each)) {
-                bytes += it->file_size(each);
-            }
-        }
-        return bytes;
-    };
     std::vector<LocalModel> models;
     if (host_) {
         if (const LoadedModel* router = host_->router(); router != nullptr) {
@@ -729,16 +721,17 @@ void Engine::show_loaded() {
         }
     }
     if (const std::filesystem::path delegating = mlx_delegator_.served(); !delegating.empty()) {
-        models.push_back({{}, delegating.filename().string(), folder_bytes(delegating), true});
+        models.push_back({{}, delegating.filename().string(), runner::model_bytes(delegating), true});
     }
     if (host_) {
         for (const ModelHost::Held& held : host_->held()) {
             models.push_back({held.id, name(held.model->path()), held.model->bytes(), false});
         }
     }
-    if (mlx_seat_ && mlx_.running()) {
-        const std::filesystem::path served = mlx_.served();
-        models.push_back({*mlx_seat_, served.filename().string(), folder_bytes(served), false});
+    if (runner_seat_ && runner_.running()) {
+        // In a process of its own, which holds about what its weights do.
+        const std::filesystem::path served = runner_.served();
+        models.push_back({*runner_seat_, served.filename().string(), runner::model_bytes(served), false});
     }
     state_.set_local_models(std::move(models));
 }
@@ -840,7 +833,7 @@ void Engine::run() {
             {
                 const std::lock_guard<std::mutex> host(host_mutex_);
                 host_->release_experts(in_use());
-                state_.set_resident(host_->loaded_expert());
+                state_.set_resident(resident_now());
                 show_loaded();
                 release_router();
                 router_failed_for_.clear();
@@ -871,11 +864,11 @@ void Engine::run() {
                     release_router();
                 }
                 host_->release_experts(in_use());
-                if (!leases_.held(mlx_.served().string())) {
-                    stop_mlx();
+                if (!leases_.held(runner_.served().string())) {
+                    stop_runner();
                 }
-                kept = host_->expert_count() > 0 || mlx_.running();
-                state_.set_resident(host_->loaded_expert());
+                kept = host_->expert_count() > 0 || runner_.running();
+                state_.set_resident(resident_now());
                 show_loaded();
             }
             if (all && !kept) {
@@ -883,6 +876,22 @@ void Engine::run() {
             }
             state_.set_mood(Mood::Idle, kept ? "released what is not in use"
                                       : all ? "nothing loaded" : "expert released");
+            if (wake_) {
+                wake_();
+            }
+            continue;
+        }
+
+        if (request.kind == RequestKind::RemoveRunner) {
+            {
+                const std::lock_guard<std::mutex> host(host_mutex_);
+                const runner::Runner* serving = runner_.runner();
+                if (serving != nullptr && serving->id == request.runner && !leases_.held(runner_.served().string())) {
+                    stop_runner();
+                }
+            }
+            std::string said;   // on its row, for whoever asked
+            runner::remove(request.runner, said);
             if (wake_) {
                 wake_();
             }
@@ -1011,7 +1020,7 @@ void Engine::run() {
     {
         const std::lock_guard<std::mutex> host(host_mutex_);
         host_.reset();
-        stop_mlx();
+        stop_runner();
         mlx_delegator_.stop();
     }
     orchestra_.stop();
@@ -1061,17 +1070,17 @@ void Engine::load_gguf_router(const ModelParams& router, const CancelCallback& c
 
     std::string error;
     bool        crowded = false;
-    // An MLX model somebody is using stays where it is, in its own process:
-    // the delegator has to fit beside it, as a GGUF expert does (see
-    // load_gguf). One nobody is using is stopped when the delegator needs
-    // its room, as an expert nobody is using is let go for it (see
+    // One on another runtime that somebody is using stays where it is, in its
+    // own process: the delegator has to fit beside it, as a GGUF expert does
+    // (see load_gguf). One nobody is using is stopped when the delegator
+    // needs its room, as an expert nobody is using is let go for it (see
     // acquire_router). A lease is taken only under the models' lock, which
     // is held here, so nobody takes it up meanwhile.
-    const bool mlx_loaded = mlx_.running();
-    const bool beside_mlx = mlx_loaded && leases_.held(mlx_.served().string());
-    std::function<void()> idle_mlx;
-    if (mlx_loaded && !beside_mlx) {
-        idle_mlx = [this] { stop_mlx(); };
+    const bool served        = runner_.running();
+    const bool beside_served = served && leases_.held(runner_.served().string());
+    std::function<void()> idle_served;
+    if (served && !beside_served) {
+        idle_served = [this] { stop_runner(); };
     }
     LoadedModel* model = host_->acquire_router(
         router,
@@ -1089,11 +1098,11 @@ void Engine::load_gguf_router(const ModelParams& router, const CancelCallback& c
             return (cancel ? cancel() : cancel_.load(std::memory_order_relaxed))
                 || !running_.load(std::memory_order_relaxed);
         },
-        error, in_use(), &crowded, beside_mlx, idle_mlx);
+        error, in_use(), &crowded, beside_served, idle_served);
 
     if (model == nullptr && crowded) {
-        // Not a broken delegator: the experts in use, or an MLX model in
-        // use, leave it no room for now. Prompts go on keywords
+        // Not a broken delegator: the experts in use, on whatever runtime,
+        // leave it no room for now. Prompts go on keywords
         // until they are let go, and it is tried again then, so nothing is
         // remembered as a failure.
         state_.set_delegator_problem({});
@@ -1139,13 +1148,13 @@ void Engine::load_mlx_router(const ModelParams& router, const CancelCallback& ca
     // the host asks after, and on a Mac that is the one memory every model
     // shares.
     const auto crowded = [&] {
-        return (host_->expert_count() > 0 || mlx_.running()) && !host_->fits_beside(router, mlx_.running());
+        return (host_->expert_count() > 0 || runner_.running()) && !host_->fits_beside(router, runner_.running());
     };
     if (crowded()) {
         host_->release_experts(in_use());
-        state_.set_resident(host_->loaded_expert());
-        if (crowded() && mlx_.running() && !leases_.held(mlx_.served().string())) {
-            stop_mlx();
+        state_.set_resident(resident_now());
+        if (crowded() && runner_.running() && !leases_.held(runner_.served().string())) {
+            stop_runner();
         }
         show_loaded();
     }
@@ -1208,7 +1217,7 @@ void Engine::ready_delegator(const CancelCallback& cancel) {
         return;  // in a process of its own, which has nowhere else to go
     }
     if (host_->router() != nullptr) {
-        if (!host_->router_could_move(in_use())) {
+        if (!host_->router_could_move(in_use(), runner_.running())) {
             return;  // already there
         }
         // On the processor for want of room, and the cards have it again,
@@ -1251,12 +1260,8 @@ void Engine::tidy_models(const CancelCallback& cancel) {
     if (!running_.load(std::memory_order_relaxed)) {
         return;
     }
-    const Snapshot    before = state_.snapshot();
-    const Config      config = this->config();
-    const bool        demand = !config.routing.keep_delegator_loaded;
-    // The API server's model stays too, when it is serving one: the next
-    // request is for it. Both give way when the delegator needs their room.
-    const std::string served = kept_for_server(config);
+    const Snapshot before = state_.snapshot();
+    const Config   config = this->config();
     // A newer choice in the box has a say of its own, so what this would
     // do for the choice it read is left to that one's.
     const auto overtaken = [&cancel] { return cancel && cancel(); };
@@ -1266,32 +1271,27 @@ void Engine::tidy_models(const CancelCallback& cancel) {
         // Which expert is chosen, read under the models' lock. A choice made
         // before this took it is the one acted on, and one made after is
         // `cancel`'s. Read before, a choice made meanwhile went unseen, and
-        // the MLX expert just picked in the box was stopped for it.
+        // the delegator came back for the choice before it.
         //
         // With an expert chosen in the box nothing is routed: the delegator
         // would only take the chosen one's room, or with a provider's chosen,
         // be gigabytes loaded for nothing. So it is not brought back, kept
         // loaded or not, and one still here goes (see choose()).
-        picked                   = seat_chosen();
-        const std::string chosen = chosen_path();
+        picked = seat_chosen();
         // On demand, the experts stay: the delegator comes back beside them
         // when there is room, and the host frees the ones nobody is using,
         // the least recently used first, only when there is not and it
         // cannot route from the processor instead (see acquire_router). They
         // all went here once, and a follow-up question to the same expert
-        // loaded it again from the disk. An MLX model is in a process of its
-        // own, which the host cannot see into: one nobody is using still goes.
-        if (demand && !overtaken() && !leases_.held(mlx_.served().string()) && mlx_.served().string() != chosen
-            && mlx_.served().string() != served) {
-            stop_mlx();
-        }
+        // loaded it again from the disk. One on another runtime stays on the
+        // same terms.
         if (!picked) {
             const std::optional<ExpertId> was = host_->loaded_expert();
             ready_delegator(cancel);
             if (was && host_->loaded_expert() != was) {
                 state_.set_seat(*was, SeatPhase::Dormant);
             }
-            state_.set_resident(host_->loaded_expert());
+            state_.set_resident(resident_now());
             show_loaded();
         }
     }
@@ -1380,15 +1380,15 @@ void Engine::clear_for(const ModelParams& params) {
         return (busy && busy(path)) || (!keep.empty() && path == keep) || (!served.empty() && path == served)
             || (!embedder.empty() && path == embedder);
     });
-    // And an MLX model's server, unless it is the chosen one's, the API
+    // And the one on another runtime, unless it is the chosen one's, the API
     // server's, or in use.
-    if (mlx_.running() && mlx_.served().string() != keep && mlx_.served().string() != served
-        && !leases_.held(mlx_.served().string())) {
-        stop_mlx();
+    if (runner_.running() && runner_.served().string() != keep && runner_.served().string() != served
+        && !leases_.held(runner_.served().string())) {
+        stop_runner();
     }
     // The seats that were let go read as resting again (set_resident lights
     // only the one still here), and the panel says what is in memory.
-    state_.set_resident(host_->loaded_expert());
+    state_.set_resident(resident_now());
     show_loaded();
     if (wake_) {
         wake_();
@@ -1405,11 +1405,35 @@ void Engine::make_room_for(const ModelParams& expert, const std::function<void()
         // every prompt, seven seconds of delegator on a card wired for one
         // lane on top of the expert's own, where the two fit side by side.
         const std::lock_guard<std::mutex> host(host_mutex_);
-        // An MLX delegator is a process the host cannot see into, so it is
-        // asked as an MLX model in use is, whether the expert fits beside it
-        // in the memory every model shares on a Mac.
-        const bool needed = mlx_delegator_.running() ? !host_->fits_beside(expert, true)
-                                                     : host_->needs_router_room(expert, in_use());
+        const runner::Runner* runner = runner_of(expert);
+        bool                  needed = false;
+        if (runner != nullptr && runner_.runner() == runner && runner_.served() == expert.path) {
+            return;   // up already, beside whatever is there
+        }
+        if (runner != nullptr && runner->source != runner::Source::BuiltIn && runner->source != runner::Source::Trainer) {
+            // In a process of its own, and placed by what is free on the
+            // cards as they are: what would go for it goes now, and the
+            // delegator only when that was not enough.
+            if (!delegator_here() || host_->router_on_processor() || expert.n_gpu_layers == 0) {
+                return;
+            }
+            if (runner_.running() && !leases_.held(runner_.served().string())) {
+                stop_runner();
+            }
+            needed = !runner_place(*runner, expert).fits;
+            if (needed && host_->expert_count() > 0) {
+                host_->release_experts(in_use());
+                state_.set_resident(resident_now());
+                show_loaded();
+                needed = !runner_place(*runner, expert).fits;
+            }
+        } else {
+            // An MLX delegator is a process the host cannot see into, so it is
+            // asked as an MLX model in use is, whether the expert fits beside
+            // it in the memory every model shares on a Mac.
+            needed = mlx_delegator_.running() ? !host_->fits_beside(expert, true)
+                                              : host_->needs_router_room(expert, in_use());
+        }
         if (!needed) {
             return;
         }
@@ -1493,12 +1517,19 @@ void Engine::do_apply_config(Config config) {
         const std::string apart = embedder_file(in);
         return !apart.empty() && apart == path ? file_params(in, apart) : served_params(in);
     };
+    // A copy llama.cpp holds of a model another runtime runs now is no use to
+    // anybody, but for embeddings, which are always llama.cpp's.
+    const auto on_llama = [this](const ModelParams& params) {
+        const runner::Runner* runner = runner_of(params);
+        return runner == nullptr || runner->source == runner::Source::BuiltIn;
+    };
     std::vector<std::string> stale;
     std::vector<ExpertId>    seats;
     for (const ModelHost::Held& held : host_->held()) {
         const std::string path = held.model->path();
         const ModelParams now  = loaded_as(current, held.id, path);
-        if (now.path.empty() || hardware || loads_differently(loaded_as(before, held.id, path), now)) {
+        if (now.path.empty() || hardware || loads_differently(loaded_as(before, held.id, path), now)
+            || (path != embedder_file(current) && !on_llama(now))) {
             stale.push_back(held.model->path());
             seats.push_back(held.id);
         }
@@ -1517,9 +1548,22 @@ void Engine::do_apply_config(Config config) {
                 state_.set_seat(seat, SeatPhase::Dormant);
             }
         }
-        state_.set_resident(host_->loaded_expert());
+        state_.set_resident(resident_now());
         show_loaded();
         freed = true;
+    }
+
+    // The one on another runtime, likewise, and when it is another's to run
+    // now. In use, it goes once it no longer is: see serve_on.
+    if (runner_seat_ && runner_.running()) {
+        const std::string path = runner_.served().string();
+        const ModelParams now  = loaded_as(current, *runner_seat_, path);
+        runner_stale_ = runner_stale_ || hardware || loads_differently(loaded_as(before, *runner_seat_, path), now)
+                     || now.path != path || runner_of(now) != runner_.runner();
+        if (runner_stale_ && !leases_.held(path)) {
+            stop_runner();
+            freed = true;
+        }
     }
 
     // The delegator, likewise; a different one is loaded by the next prompt
@@ -1541,7 +1585,7 @@ void Engine::do_apply_config(Config config) {
     }
 
     state_.configure_seats(current);
-    state_.set_resident(host_->loaded_expert());
+    state_.set_resident(resident_now());
     show_loaded();
     state_.set_mood(Mood::Idle, freed ? "settings applied: models load with them from the next prompt"
                                       : "settings applied");
@@ -2003,7 +2047,7 @@ Engine::HeldModel Engine::hold_model(const ExpertId& id, const ModelParams& para
     load_ms = ms_since(started);
     rest_seat(id, params);
     const std::lock_guard<std::mutex> host(host_mutex_);
-    state_.set_resident(host_->loaded_expert());
+    state_.set_resident(resident_now());
     show_loaded();
     return HeldModel{};
 }
@@ -2019,9 +2063,15 @@ Engine::HeldModel Engine::hold_local(const ExpertId& id, const ModelParams& para
         const std::uint64_t since   = leases_.releases();
         {
             const std::lock_guard<std::mutex> host(host_mutex_);
-            ChatModel* model = mlx::is_model_dir(params.path)
-                                   ? serve_mlx(id, params, name, cancel, load_ms, error, crowded)
-                                   : load_gguf(id, params, name, cancel, load_ms, error, crowded);
+            const runner::Runner* runner = runner_of(params);
+            ChatModel*            model  = nullptr;
+            if (runner == nullptr) {
+                error = "nothing here runs " + std::filesystem::path(params.path).filename().string();
+            } else if (runner->source == runner::Source::BuiltIn) {
+                model = load_gguf(id, params, name, cancel, load_ms, error, crowded);
+            } else {
+                model = serve_on(*runner, id, params, name, cancel, load_ms, error, crowded);
+            }
             if (model != nullptr) {
                 // Leased before the lock is let go, or another seat could
                 // free it in between.
@@ -2055,66 +2105,178 @@ Engine::HeldModel Engine::hold_local(const ExpertId& id, const ModelParams& para
     }
 }
 
-ChatModel* Engine::serve_mlx(const ExpertId& id, const ModelParams& params, const std::string& name,
-                             const CancelCallback& cancel, long& load_ms, std::string& error,
-                             bool& crowded) {
-    // A folder rather than a file: an MLX model, which llama.cpp cannot read
-    // and MLX's own server can. See mlx_server.hpp.
-    if (!mlx_.serving(params.path)) {
-        // One MLX server at a time: the one there may go only when nobody is
+const runner::Runner* Engine::runner_of(const ModelParams& params) const {
+    const runner::Format format = runner::format_of(params.path);
+    const Config         now    = config();
+    const auto           chosen = now.runtimes.find(std::string(runner::format_id(format)));
+    return runner::choose(format, params.runtime, chosen != now.runtimes.end() ? chosen->second : std::string());
+}
+
+std::uint64_t Engine::runner_bytes(const runner::Runner& runner, const ModelParams& params) {
+    // A GGUF's from its header, the way llama.cpp would hold it, and room to
+    // work in. A folder's from its weights and what its config says a token
+    // of context takes.
+    if (runner::format_of(params.path) == runner::Format::Gguf) {
+        return ModelHost::estimate_bytes(params) + (std::uint64_t{700} << 20);
+    }
+    const std::uint64_t held = runner::model_bytes(params.path)
+                             + runner::detail::context_bytes_per_token(params.path)
+                                   * static_cast<std::uint64_t>(std::max(params.n_ctx, 0));
+    return held + held / 10 + (std::uint64_t{runner.card_only ? 2000U : 1000U} << 20);
+}
+
+runner::Placement Engine::runner_place(const runner::Runner& runner, const ModelParams& params) const {
+    // The machine-wide settings about cards hold here as well: one card
+    // alone, or an order to fill them in.
+    const GpuConfig                  gpu   = config().gpu;
+    const std::vector<ComputeDevice> found = gpu_devices();
+    const auto slot = [&found](int index) {
+        const auto at = std::find_if(found.begin(), found.end(),
+                                     [index](const ComputeDevice& one) { return one.index == index; });
+        return at == found.end() ? std::string() : at->device_id;
+    };
+    std::vector<std::string> first;
+    if (gpu.mode == "single") {
+        first.push_back(slot(gpu.main_gpu));
+    } else if (gpu.mode == "priority") {
+        for (const int index : gpu.priority) {
+            first.push_back(slot(index));
+        }
+    }
+    std::vector<runner::Card> cards = runner::cards_here(first);
+    if (gpu.mode == "single" && cards.size() > 1 && !first.front().empty()) {
+        cards.resize(1);
+    }
+    return runner::place(runner_bytes(runner, params), cards, runner.divides);
+}
+
+ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, const ModelParams& params,
+                            const std::string& name, const CancelCallback& cancel, long& load_ms,
+                            std::string& error, bool& crowded) {
+    // A runtime of its own, in a process of its own: see runner/server.hpp.
+    const std::string   what(runner.name);
+    runner::Server::Ask ask;
+    ask.runner  = &runner;
+    ask.model   = params.path;
+    ask.context = params.n_ctx;
+    if (runner_stale_ && !leases_.held(runner_.served().string())) {
+        stop_runner();   // started before a setting it was started with changed
+    }
+    if (!runner_.serving(ask)) {
+        // One of them at a time: the one there may go only when nobody is
         // using its model.
-        if (mlx_.running() && leases_.held(mlx_.served().string())) {
+        if (runner_.running() && leases_.held(runner_.served().string())) {
             crowded = true;
             return nullptr;
         }
-        // The GGUF experts nobody is using go too, as one model in memory
-        // has always meant. One that is in use stays when the machine has
-        // the room for both.
-        host_->release_experts(in_use());
-        if (host_->expert_count() > 0 && !host_->fits_beside(params)) {
-            crowded = true;
+        if (const std::string why = runner::unavailable(runner); !why.empty()) {
+            error = why;
             return nullptr;
         }
-        stop_mlx();
-        state_.set_resident(host_->loaded_expert());
+        stop_runner();
+        if (runner.source == runner::Source::Trainer) {
+            // MLX, in the memory every model on a Mac shares. The GGUF experts
+            // nobody is using go, and one that is in use stays when the
+            // machine has the room for both.
+            host_->release_experts(in_use());
+            if (host_->expert_count() > 0 && !host_->fits_beside(params)) {
+                crowded = true;
+                return nullptr;
+            }
+        } else if (params.n_gpu_layers != 0) {
+            // The GGUF experts stay while the cards have room for this one
+            // beside them. Then the ones nobody is using go.
+            runner::Placement place = runner_place(runner, params);
+            if (!place.fits && host_->expert_count() > 0) {
+                host_->release_experts(in_use());
+                place = runner_place(runner, params);
+            }
+            if (!place.fits && !place.cards.empty() && host_->expert_count() > 0) {
+                crowded = true;
+                return nullptr;
+            }
+            if (!place.fits && !place.cards.empty() && !runner.divides) {
+                const runner::Card& card = place.cards.front();
+                error = what + " needs " + name + " whole on one card, about "
+                      + format::bytes(runner_bytes(runner, params)) + ". " + card.name + " has "
+                      + format::bytes(place.ever ? card.free : card.total) + (place.ever ? " free" : "");
+                return nullptr;
+            }
+            ask.cards = place.cards;
+        }
+        if (ask.cards.empty() && runner.card_only) {
+            error = what + " runs on a graphics card and not on the processor";
+            return nullptr;
+        }
+        if (ask.cards.empty() && runner.source != runner::Source::Trainer) {
+            // On the processor, in the memory the experts there are in.
+            std::uint64_t used  = 0;
+            std::uint64_t total = 0;
+            if (util::system_memory(used, total) && used + runner_bytes(runner, params) > total / 10 * 9) {
+                host_->release_experts(in_use());
+            }
+        }
+        state_.set_resident(resident_now());
         show_loaded();
         const auto started = Clock::now();
-        // A spinner rather than a figure: MLX does not say how far along it
+        // A spinner rather than a figure: none of them says how far along it
         // is, and a percentage that is not measuring anything is worse than
         // none.
         state_.set_seat(id, SeatPhase::Loading, -1.0F);
-        state_.set_mood(Mood::Loading, "starting " + name + " in MLX");
+        state_.set_mood(Mood::Loading, "starting " + name + " on " + what);
         if (wake_) {
             wake_();
         }
-        const bool serving = mlx_.serve(params.path, cancel, error);
+        const bool serving = runner_.serve(ask, cancel, error);
         load_ms            = ms_since(started);
         if (!serving) {
             rest_seat(id, params);
             return nullptr;
         }
     }
-    mlx_seat_ = id;
+    runner_seat_ = id;
+    runner_last_ = true;
     state_.set_resident(id);
     show_loaded();
     state_.set_seat(id, SeatPhase::Dormant);
     if (wake_) {
         wake_();
     }
-    return hub_.local_server(mlx_.base_url(), params.n_ctx, params.path);
+    remote::Hub::LocalServer served;
+    served.base_url       = runner_.base_url();
+    served.id             = runner.id;
+    served.name           = what;
+    served.model_name     = runner_.model_name();
+    served.model          = params.path;
+    served.context_tokens = params.n_ctx;
+    served.wants_limit    = runner.wants_limit;
+    served.plain_sampling = runner.plain_sampling;
+    served.off_is_none    = runner.off_is_none;
+    return hub_.local_server(served);
+}
+
+std::string Engine::runner_failure(const ExpertId& id, std::string error) {
+    // Looked at without waiting: a load on another thread holds the host,
+    // and this is only for a better sentence.
+    const std::unique_lock<std::mutex> host(host_mutex_, std::try_to_lock);
+    if (!host.owns_lock() || runner_seat_ != id) {
+        return error;
+    }
+    const std::optional<std::string> ended = runner_.ended();
+    if (!ended) {
+        return error;
+    }
+    return *ended;
 }
 
 ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, const std::string& name,
                              const CancelCallback& cancel, long& load_ms, std::string& error,
                              bool& crowded) {
-    // A GGUF is about to take the memory an MLX model is holding, unless
-    // somebody is using that model. Then both stay if they fit; and if they
-    // do not, the GGUF waits for it to be let go, as it would for an expert
-    // in use. acquire_expert asks, once it has freed what nobody is using.
-    if (mlx_.running() && !leases_.held(mlx_.served().string())) {
-        stop_mlx();
-    }
-    const bool beside_mlx = mlx_.running();
+    // A model on another runtime stays beside this one where both fit. Where
+    // they do not, one nobody is using goes, after the GGUF experts nobody is
+    // using, which are quicker to load back; and one somebody is using is
+    // waited for, as an expert in use is. acquire_expert asks, once it has
+    // freed what nobody is using.
 
     // As acquire_expert will find it, not by which seat was asked for last.
     // A copy with less room than this asks for is loaded again, and that
@@ -2132,22 +2294,27 @@ ChatModel* Engine::load_gguf(const ExpertId& id, const ModelParams& params, cons
     // acquire_expert frees whoever nobody is using before loading the next,
     // which is the whole memory argument for the design: with one seat at a
     // time the peak is the larger of the two experts, never their sum.
-    LoadedModel* model = host_->acquire_expert(
-        id, params,
-        [this, &id](float progress) {
-            state_.set_seat_progress(id, progress);
-            if (wake_) {
-                wake_();
-            }
-        },
-        cancel, error, in_use(), &crowded, beside_mlx);
+    const auto progress = [this, &id](float part) {
+        state_.set_seat_progress(id, part);
+        if (wake_) {
+            wake_();
+        }
+    };
+    LoadedModel* model = host_->acquire_expert(id, params, progress, cancel, error, in_use(), &crowded, runner_.running());
+    if (model == nullptr && crowded && runner_.running() && !leases_.held(runner_.served().string())) {
+        stop_runner();
+        crowded = false;
+        error.clear();
+        model = host_->acquire_expert(id, params, progress, cancel, error, in_use(), &crowded, false);
+    }
     load_ms = already_resident ? 0 : ms_since(load_start);
     if (model == nullptr) {
         rest_seat(id, params);
-        state_.set_resident(host_->loaded_expert());
+        state_.set_resident(resident_now());
         show_loaded();
         return nullptr;
     }
+    runner_last_ = false;
     state_.set_resident(id);
     show_loaded();
     if (wake_) {

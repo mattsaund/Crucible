@@ -31,6 +31,7 @@
 #include "crucible/runtime/backend.hpp"
 #include "crucible/runtime/llama_versions.hpp"
 #include "crucible/lab/mlx_runtime.hpp"
+#include "crucible/runner/installs.hpp"
 #include "crucible/util/http.hpp"
 #include "crucible/util/log.hpp"
 #include "crucible/util/platform.hpp"
@@ -196,6 +197,8 @@ void App::keep_runtimes_current() {
         if (lab::mlx::versions().present && lab::mlx::check(error) && lab::mlx::update_available()) {
             lab::mlx::start_update();
         }
+        // And the ones chosen beside them, each from whoever makes it.
+        runner::update_all();
         runtime_checking_ = false;
     });
 }

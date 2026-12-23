@@ -1048,6 +1048,28 @@ ToolResult already_so(const std::string& recorded) {
     return result;
 }
 
+/// Whether most of `text`'s lines end the way Windows ends them.
+bool ends_lines_as_windows(const std::string& text) {
+    std::size_t crlf = 0;
+    for (std::size_t at = text.find("\r\n"); at != std::string::npos; at = text.find("\r\n", at + 2)) {
+        ++crlf;
+    }
+    return crlf > 0 && crlf * 2 >= static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+}
+
+/// `text` with every line ended as Windows does, whichever way it was.
+std::string with_windows_ends(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + text.size() / 16);
+    for (const char c : text) {
+        if (c == '\n' && (out.empty() || out.back() != '\r')) {
+            out += '\r';
+        }
+        out += c;
+    }
+    return out;
+}
+
 /// WRITE
 ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     if (!plausible_path(call.argument)) {
@@ -1086,6 +1108,11 @@ ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     std::string written = call.content;
     if (written.back() != '\n') {
         written += '\n';
+    }
+    // The line ends the file has are kept, as an edit keeps them: a model
+    // writes \n, and every line of a file made on Windows was changed by it.
+    if (ends_lines_as_windows(previous)) {
+        written = with_windows_ends(written);
     }
     if (existed && previous == written) {
         return already_so(relative_to_root(settings.root, *file));
@@ -2973,11 +3000,7 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
     // Windows line ends are set aside and given back: the blocks come a line
     // at a time, as the model wrote them, and a file edited on a Mac must
     // not come back from it converted.
-    std::size_t crlf = 0;
-    for (std::size_t at = text.find("\r\n"); at != std::string::npos; at = text.find("\r\n", at + 2)) {
-        ++crlf;
-    }
-    const bool  windows = crlf > 0 && crlf * 2 >= static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+    const bool  windows = ends_lines_as_windows(text);
     std::string out;
     out.reserve(text.size());
     for (std::size_t i = 0; i < text.size(); ++i) {
@@ -3108,18 +3131,7 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at), replacement.begin(), replacement.end());
         out = joined(lines, ends);
     }
-    if (!windows) {
-        return out;
-    }
-    std::string back;
-    back.reserve(out.size() + crlf);
-    for (const char c : out) {
-        if (c == '\n') {
-            back += '\r';
-        }
-        back += c;
-    }
-    return back;
+    return windows ? with_windows_ends(out) : out;
 }
 
 namespace {

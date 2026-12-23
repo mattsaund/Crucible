@@ -1010,6 +1010,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             }
         } else {
             outcome = model.chat(ChatRequest{messages, asked_params, effort, thinking, quick}, sink);
+            if (!outcome.error.empty()) {
+                outcome.error = runner_failure(chat->expert, std::move(outcome.error));
+            }
         }
         const GenerationStats& pass = outcome.stats;
 

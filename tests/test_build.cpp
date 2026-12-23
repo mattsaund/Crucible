@@ -180,8 +180,8 @@ TEST(a_gguf_waits_for_an_mlx_model_in_use_that_leaves_it_no_room) {
         ModelHost host(temp.path() / "llama.log");
         std::string error;
         bool crowded = false;
-        CHECK(!host.fits_beside(params, /*beside_mlx=*/true));
-        CHECK(host.acquire_expert("coder", params, {}, {}, error, {}, &crowded, /*beside_mlx=*/true)
+        CHECK(!host.fits_beside(params, /*beside_served=*/true));
+        CHECK(host.acquire_expert("coder", params, {}, {}, error, {}, &crowded, /*beside_served=*/true)
               == nullptr);
         CHECK(crowded);
 
@@ -239,7 +239,7 @@ TEST(the_delegator_waits_for_an_mlx_model_in_use_that_leaves_it_no_room) {
         ModelHost host(temp.path() / "llama.log");
         std::string error;
         bool crowded = false;
-        CHECK(host.acquire_router(params, {}, {}, error, {}, &crowded, /*beside_mlx=*/true) == nullptr);
+        CHECK(host.acquire_router(params, {}, {}, error, {}, &crowded, /*beside_served=*/true) == nullptr);
         CHECK(crowded);
         CHECK(host.router() == nullptr);
 
@@ -277,7 +277,7 @@ TEST(an_mlx_model_nobody_is_using_is_let_go_when_the_delegator_needs_its_room) {
 
         // No room beside it: let go, once, and the load is tried, failing
         // for want of a runtime, which is not a crowd.
-        CHECK(host.acquire_router(params, {}, {}, error, {}, &crowded, /*beside_mlx=*/false, stop) == nullptr);
+        CHECK(host.acquire_router(params, {}, {}, error, {}, &crowded, /*beside_served=*/false, stop) == nullptr);
         CHECK_EQ(let_go, 1);
         CHECK(!crowded);
         CHECK(host.router() == nullptr);
@@ -290,7 +290,7 @@ TEST(an_mlx_model_nobody_is_using_is_let_go_when_the_delegator_needs_its_room) {
         std::uint64_t total = 0;
         if (util::system_memory(used, total)
             && memory_has_room(ModelHost::estimate_bytes(small), 0, 0, used, total)) {
-            CHECK(host.acquire_router(small, {}, {}, error, {}, &crowded, /*beside_mlx=*/false, stop) == nullptr);
+            CHECK(host.acquire_router(small, {}, {}, error, {}, &crowded, /*beside_served=*/false, stop) == nullptr);
             CHECK_EQ(let_go, 1);
             CHECK(!crowded);
         }

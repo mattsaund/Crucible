@@ -27,7 +27,7 @@ struct ModelFile {
 };
 
 /// Every model in `dir`, sorted by name: each *.gguf, and each folder that is
-/// an MLX model (see mlx_server.hpp) -- in `dir` itself and up to two folders
+/// an MLX model (see mlx_model.hpp) -- in `dir` itself and up to two folders
 /// down, which is where LM Studio and the Huggingface cache put them. Hidden
 /// folders are not looked in. A missing or unreadable directory yields an
 /// empty list rather than an error: an empty models folder is a normal

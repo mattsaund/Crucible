@@ -1510,12 +1510,12 @@ std::uint64_t ModelHost::estimate_bytes(const ModelParams& params) {
     return ec ? 0 : static_cast<std::uint64_t>(size) + static_cast<std::uint64_t>(size) / 10;
 }
 
-bool ModelHost::fits_beside(const ModelParams& requested, bool beside_mlx) const {
-    return fits_beside(requested, Role::Expert, beside_mlx);
+bool ModelHost::fits_beside(const ModelParams& requested, bool beside_served) const {
+    return fits_beside(requested, Role::Expert, beside_served);
 }
 
-bool ModelHost::fits_beside(const ModelParams& requested, Role role, bool beside_mlx) const {
-    if (experts_.empty() && !router_ && !beside_mlx) {
+bool ModelHost::fits_beside(const ModelParams& requested, Role role, bool beside_served) const {
+    if (experts_.empty() && !router_ && !beside_served) {
         return true;   // nothing to share with; the load's own checks speak
     }
     // The cards, where they say what is free. That figure is live, so what is
@@ -2051,8 +2051,8 @@ LoadedModel* ModelHost::acquire_router(const ModelParams& params,
                                        std::string& error,
                                        const Keep& keep,
                                        bool* crowded,
-                                       bool beside_mlx,
-                                       const std::function<void()>& idle_mlx) {
+                                       bool beside_served,
+                                       const std::function<void()>& idle_served) {
     if (crowded != nullptr) {
         *crowded = false;
     }
@@ -2087,7 +2087,10 @@ LoadedModel* ModelHost::acquire_router(const ModelParams& params,
     // recently used first. When the ones in use leave no room, the delegator
     // waits: routing goes on keywords meanwhile, which is a worse pick, where
     // the alternative is a crash mid-answer.
-    if (routes_off_cards(params, keep)) {
+    //
+    // Nor is a model on another runtime let go for it where the processor
+    // will do: that one may take a minute to start again.
+    if (routes_off_cards(params, keep, beside_served || idle_served)) {
         ModelParams off_cards  = params;
         off_cards.on_processor = true;
         note(std::filesystem::path(params.path).filename().string()
@@ -2099,23 +2102,23 @@ LoadedModel* ModelHost::acquire_router(const ModelParams& params,
     // Where models live in the machine's memory, that is where the room is
     // made: on a Mac, as well as on its GPU's share of the memory.
     //
-    // An MLX model nobody is using goes the same way, after those experts,
-    // while the delegator still has no room. Its process is out of this
-    // host's sight but not out of the memory figures asked here, and on a
-    // Mac it shares the one memory with the delegator.
+    // One on another runtime that nobody is using goes the same way, after
+    // those experts, while the delegator still has no room. Its process is
+    // out of this host's sight but not out of the memory figures asked here,
+    // and on a Mac it shares the one memory with the delegator.
     const ModelParams planned = placed_delegator(params);
     const bool        system  = in_system_memory(gpu_devices());
     const auto        no_room = [&] {
         return !shortfall(gpu_devices(), planned).empty() || (system && !memory_holds(params));
     };
-    std::function<void()> unused_mlx = idle_mlx;
-    while ((!experts_.empty() || unused_mlx) && no_room()) {
+    std::function<void()> unused_served = idle_served;
+    while ((!experts_.empty() || unused_served) && no_room()) {
         if (free_one(keep)) {
             continue;
         }
-        if (unused_mlx) {
-            unused_mlx();
-            unused_mlx = nullptr;
+        if (unused_served) {
+            unused_served();
+            unused_served = nullptr;
             continue;
         }
         if (crowded != nullptr) {
@@ -2125,11 +2128,11 @@ LoadedModel* ModelHost::acquire_router(const ModelParams& params,
         return nullptr;
     }
 
-    // An MLX model in use is in a process of its own, where this host can
-    // neither see nor free it. The delegator is loaded beside it when both
+    // One in use on another runtime is in a process of its own, where this
+    // host can neither see nor free it. The delegator is loaded beside it when both
     // fit, asked the way an expert's load asks, and otherwise not at all:
-    // crowded out as it is by experts in use, until the MLX model is let go.
-    if (beside_mlx && !fits_beside(params, Role::Delegator, beside_mlx)) {
+    // crowded out as it is by experts in use, until that model is let go.
+    if (beside_served && !fits_beside(params, Role::Delegator, beside_served)) {
         if (crowded != nullptr) {
             *crowded = true;
         }
@@ -2269,17 +2272,24 @@ bool ModelHost::processor_may_hold(const ModelParams& params) const {
     return util::system_memory(used, total) && total > 0 && memory_holds(params);
 }
 
-bool ModelHost::router_could_move(const Keep& keep) const {
+bool ModelHost::router_could_move(const Keep& keep, bool beside_served) const {
     return router_ && router_on_processor_ && router_asked_.path == router_->path()
-        && !routes_off_cards(router_asked_, keep);
+        && !routes_off_cards(router_asked_, keep, beside_served);
 }
 
-bool ModelHost::routes_off_cards(const ModelParams& params, const Keep& keep) const {
-    if (experts_.empty() || !processor_may_hold(params)) {
+bool ModelHost::routes_off_cards(const ModelParams& params, const Keep& keep, bool beside_served) const {
+    const std::vector<ComputeDevice> cards = gpu_devices();
+    // Where the cards share the machine's memory, the processor's is the same
+    // one, and nothing is gained by going there for want of room.
+    const bool served = beside_served && !in_system_memory(cards);
+    if ((experts_.empty() && !served) || !processor_may_hold(params)) {
         return false;
     }
-    if (shortfall(gpu_devices(), placed_delegator(params)).empty()) {
+    if (shortfall(cards, placed_delegator(params)).empty()) {
         return false;   // room on the cards beside the experts
+    }
+    if (served) {
+        return true;
     }
     const bool all_in_use = std::all_of(experts_.begin(), experts_.end(), [&keep](const Resident& resident) {
         return keep && keep(resident.params.path);
@@ -2315,7 +2325,7 @@ bool ModelHost::needs_router_room(const ModelParams& params, const Keep& keep) c
         return false;
     }
     if (std::filesystem::is_directory(params.path, ec)) {
-        return true;    // MLX, in a process of its own: not this host's to judge
+        return true;    // on another runtime, in a process of its own: not this host's to judge
     }
     for (const Resident& resident : experts_) {
         if (resident.params.path == params.path) {
@@ -2503,7 +2513,7 @@ LoadedModel* ModelHost::acquire_expert(const ExpertId& id,
                                        std::string& error,
                                        const Keep& keep,
                                        bool* crowded,
-                                       bool beside_mlx) {
+                                       bool beside_served) {
     if (crowded != nullptr) {
         *crowded = false;
     }
@@ -2536,10 +2546,10 @@ LoadedModel* ModelHost::acquire_expert(const ExpertId& id,
     while (!experts_.empty() && !(fits = fits_now(params)) && free_one(keep)) {
     }
 
-    // What is left fits beside it, or is in use, and so is an MLX model the
-    // caller says is. The new one is loaded beside them when there is room,
+    // What is left fits beside it, or is in use, and so is one on another
+    // runtime the caller says is there. The new one is loaded beside them when there is room,
     // and otherwise not at all: the caller waits for a lease to end.
-    if ((!experts_.empty() && !fits) || (beside_mlx && !fits_beside(params, beside_mlx))) {
+    if ((!experts_.empty() && !fits) || (beside_served && !fits_beside(params, beside_served))) {
         if (crowded != nullptr) {
             *crowded = true;
         }

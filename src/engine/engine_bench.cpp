@@ -525,6 +525,9 @@ json Engine::serve_bench(const std::string& method, const json& params) {
         model.path  = path.string();
         model.n_ctx = std::max(model.n_ctx, context);
         model.provider.clear();
+        // On llama.cpp whatever else is chosen: the questions are asked side
+        // by side, which no other runtime is asked to do.
+        model.runtime = runner::kLlama;
         // The cards to itself: the delegator steps aside the way it does for
         // an expert. See seat.take.
         if (!config.routing.keep_delegator_loaded) {
