@@ -95,9 +95,9 @@ std::vector<SessionSummary> recent_chats(std::size_t limit);
 /// What an expert is given of a conversation: each question that was answered,
 /// with its answer. A failed or stopped one is left out, since a transcript of
 /// those teaches it that not answering is a thing that happens here. One cut
-/// off by Crucible going away had nobody's say in it, so what was asked and
-/// the things it had done are there, for whoever says "go on": not what it
-/// was in the middle of saying.
+/// off by Crucible going away had nobody's say in it, so what was asked, the
+/// things it had done and what it had said by then are there, for whoever
+/// says "go on".
 std::vector<ChatMessage> history_of(const TurnList& turns);
 
 /// Reading and writing one project's sessions.

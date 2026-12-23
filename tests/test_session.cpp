@@ -594,7 +594,7 @@ TEST(a_prompt_still_running_is_kept_as_one_that_was_cut_off) {
     CHECK_EQ(loaded[1].reply, std::string("half an ans"));
     CHECK_EQ(loaded[1].actions.size(), std::size_t{2});
 
-    // The expert is told what was asked and done, and not the half sentence.
+    // The expert is told what was asked and done, and what it had said.
     TurnList list;
     for (const Turn& turn : loaded) {
         list.push_back(turn);
@@ -603,7 +603,7 @@ TEST(a_prompt_still_running_is_kept_as_one_that_was_cut_off) {
     CHECK_EQ(history.size(), std::size_t{4});
     CHECK_EQ(history[2].content, std::string("build me a site"));
     CHECK_EQ(history[3].content, std::string("(Cut off before it was finished. Done by then:"
-                                             "\n- wrote index.html  +40\n- ran npm install)"));
+                                             "\n- wrote index.html  +40\n- ran npm install)\n\nhalf an ans"));
 
     // Saved again with more after it, it is still what it was.
     loaded.push_back(finished_turn("go on", "finished it", 4));
@@ -621,6 +621,34 @@ TEST(a_prompt_still_running_is_kept_as_one_that_was_cut_off) {
     CHECK(!loaded[1].interrupted);
     CHECK(!loaded[1].canceled);
     CHECK_EQ(loaded[1].reply, std::string("the whole answer"));
+}
+
+TEST(an_expert_is_told_what_it_had_said_when_it_was_cut_off) {
+    const auto told = [](const std::string& reply, bool acted = false) {
+        Turn turn;
+        turn.prompt      = "a long story about the sea";
+        turn.reply       = reply;
+        turn.canceled    = true;
+        turn.interrupted = true;
+        if (acted) {
+            turn.actions.push_back({"wrote sea.md  +9", "", "", ""});
+        }
+        TurnList list;
+        list.push_back(turn);
+        const std::vector<ChatMessage> history = history_of(list);
+        CHECK_EQ(history.size(), std::size_t{2});
+        CHECK_EQ(history[0].content, turn.prompt);
+        return history[1].content;
+    };
+    const std::string cut = "(Cut off before it was finished.)\n\n";
+    CHECK_EQ(told("The sea was wide.\n\nIt was also deep, and"), cut + "The sea was wide.\n\nIt was also deep, and");
+    CHECK_EQ(told(""), std::string("(Cut off before it was answered.)"));
+    CHECK_EQ(told("", true), std::string("(Cut off before it was finished. Done by then:\n- wrote sea.md  +9)"));
+    // A call it was still writing was never made, and is not told as if it had been.
+    CHECK_EQ(told("I will start with the page.\n\nWRITE: index.html\n```html\n<!DOCTYPE html>\n<html>"),
+             cut + "I will start with the page.");
+    CHECK_EQ(told("WRITE: index.html\n```html\n<!DOCTYPE html>", true),
+             std::string("(Cut off before it was finished. Done by then:\n- wrote sea.md  +9)"));
 }
 
 TEST(what_a_turn_did_is_kept_however_it_ended) {

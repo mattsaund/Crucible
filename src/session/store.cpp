@@ -9,18 +9,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <functional>
-#include <system_error>
-
-#include "crucible/util/platform.hpp"
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
+#include <system_error>
 
 #include <nlohmann/json.hpp>
 
 #include "crucible/config/paths.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/platform.hpp"
 
 namespace crucible {
 namespace {
@@ -605,31 +605,58 @@ json stored_turns_of(const Turns& turns) {
     return stored;
 }
 
+/// What a reply had said when it was cut off: all of it, up to a call it was
+/// still writing. That one was never made, and half a file under WRITE: reads
+/// as one that was. By the line it opens with: a call with no end is none to
+/// tools::parse_tool_call.
+std::string said_by_then(const std::string& reply) {
+    std::size_t at = 0;
+    while (at < reply.size()) {
+        const std::string_view line = std::string_view(reply).substr(std::min(reply.find_first_not_of(" \t", at), reply.size()));
+        for (const std::string_view call : {"WRITE:", "EDIT:", "RUN:", "RUN bash:", "RUN powershell:", "PYTHON:"}) {
+            if (line.substr(0, call.size()) == call) {
+                return format::trim(reply.substr(0, at));
+            }
+        }
+        const std::size_t end = reply.find('\n', at);
+        at = end == std::string::npos ? reply.size() : end + 1;
+    }
+    return format::trim(reply);
+}
+
+/// A turn Crucible went away in the middle of, as its expert is given it: that
+/// it was cut off, what it had done, and what it had said, which comes last
+/// because that is where it goes on from.
+std::string cut_off(const Turn& turn) {
+    const std::string said = said_by_then(turn.reply);
+    if (turn.actions.empty()) {
+        return said.empty() ? "(Cut off before it was answered.)" : "(Cut off before it was finished.)\n\n" + said;
+    }
+    // The last of them: where it had got to is what matters.
+    constexpr std::size_t kMost = 30;
+    const std::size_t     from  = turn.actions.size() > kMost ? turn.actions.size() - kMost : 0;
+    std::string           out   = "(Cut off before it was finished. Done by then:";
+    if (from > 0) {
+        out += "\n- " + std::to_string(from) + " steps before these";
+    }
+    for (std::size_t i = from; i < turn.actions.size(); ++i) {
+        out += "\n- " + turn.actions[i].summary;
+    }
+    out += ")";
+    return said.empty() ? out : out + "\n\n" + said;
+}
+
 }  // namespace
 
 std::vector<ChatMessage> history_of(const TurnList& turns) {
     std::vector<ChatMessage> history;
     for (const Turn& turn : turns) {
         const bool answered = !turn.failed && !turn.canceled && !turn.reply.empty();
-        if (!answered && (!turn.interrupted || turn.actions.empty())) {
+        if (!answered && !turn.interrupted) {
             continue;
         }
-        std::string reply = turn.reply;
-        if (!answered) {
-            // The last of them: where it had got to is what matters.
-            constexpr std::size_t kMost = 30;
-            const std::size_t     from  = turn.actions.size() > kMost ? turn.actions.size() - kMost : 0;
-            reply = "(Cut off before it was finished. Done by then:";
-            if (from > 0) {
-                reply += "\n- " + std::to_string(from) + " steps before these";
-            }
-            for (std::size_t i = from; i < turn.actions.size(); ++i) {
-                reply += "\n- " + turn.actions[i].summary;
-            }
-            reply += ")";
-        }
         history.push_back({"user", attach::recalled(turn.attachments) + turn.prompt});
-        history.push_back({"assistant", std::move(reply)});
+        history.push_back({"assistant", answered ? turn.reply : cut_off(turn)});
     }
     return history;
 }
