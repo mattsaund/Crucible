@@ -15,6 +15,7 @@
 //
 //     "says"     what it answers, "Hello from the stand-in." without it
 //     "refuses"  what it prints before it ends without having started
+//     "fails"    what it prints once it has answered with HTTP 500, and stays
 //     "breaks"   what it prints before it ends in the middle of an answer
 //
 // A file called "broken" beside the program makes it a version that starts
@@ -104,6 +105,16 @@ int main(int argc, char** argv) {
         keep({{"asked", asked}});
         const std::string says = does.value("says", std::string("Hello from the stand-in."));
         const json        used{{"prompt_tokens", 7}, {"completion_tokens", 5}, {"total_tokens", 12}};
+        if (does.contains("fails")) {
+            // The answer first and the reason after it, as Python's servers do.
+            res.status = 500;
+            res.set_content("Internal Server Error", "text/plain");
+            std::thread([text = does.value("fails", std::string())] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                std::cout << "INFO: \"POST /v1/chat/completions\" 500 Internal Server Error\n" << text << std::endl;
+            }).detach();
+            return;
+        }
         if (!asked.value("stream", false)) {
             res.set_content(json{{"object", "chat.completion"},
                                  {"choices", {{{"index", 0},

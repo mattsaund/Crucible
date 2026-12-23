@@ -341,14 +341,14 @@ fn file_item(app: &App, m: &Value, chosen: &str) -> Item {
     let size = bytes(n(m, "bytes"));
     let hint = if pages::is_gguf(m) {
         size
-    } else if pages::cannot_run(app, &format).is_empty() {
+    } else if pages::model_cannot(app, m).is_empty() {
         format!("{}, {size}", pages::format_name(&format))
     } else if format == "mlx" {
         "MLX, cannot run here".into()
     } else {
         format!("{}, needs a runtime", pages::format_name(&format))
     };
-    let off = !pages::is_gguf(m) && !pages::cannot_run(app, &format).is_empty();
+    let off = !pages::is_gguf(m) && !pages::model_cannot(app, m).is_empty();
     Item::new(&name, &name).hint(&hint).on(name == chosen).off(off)
 }
 
@@ -389,10 +389,9 @@ fn seat_items(app: &App, chosen: &str, local: bool) -> Vec<Item> {
 /// of its own.
 fn choose_expert_runtime(app: &mut App, id: String) {
     let own = seat_of(app, &id).map(|x| s(x, "runtime")).unwrap_or_default();
-    let format = pages::format_of(app, &id).unwrap_or_else(|| "gguf".into());
-    let usual = pages::usual(app, &format).map(|r| r.1).unwrap_or_default();
+    let usual = pages::usual_for(app, &id).map(|r| r.1).unwrap_or_default();
     let mut items = vec![Item::new("Default", "").hint(&usual).on(own.is_empty())];
-    let able = pages::able(app, &format);
+    let able = pages::able_for(app, &id);
     items.extend(able.iter().map(|(id, name)| Item::new(name, id).on(*id == own)));
     if !own.is_empty() && !able.iter().any(|r| r.0 == own) {
         items.push(Item::new(&pages::runner_name(app, &own), &own).hint("not here").on(true));

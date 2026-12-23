@@ -345,7 +345,7 @@ const blankRecipe = () => ({ id: '', name: '', purpose: '', base: { source: 'hub
 
 const slugOf = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 
-/// Search Huggingface, and what came back. `slot` is which of the three
+/// Search Hugging Face, and what came back. `slot` is which of the three
 /// searches the wizard holds: the base model, the data, the tools.
 function hubPicker(m, slot, kind) {
   const hub = m[slot];
@@ -379,7 +379,7 @@ function chosenList(list, slot) {
   if (!list.length) return '<div class="status">None.</div>';
   return `<div class="order">${list.map((a, i) => `<div class="order-row">
       <span class="order-name">${escape(a.label || a.id)}
-        <span class="status">${a.source === 'local' ? 'this machine' : 'Huggingface'}</span></span>
+        <span class="status">${a.source === 'local' ? 'this machine' : 'Hugging Face'}</span></span>
       <button class="action" data-act="wz-remove" data-slot="${slot}" data-at="${i}">Remove</button>
     </div>`).join('')}</div>`;
 }
@@ -403,7 +403,7 @@ function wizardStep(m) {
       ${localPicker('base', 'model folder or file', 'Models', ['.gguf', '.safetensors', '.bin'], 'Use this')}
       <h2 style="margin-top:1.4rem">CHOSEN</h2>
       ${r.base.id ? `<div class="order-row"><span class="order-name">${escape(r.base.label || r.base.id)}
-            <span class="status">${r.base.source === 'local' ? 'this machine' : 'Huggingface'}</span></span></div>
+            <span class="status">${r.base.source === 'local' ? 'this machine' : 'Hugging Face'}</span></span></div>
           <div class="field" style="margin-top:.7rem"><label for="wz-params">Parameters, in billions</label>
             <input id="wz-params" type="number" step="any" min="0" data-change="wz-params"
                    value="${Number((r.parameters_b || 0).toFixed(3)) || ''}" placeholder="1.2">

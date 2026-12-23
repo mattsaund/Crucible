@@ -194,10 +194,10 @@ Every model, local or not, gets the same tools in a trusted folder:
 ### Models
 
 - **Download from Hugging Face** in **Models**. Search, sort by best match,
-  downloads, likes or recently updated, pick GGUF or MLX and a quantization,
-  and see whether it fits on the cards, runs partly on the CPU, or is too
-  large. Downloads carry on after a dropped line or a restart and are checked
-  against Hugging Face's checksum.
+  downloads, likes or recently updated, pick GGUF, MLX, Safetensors or EXL3
+  and a quantization, and see whether it fits on the cards, runs partly on the
+  CPU, or is too large. Downloads carry on after a dropped line or a restart
+  and are checked against Hugging Face's checksum.
 - Each result shows its own picture when its card names one, and otherwise
   its maker's logo, the original maker's for a repack.
 - GGUF everywhere, MLX on Apple Silicon, where an MLX model can be the
@@ -275,7 +275,7 @@ Every model, local or not, gets the same tools in a trusted folder:
 | [KoboldCpp](https://github.com/LostRuins/koboldcpp) | GGUF | any graphics card, or the processor |
 | [llamafile](https://github.com/mozilla-ai/llamafile) | GGUF | any graphics card, or the processor |
 | [Ollama](https://github.com/ollama/ollama) | GGUF | any graphics card, or the processor |
-| [mistral.rs](https://github.com/EricLBuehler/mistral.rs) | GGUF, Safetensors | NVIDIA, Apple silicon, or the processor |
+| [mistral.rs](https://github.com/EricLBuehler/mistral.rs) | GGUF, Safetensors | NVIDIA on Linux, Apple silicon, or the processor |
 | [Transformers](https://github.com/huggingface/transformers) | Safetensors | NVIDIA, Apple silicon, or the processor |
 | [vLLM](https://github.com/vllm-project/vllm) | Safetensors | NVIDIA on Linux, with gcc |
 | [SGLang](https://github.com/sgl-project/sglang) | Safetensors | NVIDIA on Linux, with g++ 15 or older |
@@ -286,11 +286,12 @@ Every model, local or not, gets the same tools in a trusted folder:
   delete them one by one, or turn on Auto-update and Crucible keeps the ones you
   have current, once a day.
 - One runtime runs every model of a format, and any expert can have another.
+  A quantized model that it cannot read goes to one that can.
 - A new version that does not start gives its place back to the one before.
 - llama.cpp and MLX update from the same page. A newer llama.cpp takes over at
   the next start, the way LM Studio keeps its runtimes current.
 
-![Runtimes: llama.cpp's version, the other runtimes with an install, an update or a delete each, and what runs which models](docs/images/runtimes.png)
+![Runtimes: llama.cpp and its version, and eleven more, each with its own install, update or delete](docs/images/runtimes.png)
 
 ### Hardware
 

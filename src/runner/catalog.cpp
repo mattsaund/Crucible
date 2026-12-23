@@ -28,6 +28,11 @@ namespace fs = std::filesystem;
 
 std::string runs_anywhere(const Machine&) { return {}; }
 
+/// PyTorch has no build for a Mac with an Intel processor.
+std::string needs_torch(const Machine& machine) {
+    return machine.macos() && !machine.arm64() ? "Apple silicon, Linux and Windows only" : std::string();
+}
+
 /// CUDA 13's wheels, which is what the Python runtimes publish now.
 std::string needs_cuda13(const Machine& machine) {
     if (machine.nvidia.empty()) {
@@ -240,6 +245,20 @@ Names pick_mistralrs(const Machine& machine, const Names& names) {
     }
     return first_of(names, {"mistralrs-cpu-" + triple(machine) + (machine.windows() ? ".zip" : ".tar.gz")});
 }
+
+// --- the cards each can use -----------------------------------------------------
+
+/// What Python runs on a card is made for NVIDIA's, and on a Mac for its own.
+bool nvidia_alone(const Machine& machine, const Card& card) { return machine.macos() || !card.uuid.empty(); }
+
+/// For Windows there is its build for the processor and no other.
+bool mistralrs_uses(const Machine& machine, const Card& card) {
+    return !machine.windows() && nvidia_alone(machine, card);
+}
+
+/// The build for NVIDIA's cards knows no others, and a machine with one gets
+/// that build.
+bool llama_server_uses(const Machine& machine, const Card& card) { return machine.cuda == 0 || nvidia_alone(machine, card); }
 
 // --- what is left to do once the files are out ---------------------------------
 
@@ -458,7 +477,10 @@ bool command_mistralrs(const Launch& launch, Command& out, std::string& error) {
     } else {
         out.argv.insert(out.argv.end(), {"-m", launch.model.string()});
     }
-    if (launch.cards.empty()) {
+    // The builds for cards bring CUDA's libraries. The one for the processor
+    // is what a machine gets that none of them is for.
+    std::error_code ec;
+    if (launch.cards.empty() || (!machine_here().macos() && !fs::exists(launch.program.parent_path() / "lib", ec))) {
         out.argv.push_back("--cpu");
         // Without the cache made for cards, which the processor has none of.
         const auto cache = std::find(out.argv.begin(), out.argv.end(), "--kv-cache");
@@ -517,7 +539,10 @@ bool command_sglang(const Launch& launch, Command& out, std::string&) {
                 "--context-length", std::to_string(launch.context), "--max-running-requests", "1",
                 "--mem-fraction-static", figure(detail::share_of_card(launch)), "--log-level", "warning",
                 // Its other choices want NVIDIA's whole toolkit installed.
-                "--attention-backend", "triton", "--sampling-backend", "pytorch"};
+                "--attention-backend", "triton", "--sampling-backend", "pytorch",
+                // A minute at every start, and four for a quantized model, to
+                // read long prompts of many people at once a little faster.
+                "--disable-prefill-cuda-graph"};
     // So does a kernel for DeepSeek's largest, to be so much as looked at.
     out.env = {"SGLANG_ENABLE_JIT_DEEPGEMM=0"};
     if (const std::string gxx = machine_here().gxx; !gxx.empty()) {
@@ -587,7 +612,8 @@ Packages packages_sglang(const Machine&) { return {"sglang", {}, "3.12", {}, fal
 Packages packages_lmdeploy(const Machine&) { return {"lmdeploy", {}, "3.12", {}, false, {}}; }
 
 Packages packages_transformers(const Machine&) {
-    return {"transformers", "serving", "3.12", {"torch", "accelerate"}, true, {}};
+    // The last two are for models whose weights were rounded off with them.
+    return {"transformers", "serving", "3.12", {"torch", "accelerate", "bitsandbytes", "compressed-tensors"}, true, {}};
 }
 
 Packages packages_exllamav3(const Machine& machine) {
@@ -640,7 +666,7 @@ std::vector<Runner> make_catalog() {
         r.reads = {Format::Gguf}, r.needs = runs_anywhere;
         r.repository = "ggml-org/llama.cpp", r.points_to = "nightly-tag.txt";
         r.pick = pick_llama_server, r.program = "llama-server", r.command = command_llama_server;
-        r.settle = settle_llama_server;
+        r.settle = settle_llama_server, r.uses = llama_server_uses;
         r.divides = true;
     }
     {
@@ -673,50 +699,59 @@ std::vector<Runner> make_catalog() {
     }
     {
         Runner& r = add();
-        r.id = "mistralrs", r.name = "mistral.rs", r.about = "GGUF and Huggingface models, in Rust", r.terms = "MIT";
+        r.id = "mistralrs", r.name = "mistral.rs", r.about = "GGUF and Hugging Face models, in Rust", r.terms = "MIT";
         r.page  = "https://github.com/EricLBuehler/mistral.rs";
         r.reads = {Format::Gguf, Format::Safetensors}, r.needs = runs_anywhere;
         r.repository = "EricLBuehler/mistral.rs", r.pick = pick_mistralrs, r.program = "mistralrs";
-        r.command = command_mistralrs, r.divides = true, r.slow_first = true;
+        r.command = command_mistralrs, r.divides = true, r.slow_first = true, r.uses = mistralrs_uses;
+        r.refuses = {"awq", "gptq"};   // it loads them, and answers in nonsense
     }
     {
         Runner& r = add();
         r.id = "transformers", r.name = "Transformers", r.about = "Runs nearly every model, slowly";
         r.page  = "https://github.com/huggingface/transformers", r.terms = "Apache-2.0";
-        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = runs_anywhere;
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = needs_torch;
         r.packages = packages_transformers, r.command = command_transformers, r.wants_limit = true;
-        r.divides = true, r.plain_sampling = true, r.download = 3'200'000'000ULL;
+        r.divides = true, r.plain_sampling = true, r.uses = nvidia_alone, r.download = 3'250'000'000ULL;
+        // The first two in a package that is only to be had as source, for a
+        // compiler, and the last with code it would fetch from the hub.
+        r.refuses = {"awq", "gptq", "fp8"};
     }
     {
         Runner& r = add();
         r.id = "vllm", r.name = "vLLM", r.about = "What most servers run, fast once it is up", r.terms = "Apache-2.0";
         r.page  = "https://github.com/vllm-project/vllm";
         r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda_and_cc;
-        r.packages = packages_vllm, r.command = command_vllm, r.card_only = true, r.download = 4'160'000'000ULL;
+        r.packages = packages_vllm, r.command = command_vllm, r.card_only = true, r.uses = nvidia_alone;
+        r.download = 4'160'000'000ULL;
         r.slow_first = true;
+        r.refuses    = {"bitsandbytes"};
     }
     {
         Runner& r = add();
         r.id = "sglang", r.name = "SGLang", r.about = "Like vLLM, fast once it is up", r.terms = "Apache-2.0";
         r.page  = "https://github.com/sgl-project/sglang";
         r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = needs_sglang;
-        r.packages = packages_sglang, r.command = command_sglang, r.card_only = true, r.download = 4'120'000'000ULL;
+        r.packages = packages_sglang, r.command = command_sglang, r.card_only = true, r.uses = nvidia_alone;
+        r.download = 4'120'000'000ULL;
         r.slow_first = true;
+        r.refuses    = {"bitsandbytes"};   // with the package beside it too
     }
     {
         Runner& r = add();
         r.id = "lmdeploy", r.name = "LMDeploy", r.about = "Like vLLM, up sooner", r.terms = "Apache-2.0";
         r.page  = "https://github.com/InternLM/lmdeploy";
         r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda_and_cc;
-        r.packages = packages_lmdeploy, r.command = command_lmdeploy, r.card_only = true;
+        r.packages = packages_lmdeploy, r.command = command_lmdeploy, r.card_only = true, r.uses = nvidia_alone;
         r.download = 4'270'000'000ULL;
+        r.refuses  = {"gptq", "bitsandbytes", "compressed-tensors"};
     }
     {
         Runner& r = add();
         r.id = "exllamav3", r.name = "ExLlamaV3", r.about = "EXL3 models, through TabbyAPI", r.terms = "AGPL-3.0";
         r.page  = "https://github.com/theroyallab/tabbyAPI";
         r.reads = {Format::Exl3}, r.source = Source::Packages, r.needs = needs_exllamav3;
-        r.packages = packages_exllamav3, r.command = command_exllamav3, r.card_only = true;
+        r.packages = packages_exllamav3, r.command = command_exllamav3, r.card_only = true, r.uses = nvidia_alone;
         r.download = 3'300'000'000ULL;
     }
     return all;
@@ -726,6 +761,30 @@ std::vector<Runner> make_catalog() {
 
 bool Runner::reads_format(Format format) const {
     return std::find(reads.begin(), reads.end(), format) != reads.end();
+}
+
+std::vector<Card> usable(const Runner& runner, std::vector<Card> cards, const Machine& machine) {
+    if (runner.uses != nullptr) {
+        cards.erase(std::remove_if(cards.begin(), cards.end(),
+                                   [&](const Card& card) { return !runner.uses(machine, card); }),
+                    cards.end());
+    }
+    return cards;
+}
+
+bool passes_card_by(const Runner& runner, const Machine& machine) {
+    std::vector<Card> cards;
+    for (const NvidiaCard& one : machine.nvidia) {
+        cards.push_back({one.name, one.uuid, one.pci, 0, 0});
+    }
+    if (cards.empty() && machine.amd) {
+        cards.emplace_back();
+    }
+    return !cards.empty() && usable(runner, cards, machine).empty();
+}
+
+bool Runner::takes(std::string_view method) const {
+    return std::find(refuses.begin(), refuses.end(), method) == refuses.end();
 }
 
 const std::vector<Runner>& catalog() {

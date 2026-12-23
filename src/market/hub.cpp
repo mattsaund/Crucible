@@ -4,9 +4,11 @@
 #include "crucible/market/hub.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cctype>
 #include <cstdio>
+#include <future>
 #include <map>
 #include <regex>
 
@@ -150,16 +152,39 @@ Listing listing_of(const json& node) {
         listing.context      = number(*gguf, "context_length");
         chat_template        = lower(text(*gguf, "chat_template"));
     }
+    bool packed = false;
     if (listing.params_b <= 0.0) {
         if (const auto weights = node.find("safetensors"); weights != node.end() && weights->is_object()) {
             listing.params_b = static_cast<double>(number(*weights, "total")) / 1e9;
+            // Rounded off to four bits, two of them and more are kept in one
+            // number, and it is the numbers the hub counts.
+            std::uint64_t whole = 0;
+            if (const auto kinds = weights->find("parameters"); kinds != weights->end() && kinds->is_object()) {
+                for (const auto& [kind, count] : kinds->items()) {
+                    whole += !kind.empty() && (kind.front() == 'U' || kind.front() == 'I') ? number(*kinds, kind.c_str()) : 0;
+                }
+            }
+            packed = whole > number(*weights, "total") / 4;
+        }
+    }
+    if (const auto config = node.find("config"); config != node.end() && config->is_object()) {
+        if (listing.architecture.empty()) {
+            listing.architecture = text(*config, "model_type");
+        }
+        if (chat_template.empty()) {
+            chat_template = lower(text(*config, "chat_template_jinja"));
+        }
+        if (const auto words = config->find("tokenizer_config");
+            chat_template.empty() && words != config->end() && words->is_object()) {
+            chat_template = lower(text(*words, "chat_template"));
         }
     }
     // The hub counts one file of the repository, which can be its draft head
     // or its projector: a name that says "27B" is believed over a count far
     // from it.
     const double named_b = lab::hub::parameters_from_name(listing.name);
-    if (listing.params_b <= 0.0 || (named_b > 0.0 && (listing.params_b > named_b * 2 || listing.params_b < named_b / 2))) {
+    if (listing.params_b <= 0.0
+        || (named_b > 0.0 && (packed || listing.params_b > named_b * 2 || listing.params_b < named_b / 2))) {
         listing.params_b = named_b > 0.0 ? named_b : listing.params_b;
     }
 
@@ -212,6 +237,111 @@ std::string without_quant(std::string_view name) {
     return base;
 }
 
+/// Whether what the hub gave for `format` is a model in it. MLX's and EXL3's
+/// are Safetensors files as well, a repository of GGUFs can have some left in
+/// it, and an adapter is no model without the one it goes on.
+bool is_in(const json& node, Format format) {
+    if (format != Format::Safetensors && format != Format::Exl3) {
+        return true;
+    }
+    const auto tags = node.find("tags");
+    if (tags == node.end() || !tags->is_array()) {
+        return true;
+    }
+    return std::none_of(tags->begin(), tags->end(), [format](const json& each) {
+        const std::string tag = each.is_string() ? lower(each.get_ref<const std::string&>()) : std::string();
+        return tag == "gguf" || tag == "mlx" || tag == "exl2" || tag == "peft"
+            || tag.rfind("base_model:adapter:", 0) == 0 || (tag == "exl3" && format == Format::Safetensors);
+    });
+}
+
+/// How a page says the repository's weights were rounded off, in lower case:
+/// "exl3", "awq", or empty.
+std::string quant_method(const json& page) {
+    const auto config = page.find("config");
+    if (config == page.end() || !config->is_object()) {
+        return {};
+    }
+    const auto how = config->find("quantization_config");
+    return how != config->end() && how->is_object() ? lower(text(*how, "quant_method")) : std::string();
+}
+
+/// What to call a repository of weights whose name does not say what they are
+/// in: how they were rounded off, "MXFP4", or else what most of them are
+/// written as, "BF16".
+std::string written_in(const json& page) {
+    if (const std::string method = quant_method(page); !method.empty() && method != "compressed-tensors") {
+        std::string name = method;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+        return name;
+    }
+    std::string   most;
+    std::uint64_t count = 0;
+    if (const auto weights = page.find("safetensors"); weights != page.end() && weights->is_object()) {
+        if (const auto kinds = weights->find("parameters"); kinds != weights->end() && kinds->is_object()) {
+            for (const auto& [kind, ignored] : kinds->items()) {
+                if (const std::uint64_t here = number(*kinds, kind.c_str()); here > count) {
+                    count = here;
+                    most  = kind;
+                }
+            }
+        }
+    }
+    return most.empty() ? "default" : most;
+}
+
+/// "Qwen3-32B-6.5bpw-h8-exl3" is at "6.5bpw-h8": an EXL3 name's bits for each
+/// weight. "main" for one that does not say.
+std::string bits_each(std::string_view name) {
+    static const std::regex bits(R"((?:^|[-_.])(\d{1,2}(?:\.\d{1,2})?bpw(?:[-_]h\d+)?)(?=$|[-_.]))", std::regex::icase);
+    const std::string whole(name);
+    std::smatch       match;
+    return std::regex_search(whole, match, bits) ? match[1].str() : "main";
+}
+
+/// Pages of the hub asked for all at once, each as it came, and empty where
+/// it did not. What a model comes in is a page for each, and ten of those one
+/// after the other are a wait.
+std::vector<std::string> pages(const std::vector<std::string>& urls) {
+    std::vector<std::future<std::string>> asked;
+    asked.reserve(urls.size());
+    for (const std::string& url : urls) {
+        asked.push_back(std::async(std::launch::async, [url] {
+            util::http::Response response;
+            std::string          ignored;
+            return get(url, response, ignored) ? response.body : std::string();
+        }));
+    }
+    std::vector<std::string> out;
+    out.reserve(urls.size());
+    for (std::future<std::string>& one : asked) {
+        out.push_back(one.get());
+    }
+    return out;
+}
+
+/// What the hub is asked for. Safetensors is how nearly everything on it is
+/// kept, voices and pictures too, so for that one it is also asked for what
+/// it says vLLM serves: the models that answer in words.
+std::string_view filter_of(Format format) {
+    switch (format) {
+        case Format::Mlx:         return "filter=mlx";
+        case Format::Safetensors: return "filter=safetensors&apps=vllm";
+        case Format::Exl3:        return "filter=exl3";
+        default:                  return "filter=gguf";
+    }
+}
+
+/// The format a search's URL asks for: the hub writes the next page's.
+Format format_in(std::string_view url) {
+    for (const Format format : formats()) {
+        if (contains(url, "filter=" + std::string(format_id(format)))) {
+            return format;
+        }
+    }
+    return Format::Gguf;
+}
+
 /// Every file a repository's page lists, with its size and, for one kept in
 /// LFS, its digest.
 std::vector<File> files_of(const json& page) {
@@ -259,8 +389,15 @@ bool safe_relative(std::string_view path) {
 
 }  // namespace
 
-std::string_view format_id(Format format) { return format == Format::Mlx ? "mlx" : "gguf"; }
-Format format_from_id(std::string_view id) { return id == "mlx" ? Format::Mlx : Format::Gguf; }
+const std::vector<Format>& formats() {
+    static const std::vector<Format> all{Format::Gguf, Format::Mlx, Format::Safetensors, Format::Exl3};
+    return all;
+}
+
+Format format_from_id(std::string_view id) {
+    const Format named = runner::format_from_id(id);
+    return std::find(formats().begin(), formats().end(), named) != formats().end() ? named : Format::Gguf;
+}
 
 std::string_view sort_id(Sort sort) {
     switch (sort) {
@@ -280,7 +417,7 @@ Sort sort_from_id(std::string_view id) {
 }
 
 std::string search_url(std::string_view query, Format format, Sort sort, int limit) {
-    std::string url = std::string(kSite) + "api/models?filter=" + std::string(format_id(format))
+    std::string url = std::string(kSite) + "api/models?" + std::string(filter_of(format))
                     + "&limit=" + std::to_string(std::clamp(limit, 1, 100));
     if (!query.empty()) {
         url += "&search=" + encode(query);
@@ -333,14 +470,14 @@ std::string next_from_link(std::string_view link) {
     return {};
 }
 
-Page parse_search(std::string_view json_text, std::string_view link_header) {
+Page parse_search(std::string_view json_text, std::string_view link_header, Format format) {
     Page page;
     const json parsed = json::parse(json_text, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_array()) {
         return page;
     }
     for (const json& node : parsed) {
-        if (!node.is_object()) {
+        if (!node.is_object() || !is_in(node, format)) {
             continue;
         }
         Listing listing = listing_of(node);
@@ -363,7 +500,7 @@ bool search(const std::string& url, Page& out, std::string& error) {
     if (!get(url, response, error)) {
         return false;
     }
-    out = parse_search(response.body, response.header("link"));
+    out = parse_search(response.body, response.header("link"), format_in(url));
     return true;
 }
 
@@ -518,8 +655,80 @@ Option mlx_option(std::string_view repo, const std::vector<File>& files) {
     return option;
 }
 
-std::string model_url(std::string_view id) {
-    return std::string(kSite) + "api/models/" + std::string(id) + "?blobs=true";
+Option folder_option(std::string_view repo, const std::vector<File>& files) {
+    static constexpr std::array<std::string_view, 7> kinds{".safetensors", ".json", ".jinja", ".txt",
+                                                           ".model", ".tiktoken", ".py"};
+    const auto top = [](const File& file) {
+        return file.path.find_first_of("/\\") == std::string::npos && safe_relative(file.path);
+    };
+    const auto weights = [](const std::string& low) {
+        return low.size() > 12 && low.compare(low.size() - 12, 12, ".safetensors") == 0;
+    };
+    const bool usual = std::any_of(files.begin(), files.end(), [&](const File& file) {
+        const std::string low = lower(file.path);
+        return top(file) && weights(low) && low.rfind("consolidated", 0) != 0;
+    });
+    Option option;
+    option.repo = std::string(repo);
+    bool any = false;
+    for (const File& file : files) {
+        const std::string low = lower(file.path);
+        const std::string end = std::filesystem::path(low).extension().string();
+        if (!top(file) || (weights(low) && usual && low.rfind("consolidated", 0) == 0)
+            || (std::find(kinds.begin(), kinds.end(), end) == kinds.end() && low.rfind("license", 0) != 0)) {
+            continue;
+        }
+        any = any || weights(low);
+        option.files.push_back(file);
+        option.bytes += file.bytes;
+    }
+    if (!any) {
+        option.files.clear();
+        option.bytes = 0;
+    }
+    return option;
+}
+
+std::pair<std::string, std::string> split_quant(std::string_view name) {
+    static constexpr std::array<std::string_view, 24> kWords{
+        "awq", "gptq", "gptqmodel", "autoround", "bnb", "unsloth", "int4", "int8", "4bit", "8bit", "nf4", "fp4",
+        "fp8", "nvfp4", "mxfp4", "bf16", "fp16", "w4a16", "w8a16", "w8a8", "quantized", "dynamic", "compressed", "tensors"};
+    std::size_t cut = name.size();
+    while (cut > 0) {
+        const std::size_t at = name.find_last_of("-_.", cut - 1);
+        if (at == std::string_view::npos || at == 0
+            || std::find(kWords.begin(), kWords.end(), lower(name.substr(at + 1, cut - at - 1))) == kWords.end()) {
+            break;
+        }
+        cut = at;
+    }
+    return {std::string(name.substr(0, cut)), std::string(cut < name.size() ? name.substr(cut + 1) : std::string_view())};
+}
+
+std::string branches_url(std::string_view id) {
+    return std::string(kSite) + "api/models/" + std::string(id) + "/refs";
+}
+
+std::vector<std::string> parse_branches(std::string_view json_text) {
+    std::vector<std::string> names;
+    const json parsed = json::parse(json_text, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) {
+        return names;
+    }
+    if (const auto branches = parsed.find("branches"); branches != parsed.end() && branches->is_array()) {
+        for (const json& branch : *branches) {
+            const std::string name = branch.is_object() ? text(branch, "name") : std::string();
+            if (!name.empty() && name != "main") {
+                names.push_back(name);
+            }
+        }
+    }
+    return names;
+}
+
+std::string model_url(std::string_view id, std::string_view revision) {
+    return std::string(kSite) + "api/models/" + std::string(id)
+         + (revision.empty() ? std::string() : "/revision/" + encode(revision)) + "?blobs=true";
 }
 
 Detail parse_model(std::string_view json_text, Format format) {
@@ -536,14 +745,103 @@ Detail parse_model(std::string_view json_text, Format format) {
         // its card says.
         detail.listing.vision = detail.listing.vision
             || std::any_of(files.begin(), files.end(), [](const File& f) { return contains(lower(f.path), "mmproj"); });
-    } else {
+    } else if (format == Format::Mlx) {
         Option option = mlx_option(detail.listing.id, files);
         if (!option.files.empty()) {
+            detail.options.push_back(std::move(option));
+        }
+    } else {
+        Option option = folder_option(detail.listing.id, files);
+        // By its config.json, which is what tells the two apart on the disk
+        // as well. A page that says nothing of it is taken at its word.
+        const auto config = parsed.find("config");
+        const bool known  = config != parsed.end() && config->is_object() && !config->empty();
+        if (!option.files.empty() && (!known || (quant_method(parsed) == "exl3") == (format == Format::Exl3))) {
+            if (format == Format::Exl3) {
+                option.name = bits_each(detail.listing.name);
+            } else {
+                option.name = split_quant(detail.listing.name).second;
+                option.name = option.name.empty() ? written_in(parsed) : option.name;
+            }
+            option.method = quant_method(parsed);
             detail.options.push_back(std::move(option));
         }
     }
     return detail;
 }
+
+namespace {
+
+/// The most sizes of one model that are looked at, a page of the hub for each.
+constexpr std::size_t kMostSizes = 16;
+
+/// The branches of an EXL3 repository, each a size of its model. What the main
+/// one does not say of the model, having often no more than a card on it, is
+/// taken from the first of them.
+void add_branches(Detail& out) {
+    util::http::Response refs;
+    std::string          ignored;
+    if (!get(branches_url(out.listing.id), refs, ignored)) {
+        return;   // what is on the main one is still there to download
+    }
+    std::vector<std::string> names = parse_branches(refs.body);
+    names.resize(std::min(names.size(), kMostSizes));
+    std::vector<std::string> urls;
+    for (const std::string& name : names) {
+        urls.push_back(model_url(out.listing.id, name));
+    }
+    const std::vector<std::string> found = pages(urls);
+    for (std::size_t i = 0; i < found.size(); ++i) {
+        Detail branch = parse_model(found[i], Format::Exl3);
+        for (Option& option : branch.options) {
+            option.name     = names[i];
+            option.revision = names[i];
+            out.options.push_back(std::move(option));
+        }
+        Listing&       has  = out.listing;
+        const Listing& says = branch.listing;
+        has.architecture = has.architecture.empty() ? says.architecture : has.architecture;
+        has.license      = has.license.empty() ? says.license : has.license;
+        has.params_b     = has.params_b > 0.0 ? has.params_b : says.params_b;
+        has.vision       = has.vision || says.vision;
+        has.tools        = has.tools || says.tools;
+        has.reasoning    = has.reasoning || says.reasoning;
+    }
+}
+
+/// An MLX or a Safetensors repository is a model in one quantization; its
+/// others are repositories of their own, by the same author, named alike but
+/// for the bits. Asked for so the choice is there the way a GGUF repository's
+/// quants are.
+void add_siblings(Detail& out, Format format) {
+    const auto base_of = [format](const std::string& name) {
+        return format == Format::Mlx ? without_quant(name) : split_quant(name).first;
+    };
+    const std::string base = base_of(out.listing.name);
+    if (base.empty() || out.listing.author.empty()) {
+        return;
+    }
+    util::http::Response siblings;
+    std::string          ignored;
+    if (!get(std::string(kSite) + "api/models?filter=" + std::string(format_id(format)) + "&limit=30&author="
+                 + encode(out.listing.author) + "&search=" + encode(base),
+             siblings, ignored)) {
+        return;   // the one asked for is still there to download
+    }
+    std::vector<std::string> urls;
+    for (const Listing& sibling : parse_search(siblings.body, "", format).listings) {
+        if (sibling.id != out.listing.id && base_of(sibling.name) == base && urls.size() < kMostSizes) {
+            urls.push_back(model_url(sibling.id));
+        }
+    }
+    for (const std::string& page : pages(urls)) {
+        for (Option& option : parse_model(page, format).options) {
+            out.options.push_back(std::move(option));
+        }
+    }
+}
+
+}  // namespace
 
 bool model(std::string_view id, Format format, Detail& out, std::string& error) {
     util::http::Response response;
@@ -555,38 +853,22 @@ bool model(std::string_view id, Format format, Detail& out, std::string& error) 
         error = "Hugging Face did not describe " + std::string(id);
         return false;
     }
-    if (format != Format::Mlx) {
+    if (format == Format::Gguf) {
         return true;
     }
-
-    // An MLX repository is one quantization; its others are repositories of
-    // their own, by the same author, named alike but for the bits. Asked for
-    // so the choice is there the way a GGUF repository's quants are.
-    const std::string base = without_quant(out.listing.name);
-    if (base.empty() || out.listing.author.empty()) {
-        return true;
+    if (format == Format::Exl3) {
+        add_branches(out);
+    } else {
+        add_siblings(out, format);
     }
-    util::http::Response siblings;
-    std::string          ignored;
-    const std::string    url = std::string(kSite) + "api/models?filter=mlx&limit=30&author="
-                             + encode(out.listing.author) + "&search=" + encode(base);
-    if (!get(url, siblings, ignored)) {
-        return true;   // the one asked for is still there to download
+    // Two of one name are told apart by the repository each is.
+    std::map<std::string, int> named;
+    for (const Option& option : out.options) {
+        ++named[option.name];
     }
-    const Page found = parse_search(siblings.body, "");
-    int asked = 0;
-    for (const Listing& sibling : found.listings) {
-        if (sibling.id == out.listing.id || without_quant(sibling.name) != base || asked >= 8) {
-            continue;
-        }
-        ++asked;
-        util::http::Response page;
-        if (!get(model_url(sibling.id), page, ignored)) {
-            continue;
-        }
-        Detail other = parse_model(page.body, Format::Mlx);
-        for (Option& option : other.options) {
-            out.options.push_back(std::move(option));
+    for (Option& option : out.options) {
+        if (named[option.name] > 1 && option.repo != out.listing.id) {
+            option.name += " (" + option.repo.substr(option.repo.find('/') + 1) + ")";
         }
     }
     std::sort(out.options.begin(), out.options.end(),
@@ -615,18 +897,24 @@ bool readme(std::string_view id, std::string& out, std::string& error) {
     return true;
 }
 
+void add_card(Machine& machine, std::uint64_t memory) {
+    ++machine.gpus;
+    // What a desktop keeps for itself on a card that drives a screen, and
+    // what any card needs beside a model's weights for its own work. Not
+    // on a Mac, whose figure is already the share a model may have.
+    const std::uint64_t keep = machine.apple ? 0 : 512ULL << 20;
+    const std::uint64_t room = memory > keep ? memory - keep : 0;
+    machine.vram += room;
+    machine.largest = std::max(machine.largest, room);
+}
+
 Machine this_machine() {
     Machine machine;
 #if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
     machine.apple = true;
 #endif
     for (const ComputeDevice& gpu : gpu_devices()) {
-        ++machine.gpus;
-        // What a desktop keeps for itself on a card that drives a screen, and
-        // what any card needs beside a model's weights for its own work. Not
-        // on a Mac, whose figure is already the share a model may have.
-        const std::uint64_t keep = machine.apple ? 0 : 512ULL << 20;
-        machine.vram += gpu.memory_total > keep ? gpu.memory_total - keep : 0;
+        add_card(machine, gpu.memory_total);
     }
     std::uint64_t used  = 0;
     std::uint64_t total = 0;
@@ -643,11 +931,12 @@ std::string_view fit_id(Fit fit) {
         case Fit::Cpu:      return "cpu";
         case Fit::TooLarge: return "large";
         case Fit::MacOnly:  return "mac";
+        case Fit::Nowhere:  return "none";
     }
     return "large";
 }
 
-Fit fit(std::uint64_t bytes, Format format, const Machine& machine) {
+Fit fit(std::uint64_t bytes, Format format, const Machine& machine, const Runs& runs) {
     // The weights, and room beside them for the context and the work of a
     // reply: a twentieth more and a gigabyte, which is what a model at its
     // default context takes on top of its file.
@@ -664,6 +953,13 @@ Fit fit(std::uint64_t bytes, Format format, const Machine& machine) {
         const std::uint64_t room = machine.vram > 0 ? machine.vram : machine.ram * 3 / 4;
         return need <= room ? Fit::Gpu : Fit::TooLarge;
     }
+    if (!runs.divides) {
+        const std::uint64_t card = machine.largest > 0 ? machine.largest : machine.vram;
+        if (machine.gpus > 0 && need <= card) {
+            return Fit::Gpu;
+        }
+        return !runs.card_only && need <= spare ? Fit::Cpu : Fit::TooLarge;
+    }
     if (machine.gpus > 0 && need <= machine.vram) {
         return Fit::Gpu;
     }
@@ -676,7 +972,8 @@ Fit fit(std::uint64_t bytes, Format format, const Machine& machine) {
     return Fit::TooLarge;
 }
 
-std::filesystem::path destination(const std::filesystem::path& models_dir, std::string_view repo) {
+std::filesystem::path destination(const std::filesystem::path& models_dir, std::string_view repo,
+                                  std::string_view revision) {
     // An author and a name, each a folder; anything in them that is not a
     // plain name becomes one.
     const auto clean = [](std::string part) {
@@ -690,11 +987,12 @@ std::filesystem::path destination(const std::filesystem::path& models_dir, std::
         }
         return part;
     };
+    const std::string branch = revision.empty() ? std::string() : "-" + std::string(revision);
     const std::size_t slash = repo.find('/');
     if (slash == std::string_view::npos) {
-        return models_dir / clean(std::string(repo));
+        return models_dir / clean(std::string(repo) + branch);
     }
-    return models_dir / clean(std::string(repo.substr(0, slash))) / clean(std::string(repo.substr(slash + 1)));
+    return models_dir / clean(std::string(repo.substr(0, slash))) / clean(std::string(repo.substr(slash + 1)) + branch);
 }
 
 std::filesystem::path landing(const std::filesystem::path& folder, const File& file, Format format) {
@@ -704,8 +1002,9 @@ std::filesystem::path landing(const std::filesystem::path& folder, const File& f
     return folder / std::filesystem::path(file.path);
 }
 
-std::string file_url(std::string_view repo, std::string_view path) {
-    std::string url = std::string(kSite) + std::string(repo) + "/resolve/main/";
+std::string file_url(std::string_view repo, std::string_view path, std::string_view revision) {
+    std::string url = std::string(kSite) + std::string(repo) + "/resolve/"
+                    + (revision.empty() ? std::string("main") : encode(revision)) + "/";
     std::size_t start = 0;
     while (start <= path.size()) {
         const std::size_t slash = path.find('/', start);

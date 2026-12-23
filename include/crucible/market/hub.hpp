@@ -2,9 +2,10 @@
 //
 // Models to download, from Hugging Face.
 //
-// The Models tab: search the hub for GGUF or MLX models, see what each comes
-// in -- the quantizations of a GGUF repository, the sibling repositories of
-// an MLX one -- and whether this machine can run it, then fetch it into the
+// The Models tab: search the hub for models in a format there is a runtime
+// for, see what each comes in -- the quantizations of a GGUF repository, the
+// sibling repositories of an MLX or a Safetensors one, the branches of an
+// EXL3 one -- and whether this machine can run it, then fetch it into the
 // models folder. Read-only and unauthenticated, like lab/hub.hpp's search for
 // base models: public repositories, no token, no account. A gated one says so
 // rather than failing after the wait.
@@ -18,17 +19,21 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "crucible/runner/format.hpp"
 #include "crucible/util/model_name.hpp"
 
 namespace crucible::market {
 
-enum class Format { Gguf, Mlx };
+using runner::Format;
+using runner::format_id;
 enum class Sort { Best, Downloads, Likes, Updated };
 
-std::string_view format_id(Format format);   ///< "gguf", "mlx"
-Format           format_from_id(std::string_view id);
+/// The formats models are searched for in, in the order they are offered.
+const std::vector<Format>& formats();
+Format                     format_from_id(std::string_view id);   ///< one of formats(), GGUF for any other
 std::string_view sort_id(Sort sort);         ///< "best", "downloads", "likes", "updated"
 Sort             sort_from_id(std::string_view id);
 
@@ -65,8 +70,10 @@ struct Page {
 std::string search_url(std::string_view query, Format format, Sort sort, int limit);
 
 /// What a search answered, as listings. Tolerant: a field the hub drops or
-/// adds must not empty the list.
-Page parse_search(std::string_view json_text, std::string_view link_header);
+/// adds must not empty the list. The hub's Safetensors models are more than
+/// the ones to talk to in that format: MLX's and EXL3's are kept in the same
+/// files, and an adapter is no model by itself. Those are left out.
+Page parse_search(std::string_view json_text, std::string_view link_header, Format format = Format::Gguf);
 
 /// "Best match": the hub's own order puts what is in use now first, and
 /// leaves everything else -- nearly all of a narrow search -- in no order at
@@ -87,13 +94,15 @@ struct File {
 };
 
 /// One thing to download: a GGUF quantization -- a file, or a split set, with
-/// the vision projector beside it when there is one -- or a whole MLX
-/// repository.
+/// the vision projector beside it when there is one -- or a whole repository,
+/// or one branch of it.
 struct Option {
-    std::string       name;        ///< "Q4_K_M", "4bit"
+    std::string       name;        ///< "Q4_K_M", "4bit", "BF16", "4.0bpw"
     std::string       repo;        ///< where its files are
+    std::string       revision;    ///< the branch they are on, or empty for the main one
     std::vector<File> files;       ///< what is fetched
     std::uint64_t     bytes = 0;   ///< all of it
+    std::string       method;      ///< how its weights were rounded off, as its config.json calls it: "awq"
 };
 
 /// A repository's own page: its listing, and what it can be downloaded as.
@@ -102,12 +111,14 @@ struct Detail {
     std::vector<Option> options;   ///< smallest first
 };
 
-/// The URL of a repository's page, with every file's size.
-std::string model_url(std::string_view id);
+/// The URL of a repository's page, with every file's size: the main branch's,
+/// or `revision`'s.
+std::string model_url(std::string_view id, std::string_view revision = {});
 
 /// A repository's page, read. Its options are a GGUF repository's quants;
-/// for MLX, the repository itself is the one option and its siblings are
-/// asked for separately.
+/// for the others the repository itself is the one option, or none when it
+/// holds no model in that format, and its siblings or its branches are asked
+/// for separately.
 Detail parse_model(std::string_view json_text, Format format);
 
 /// A GGUF repository's files as options: one per quantization, a split set
@@ -121,8 +132,25 @@ using model_name::quant_of;
 /// card and its pictures.
 Option mlx_option(std::string_view repo, const std::vector<File>& files);
 
-/// Ask for a repository's page; for MLX, its siblings in other quantizations
-/// too -- same author, same name but for the bits.
+/// A repository of Safetensors, as the one option it is: the weights and what
+/// goes with them at the top of it, which is where whatever runs one looks. A
+/// second copy of them, in a folder or in Mistral's own layout, is left. No
+/// files when there are no weights.
+Option folder_option(std::string_view repo, const std::vector<File>& files);
+
+/// "Qwen3-8B-GPTQ-Int4" is "Qwen3-8B", and what it was rounded off to is
+/// "GPTQ-Int4": the two halves of a repository's name.
+std::pair<std::string, std::string> split_quant(std::string_view name);
+
+/// Where a repository's branches are listed, and the names of them, without
+/// the main one. An EXL3 repository keeps each of its sizes on one.
+std::string              branches_url(std::string_view id);
+std::vector<std::string> parse_branches(std::string_view json_text);
+
+/// Ask for a repository's page, and for what else it comes in: an MLX or a
+/// Safetensors one's siblings in other quantizations, which are repositories
+/// by the same author, named alike but for the bits, and an EXL3 one's
+/// branches.
 bool model(std::string_view id, Format format, Detail& out, std::string& error);
 
 /// A repository's README, as its author wrote it.
@@ -135,29 +163,42 @@ struct Machine {
     std::uint64_t ram   = 0;       ///< the machine's memory
     int           gpus  = 0;
     bool          apple = false;   ///< Apple silicon: one memory, and MLX runs here
+    std::uint64_t largest = 0;     ///< the memory of the largest of the GPUs
+};
+
+/// How whatever runs a format here uses what there is.
+struct Runs {
+    bool divides   = true;    ///< a model between cards, and the rest of it on the processor
+    bool card_only = false;   ///< and nothing on the processor alone
 };
 
 /// Asked of the devices the runtimes registered and of the system.
 Machine this_machine();
 
+/// One card more, with `memory` in all, less what it keeps for itself.
+void add_card(Machine& machine, std::uint64_t memory);
+
 /// Whether a download of `bytes` will run here: all of it on the GPUs, some
 /// of it on the processor, only on the processor, not at all, or -- MLX
-/// anywhere but a Mac -- not on this machine.
-enum class Fit { Gpu, Partial, Cpu, TooLarge, MacOnly };
-std::string_view fit_id(Fit fit);    ///< "gpu", "partial", "cpu", "large", "mac"
-Fit fit(std::uint64_t bytes, Format format, const Machine& machine);
+/// anywhere but a Mac -- not on this machine. Nowhere is for a format or a
+/// quantization that nothing for this machine runs, whatever the size.
+enum class Fit { Gpu, Partial, Cpu, TooLarge, MacOnly, Nowhere };
+std::string_view fit_id(Fit fit);    ///< "gpu", "partial", "cpu", "large", "mac", "none"
+Fit fit(std::uint64_t bytes, Format format, const Machine& machine, const Runs& runs = {});
 
 /// Where a repository is downloaded to: the models folder, its author, its
-/// name -- the way LM Studio lays a folder out, which the catalog reads.
-std::filesystem::path destination(const std::filesystem::path& models_dir, std::string_view repo);
+/// name -- the way LM Studio lays a folder out, which the catalog reads. One
+/// of its branches goes beside it, "Qwen3-8B-exl3-4.0bpw": each is a model.
+std::filesystem::path destination(const std::filesystem::path& models_dir, std::string_view repo,
+                                  std::string_view revision = {});
 
 /// Where one of an option's files lands. A GGUF's subfolders are dropped, so
-/// a split set's parts sit together where llama.cpp looks for them; an MLX
-/// repository keeps its own layout.
+/// a split set's parts sit together where llama.cpp looks for them; the
+/// others keep the repository's own layout.
 std::filesystem::path landing(const std::filesystem::path& folder, const File& file, Format format);
 
 /// The URL a file is fetched from.
-std::string file_url(std::string_view repo, std::string_view path);
+std::string file_url(std::string_view repo, std::string_view path, std::string_view revision = {});
 
 // --- where a model file came from ---------------------------------------------
 //

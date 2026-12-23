@@ -167,11 +167,26 @@ Reply models(const json&, const Scene& scene) {
     json files = json::array();
     std::set<runner::Format> formats;
     for (const ModelFile& file : scan_models(dir)) {
-        files.push_back(json{{"name", file.name},
-                             {"path", file.path.string()},
-                             {"bytes", file.bytes},
-                             {"format", file.format}});
-        formats.insert(runner::format_from_id(file.format));
+        json row{{"name", file.name}, {"path", file.path.string()}, {"bytes", file.bytes}, {"format", file.format}};
+        const runner::Format format = runner::format_from_id(file.format);
+        formats.insert(format);
+        // One whose weights were rounded off in a way not every runtime
+        // reads: which of them do not, and what it takes when none here does.
+        if (const std::string method = runner::quant_method(file.path); !method.empty()) {
+            json refused = json::array();
+            for (const runner::Runner& one : runner::catalog()) {
+                if (one.reads_format(format) && !one.takes(method)) {
+                    refused.push_back(one.id);
+                }
+            }
+            if (!refused.empty()) {
+                row["refused"] = std::move(refused);
+                if (std::string why = runner::lacking(format, method); !why.empty()) {
+                    row["cannot"] = std::move(why);
+                }
+            }
+        }
+        files.push_back(std::move(row));
     }
     json out{{"directory", dir.string()},
              {"display", format::short_path(dir)},

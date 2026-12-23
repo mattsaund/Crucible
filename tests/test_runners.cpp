@@ -29,6 +29,8 @@ using Names = std::vector<std::string>;
 
 namespace {
 
+constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+
 void write(const std::filesystem::path& file, const std::string& text) {
     std::error_code ec;
     std::filesystem::create_directories(file.parent_path(), ec);
@@ -140,6 +142,15 @@ std::string bring_newest() {
     return runner::status(*runner::find("smallm")).error;
 }
 
+/// What was last heard of SmaLLM's newest version is a day old.
+void a_day_passes() {
+    const std::filesystem::path file  = runner::folder_of("smallm") / "latest.json";
+    json                        heard = json::parse(read(file), nullptr, /*allow_exceptions=*/false);
+    CHECK(heard.is_object());
+    heard["checked_at"] = heard.value("checked_at", std::int64_t{0}) - 24 * 60 * 60;
+    write(file, heard.dump());
+}
+
 /// The version of SmaLLM in use, "" for none.
 std::string in_use() {
     const std::optional<runner::Installed> here = runner::installed("smallm");
@@ -196,7 +207,7 @@ TEST(a_models_format_is_told_by_what_is_in_it) {
     CHECK(runner::format_of(dir.path() / "nothing-there") == Format::None);
     CHECK(runner::format_of(dir.path()) == Format::None);
 
-    // A folder as Huggingface has it, by whoever trained it.
+    // A folder as Hugging Face has it, by whoever trained it.
     CHECK(runner::format_of(folder("plain", "{\"model_type\": \"qwen3\"}", "pt")) == Format::Safetensors);
     CHECK(runner::format_of(folder("nobody", "{}", "")) == Format::Safetensors);
     CHECK(runner::format_of(folder("awq", "{\"quantization_config\": {\"quant_method\": \"awq\", \"bits\": 4}}", "pt"))
@@ -228,6 +239,17 @@ TEST(a_models_format_is_told_by_what_is_in_it) {
         CHECK(!runner::format_name(format).empty());
     }
     CHECK(runner::format_from_id("floppy") == Format::None);
+
+    // How the weights were rounded off, where they were.
+    CHECK_EQ(runner::quant_method(dir.path() / "awq"), std::string("awq"));
+    CHECK_EQ(runner::quant_method(folder("loud", "{\"quantization_config\": {\"quant_method\": \"GPTQ\"}}", "pt")),
+             std::string("gptq"));
+    CHECK_EQ(runner::quant_method(folder("odd", "{\"quantization_config\": {\"quant_method\": 4}}", "pt")), std::string());
+    for (const char* plain : {"plain", "half", "four", "onnx", "a.gguf", "nothing-there"}) {
+        CHECK_EQ(runner::quant_method(dir.path() / plain), std::string());
+    }
+    CHECK_EQ(runner::quant_name("awq"), std::string("AWQ"));
+    CHECK_EQ(runner::quant_name("bitsandbytes"), std::string("bitsandbytes"));
 }
 
 TEST(what_a_folder_of_weights_takes_is_the_weights) {
@@ -289,7 +311,6 @@ TEST(what_the_nvidia_driver_says_of_the_cards_is_read) {
 }
 
 TEST(a_model_goes_on_the_first_card_it_fits_on) {
-    constexpr std::uint64_t kGb = std::uint64_t{1} << 30;
     const std::vector<runner::Card> found = runner::detail::read_cards(
         "NVIDIA GeForce RTX 4070, GPU-aaa, 00000000:01:00.0, 12288, 9000\n"
         "NVIDIA GeForce RTX 5060 Ti, GPU-bbb, 00000000:06:00.0, 16384, 16000\n");
@@ -302,25 +323,101 @@ TEST(a_model_goes_on_the_first_card_it_fits_on) {
     CHECK_EQ(cards[0].uuid, std::string("GPU-bbb"));
     const auto chosen = runner::detail::in_order(found, {"0000:01:00.0"});
     CHECK_EQ(chosen[0].uuid, std::string("GPU-aaa"));
-    const runner::Placement small = runner::place(4 * kGb, chosen, true);
+    const runner::Placement small = runner::place(4 * kGiB, chosen, true);
     CHECK(small.fits && small.cards.size() == 1 && small.cards[0].uuid == "GPU-aaa");
-    const runner::Placement past = runner::place(12 * kGb, chosen, true);
+    const runner::Placement past = runner::place(12 * kGiB, chosen, true);
     CHECK(past.fits && past.cards.size() == 1 && past.cards[0].uuid == "GPU-bbb");
 
     // Both of them, for a runtime that can divide it, and one that cannot is
     // told it does not fit, or would if the card were empty.
-    const runner::Placement both = runner::place(20 * kGb, chosen, true);
+    const runner::Placement both = runner::place(20 * kGiB, chosen, true);
     CHECK(both.fits && both.cards.size() == 2);
-    const runner::Placement whole = runner::place(20 * kGb, chosen, false);
+    const runner::Placement whole = runner::place(20 * kGiB, chosen, false);
     CHECK(!whole.fits && !whole.ever && whole.cards.size() == 1);
-    const std::vector<runner::Card> busy{{"One", "GPU-c", "", 16 * kGb, 2 * kGb}};
-    const runner::Placement full = runner::place(8 * kGb, busy, false);
+    const std::vector<runner::Card> busy{{"One", "GPU-c", "", 16 * kGiB, 2 * kGiB}};
+    const runner::Placement full = runner::place(8 * kGiB, busy, false);
     CHECK(!full.fits && full.ever);
     // And more than there is anywhere still goes: the rest is the
     // processor's.
-    CHECK(!runner::place(90 * kGb, chosen, true).fits);
-    CHECK_EQ(runner::place(90 * kGb, chosen, true).cards.size(), std::size_t{2});
-    CHECK(runner::place(kGb, {}, true).cards.empty());
+    CHECK(!runner::place(90 * kGiB, chosen, true).fits);
+    CHECK_EQ(runner::place(90 * kGiB, chosen, true).cards.size(), std::size_t{2});
+    CHECK(runner::place(kGiB, {}, true).cards.empty());
+}
+
+TEST(a_runtime_is_given_the_cards_it_can_use_and_no_others) {
+    const std::vector<runner::Card> mixed{{"Radeon", "", "0000:03:00.0", 24 * kGiB, 23 * kGiB},
+                                          {"GeForce", "GPU-1", "0000:06:00.0", 8 * kGiB, 7 * kGiB}};
+    const auto names = [&mixed](const char* id, const Machine& machine) {
+        std::string all;
+        for (const runner::Card& card : runner::usable(*runner::find(id), mixed, machine)) {
+            all += (all.empty() ? "" : " ") + card.name;
+        }
+        return all;
+    };
+    const Machine nvidia = linux_with(135, {89});
+    Machine       amd    = some("linux", "x64");
+    amd.amd              = true;
+    for (const char* id : {"transformers", "vllm", "sglang", "lmdeploy", "exllamav3", "mistralrs"}) {
+        CHECK_EQ(names(id, nvidia), std::string("GeForce"));
+        CHECK_EQ(names(id, some("macos", "arm64")), std::string("Radeon GeForce"));
+    }
+    for (const char* id : {"smallm", "koboldcpp", "llamafile", "ollama"}) {
+        CHECK_EQ(names(id, nvidia), std::string("Radeon GeForce"));
+    }
+    // Its build for NVIDIA's cards knows no others. The other knows them all.
+    CHECK_EQ(names("llama-server", nvidia), std::string("GeForce"));
+    CHECK_EQ(names("llama-server", amd), std::string("Radeon GeForce"));
+    // For Windows there is one build, and that one runs on the processor.
+    Machine windows = some("windows", "x64");
+    windows.nvidia  = nvidia.nvidia, windows.cuda = 135;
+    CHECK_EQ(names("mistralrs", windows), std::string());
+    CHECK_EQ(names("transformers", windows), std::string("GeForce"));
+
+    // Which is worth saying before somebody waits for its answers.
+    const auto by = [](const char* id, const Machine& machine) { return runner::passes_card_by(*runner::find(id), machine); };
+    CHECK(by("mistralrs", windows));
+    CHECK(!by("mistralrs", nvidia));
+    CHECK(by("mistralrs", amd));
+    CHECK(by("transformers", amd));
+    CHECK(!by("transformers", windows));
+    CHECK(!by("smallm", amd));
+    CHECK(!by("llama-server", amd));
+    CHECK(!by("transformers", some("linux", "x64")));   // no card to leave alone
+    CHECK(!by("transformers", some("macos", "arm64")));
+}
+
+TEST(mistralrs_built_for_the_processor_is_not_asked_for_a_cards_cache) {
+    const TempDir  dir;
+    runner::Launch launch;
+    launch.folder  = dir.path() / "0.9.5";
+    launch.program = launch.folder / "mistralrs";
+    launch.format  = Format::Safetensors;
+    launch.model   = dir.path() / "folder";
+    launch.work    = dir.path() / "work";
+    launch.port    = 4321;
+    launch.context = 5000;
+    launch.cards.push_back({"NVIDIA card", "GPU-x", "", 16 * kGiB, 15 * kGiB});
+    const auto started = [&launch] {
+        runner::Command command;
+        std::string     error;
+        CHECK(runner::find("mistralrs")->command(launch, command, error));
+        std::string all;
+        for (const std::string& part : command.argv) {
+            all += part + " ";
+        }
+        return all;
+    };
+    // The builds for cards come with CUDA's libraries. A Mac's own needs none.
+    write(launch.program, "x");
+    if (!runner::machine_here().macos()) {
+        CHECK(started().find("--cpu") != std::string::npos);
+        CHECK(started().find("--kv-cache") == std::string::npos);
+    }
+    write(launch.folder / "lib" / "libcudart.so.13", "x");
+    CHECK(started().find("--cpu") == std::string::npos);
+    CHECK(started().find("--kv-cache 5000tokens") != std::string::npos);
+    launch.cards.clear();
+    CHECK(started().find("--cpu") != std::string::npos);
 }
 
 TEST(smallm_is_told_a_card_by_the_number_it_gives_it) {
@@ -589,7 +686,6 @@ TEST(a_runtime_that_takes_a_share_of_the_card_is_told_what_the_model_needs) {
     write(launch.model / "config.json",
           R"({"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"hidden_size":1024})");
     write(launch.model / "model.safetensors", weights("pt") + std::string(1'000'000, 'x'));
-    constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
     // 28 layers, 8 heads of 128, a key and a value of two bytes: 114688 a token.
     CHECK_EQ(runner::detail::context_bytes_per_token(launch.model), std::uint64_t{114688});
     CHECK(runner::detail::share_of_card(launch) > 0.79);   // nothing is known of a card
@@ -633,6 +729,42 @@ TEST(a_model_goes_to_the_runtime_that_was_chosen_and_then_to_one_that_is_here) {
     CHECK_EQ(runner::choose(Format::Mlx, "smallm", "nothing")->id, std::string_view("mlx"));
 }
 
+TEST(a_model_rounded_off_in_a_way_a_runtime_cannot_read_goes_to_one_that_can) {
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path());
+    const auto           chosen = [](std::string_view own, std::string_view standing, std::string_view method) {
+        return std::string(runner::choose(Format::Safetensors, own, standing, method)->id);
+    };
+    bring_stand_in("5.27.1", false, "transformers");
+    const runner::Runner* const plain = runner::find("transformers");
+    CHECK_EQ(runner::unavailable(*plain), std::string());
+    // The one there is runs what it can read, and is not asked for the rest.
+    CHECK_EQ(chosen({}, {}, {}), std::string("transformers"));
+    CHECK_EQ(chosen({}, {}, "bitsandbytes"), std::string("transformers"));
+    CHECK(chosen({}, {}, "awq") != "transformers" || runner::lacking(Format::Safetensors, "awq").rfind("Nothing", 0) == 0);
+    CHECK_EQ(runner::refusal(*plain, "awq"), std::string("Transformers does not run AWQ models"));
+    CHECK_EQ(runner::refusal(*plain, "bitsandbytes"), std::string());
+    CHECK_EQ(runner::refusal(*plain, {}), std::string());
+    // Chosen or not: the choice was made for the format, not for this model.
+    CHECK(chosen("transformers", "transformers", "awq") != "transformers"
+          || runner::lacking(Format::Safetensors, "awq").rfind("Nothing", 0) == 0);
+
+    // What it takes is said by name, and nothing once something reads it.
+    CHECK_EQ(runner::lacking(Format::Safetensors, {}), std::string());
+    CHECK_EQ(runner::lacking(Format::Safetensors, "bitsandbytes"), std::string());
+    const std::string wanted = runner::lacking(Format::Safetensors, "awq");
+    CHECK(wanted.rfind("Needs ", 0) == 0 || wanted == "Nothing here runs AWQ models");
+    CHECK(wanted.find("Transformers") == std::string::npos);
+    CHECK(wanted.find("mistral.rs") == std::string::npos);
+    if (runner::find("vllm")->needs(runner::machine_here()).empty()) {
+        CHECK(wanted.find("vLLM") != std::string::npos);
+        bring_stand_in("0.35.0", false, "vllm");
+        CHECK_EQ(runner::lacking(Format::Safetensors, "awq"), std::string());
+        CHECK_EQ(chosen("transformers", {}, "awq"), std::string("vllm"));
+        CHECK_EQ(chosen("transformers", {}, "bitsandbytes"), std::string("transformers"));
+    }
+}
+
 TEST(what_a_runtime_needs_is_said_before_it_is_fetched) {
     const auto needs = [](const char* id, const Machine& machine) { return runner::find(id)->needs(machine); };
     Machine    good = linux_with(135, {120});
@@ -648,6 +780,8 @@ TEST(what_a_runtime_needs_is_said_before_it_is_fetched) {
     CHECK_EQ(needs("sglang", bare), std::string("Needs g++ 15 or older"));
     CHECK_EQ(needs("exllamav3", bare), std::string("Needs gcc or clang"));
     CHECK_EQ(needs("transformers", bare), std::string());
+    CHECK_EQ(needs("transformers", some("macos", "arm64")), std::string());
+    CHECK_EQ(needs("transformers", some("macos", "x64")), std::string("Apple silicon, Linux and Windows only"));
     CHECK_EQ(needs("koboldcpp", bare), std::string());
     // An older driver, no card, and the other systems.
     CHECK_EQ(needs("vllm", linux_with(128, {120})), std::string("Needs a newer NVIDIA driver, 580 or later"));
@@ -715,6 +849,10 @@ TEST(a_runtime_is_installed_updated_and_deleted_by_itself) {
     // old one stays until a model has come up on the new one.
     CHECK(published.release("0.8.10"));
     runner::worked("smallm", *first);
+    runner::update_all();   // it was asked about today
+    runner::detail::settle();
+    CHECK_EQ(in_use(), std::string("0.8.3"));
+    a_day_passes();
     runner::update_all();
     runner::detail::settle();
     CHECK_EQ(in_use(), std::string("0.8.10"));
@@ -727,6 +865,7 @@ TEST(a_runtime_is_installed_updated_and_deleted_by_itself) {
     CHECK(runner::installed("smallm")->proven);
 
     // Nothing newer: nothing is fetched.
+    a_day_passes();
     runner::update_all();
     runner::detail::settle();
     CHECK_EQ(runner::versions("smallm").size(), std::size_t{1});
@@ -867,6 +1006,17 @@ TEST(a_model_a_runtime_will_not_take_says_what_it_said) {
     // none before it.
     CHECK_EQ(in_use(), std::string("0.8.3"));
 
+    // One that comes up and cannot answer: "HTTP 500" says nothing, and what
+    // it printed over it does.
+    const auto broken = stand_in_model(dir.path() / "broken" / "b.gguf",
+                                       {{"fails", "Traceback (most recent call last):\nImportError: no kernel for it"}});
+    CHECK(!server.serve(ask_for(broken), {}, error));
+    CHECK_EQ(error, std::string("SmaLLM loaded b.gguf and would not answer: ImportError: no kernel for it"));
+    CHECK(!server.running());
+    const auto silent = stand_in_model(dir.path() / "silent" / "s.gguf", {{"fails", "that is all"}});
+    CHECK(!server.serve(ask_for(silent), {}, error));
+    CHECK(error.rfind("SmaLLM loaded s.gguf and would not answer: HTTP 500", 0) == 0);
+
     // One that is stopped while it starts says so and leaves nothing.
     const auto slow = stand_in_model(dir.path() / "slow" / "slow.gguf", json::object());
     CHECK(!server.serve(ask_for(slow), [] { return true; }, error));
@@ -925,6 +1075,7 @@ TEST(a_new_version_that_starts_nothing_gives_way_to_the_one_before_it) {
     CHECK_EQ(now.refused, std::string("0.9.0"));
     CHECK(!now.update);
     server.stop();
+    a_day_passes();
     runner::update_all();
     runner::detail::settle();
     CHECK_EQ(in_use(), std::string("0.8.3"));
@@ -968,6 +1119,18 @@ TEST(what_went_wrong_is_the_line_that_says_so) {
                    "RuntimeError: Engine core initialization failed. See root cause above."}),
              std::string("RuntimeError: Engine core initialization failed. See root cause above."));
     CHECK_EQ(told({"ValueError: ratio: 5"}), std::string("ValueError: ratio: 5"));
+    // A setting that was refused: the line after the one that says so.
+    CHECK_EQ(told({"(APIServer pid=7) pydantic_core._pydantic_core.ValidationError: 1 validation error for ModelConfig",
+                   "(APIServer pid=7)   Value error, Unknown quantization method: bitsandbytes. [type=value_error, input_value=ArgsKwargs((), {'model': 1})]",
+                   "(APIServer pid=7)     For further information visit https://errors.pydantic.dev/2.12/v/value_error"}),
+             std::string("Unknown quantization method: bitsandbytes."));
+    // One that goes on running has an error to its name or none.
+    CHECK_EQ(runner::detail::telling_line({"INFO: POST /v1 500 Internal Server Error", "Loading weights"}, true), std::string());
+    CHECK_EQ(runner::detail::telling_line({"ERROR:    Exception in ASGI application", "Traceback (most recent call last):",
+                                           "ImportError: Failed to load the kernel", "INFO: 1 request"}, true),
+             std::string("ImportError: Failed to load the kernel"));
+    CHECK_EQ(told({"ValidationError: 1 validation error for Args", "  Input should be a valid integer [type=int_parsing, input_value='x']"}),
+             std::string("Input should be a valid integer"));
     CHECK_EQ(told({"2026-12-23 06:16:07,373 - lmdeploy - ERROR - base.py:54 - RuntimeError: Failed to find C compiler.",
                    "zmq_rpc.RPCServerDeadError: PyTorch ZMQ engine process is not alive."}),
              std::string("RuntimeError: Failed to find C compiler."));

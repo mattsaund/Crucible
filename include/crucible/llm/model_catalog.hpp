@@ -28,7 +28,7 @@ struct ModelFile {
 
 /// Every model in `dir`, sorted by name: each *.gguf, and each folder that is
 /// a model of a format some runtime reads (see runner/format.hpp) -- in `dir`
-/// itself and up to two folders down, which is where LM Studio and the Huggingface cache put them. Hidden
+/// itself and up to two folders down, which is where LM Studio and the Hugging Face cache put them. Hidden
 /// folders are not looked in. A missing or unreadable directory yields an
 /// empty list rather than an error: an empty models folder is a normal
 /// first-run state, not a failure.

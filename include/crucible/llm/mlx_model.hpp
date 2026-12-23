@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // MLX models: the format Apple Silicon runs natively, and the one LM Studio
-// and the mlx-community uploads on Huggingface use for it.
+// and the mlx-community uploads on Hugging Face use for it.
 //
 // An MLX model is not a file but a folder -- a config.json and the weights as
 // .safetensors -- and llama.cpp cannot read one. MLX can: mlx-lm, which the
@@ -16,7 +16,7 @@
 namespace crucible::mlx {
 
 /// Whether `path` is a folder holding a model MLX can run: one written by MLX,
-/// or as published on Huggingface, a config.json and the weights as one or
+/// or as published on Hugging Face, a config.json and the weights as one or
 /// more .safetensors files.
 bool is_model_dir(const std::filesystem::path& path);
 

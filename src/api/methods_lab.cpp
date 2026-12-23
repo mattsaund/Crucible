@@ -204,7 +204,7 @@ lab::Recipe find_recipe(const std::string& id) {
 }
 
 /// llama.cpp's exporter and quantizer, when this machine has them. Both are
-/// optional: a run without them stops at a Huggingface model directory and
+/// optional: a run without them stops at a Hugging Face model directory and
 /// says so, which is a result rather than a failure.
 std::filesystem::path convert_script() {
     const std::filesystem::path script = paths::runtime_src_dir() / "convert_hf_to_gguf.py";
@@ -415,7 +415,7 @@ Reply lab_keep(const json& params, Host& host) {
 }
 
 // ---------------------------------------------------------------------------
-// Huggingface
+// Hugging Face
 // ---------------------------------------------------------------------------
 
 /// Search the hub, and wait for it.
@@ -435,7 +435,7 @@ Reply hub_search(const json& params, const Scene&) {
     std::vector<lab::hub::Item> found;
     std::string                 error;
     if (!lab::hub::search(kind, query, 25, found, error)) {
-        return bad(error.empty() ? "Huggingface could not be asked" : error);
+        return bad(error.empty() ? "Hugging Face could not be asked" : error);
     }
     json items = json::array();
     for (const lab::hub::Item& item : found) {

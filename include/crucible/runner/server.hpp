@@ -42,8 +42,17 @@ std::string unavailable(const Runner& runner);
 /// `standing`, what is chosen for the format, each when it reads one, and
 /// then the usual one. That is llama.cpp for a GGUF, MLX for its own, and
 /// otherwise the first that is here, or, with none, the first that could be.
-/// Null when nothing reads the format.
-const Runner* choose(Format format, std::string_view own, std::string_view standing);
+/// Null when nothing reads the format. One that does not take `method`, how
+/// the model's weights were rounded off, is passed over for one that does.
+const Runner* choose(Format format, std::string_view own, std::string_view standing, std::string_view method = {});
+
+/// "Transformers does not run AWQ models", or empty when it does.
+std::string refusal(const Runner& runner, std::string_view method);
+
+/// Why nothing here runs a model of `format` with its weights rounded off by
+/// `method`, or empty when something does: "Needs a runtime", and where not
+/// every one of them would do, "Needs vLLM or SGLang".
+std::string lacking(Format format, std::string_view method);
 
 class Server {
 public:
@@ -102,7 +111,7 @@ private:
     void end_rest() const;
 
     /// The line it printed last that says anything, once it has ended.
-    std::string last_words() const;
+    std::string last_words(bool sure = false) const;
 
     std::unique_ptr<util::Subprocess> child_;
     /// Holds the server's life to this program's: see server.cpp.
@@ -123,8 +132,9 @@ private:
 namespace detail {
 
 /// What went wrong, out of the last lines a server printed: the line that
-/// says so, rather than the forty of a traceback above it.
-std::string telling_line(const std::deque<std::string>& lines);
+/// says so, rather than the forty of a traceback above it. Any line does for
+/// one that ended. With `sure`, only one that names an error, or nothing.
+std::string telling_line(const std::deque<std::string>& lines, bool sure = false);
 
 /// A port nothing is listening on, or 0.
 int free_port();

@@ -98,7 +98,8 @@ bool remove(std::string_view id, std::string& error);
 void mark_removing(std::string_view id);
 
 /// Look for newer versions of what is installed here and fetch them, one after
-/// another. The daily update's.
+/// another. The daily update's: one that was asked about today is not asked
+/// about again.
 void update_all(const std::function<bool()>& cancel = {});
 
 // --- the server's side ------------------------------------------------------

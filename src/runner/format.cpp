@@ -76,17 +76,23 @@ std::string weights_written_by(const std::filesystem::path& file) {
     return about != parsed.end() && about->is_object() ? about->value("format", std::string()) : std::string();
 }
 
-Format look_into(const std::filesystem::path& folder) {
+/// What a folder was found to be.
+struct Looked {
+    Format      format = Format::None;
+    std::string method;   ///< see quant_method
+};
+
+Looked look_into(const std::filesystem::path& folder) {
     std::error_code ec;
     const auto has = [&](const char* name) { return std::filesystem::is_regular_file(folder / name, ec); };
     if (has("genai_config.json")) {
-        return Format::Onnx;
+        return {Format::Onnx, {}};
     }
     if (has("openvino_model.xml") || has("openvino_language_model.xml")) {
-        return Format::OpenVino;
+        return {Format::OpenVino, {}};
     }
     if (!has("config.json")) {
-        return Format::None;
+        return {};
     }
     std::filesystem::path weights;
     for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
@@ -95,24 +101,65 @@ Format look_into(const std::filesystem::path& folder) {
         }
     }
     if (weights.empty()) {
-        return Format::None;
+        return {};
     }
-    const json config = read_json(folder / "config.json");
+    std::string how_rounded;
+    const json  config = read_json(folder / "config.json");
     if (config.is_object()) {
         if (const auto how = config.find("quantization_config"); how != config.end() && how->is_object()) {
             const auto method = how->find("quant_method");
-            if (method != how->end() && method->is_string() && lowered(method->get<std::string>()) == "exl3") {
-                return Format::Exl3;
+            if (method != how->end() && method->is_string()) {
+                how_rounded = lowered(method->get<std::string>());
+            }
+            if (how_rounded == "exl3") {
+                return {Format::Exl3, how_rounded};
             }
         }
         // MLX's converter writes what it did under a key of its own, with or
         // without the one everybody else uses beside it.
         if (const auto how = config.find("quantization"); how != config.end() && how->is_object()
             && how->contains("group_size")) {
-            return Format::Mlx;
+            return {Format::Mlx, {}};
         }
     }
-    return weights_written_by(weights) == "mlx" ? Format::Mlx : Format::Safetensors;
+    return weights_written_by(weights) == "mlx" ? Looked{Format::Mlx, {}} : Looked{Format::Safetensors, how_rounded};
+}
+
+/// What is at `path`. Remembered until the folder changes.
+Looked look_at(const std::filesystem::path& path) {
+    std::error_code ec;
+    const std::filesystem::file_status status = std::filesystem::status(path, ec);
+    if (ec) {
+        return {};
+    }
+    if (std::filesystem::is_regular_file(status)) {
+        const std::string extension = lowered(path.extension().string());
+        return {extension == ".gguf" ? Format::Gguf : extension == ".litertlm" ? Format::LiteRt : Format::None, {}};
+    }
+    if (!std::filesystem::is_directory(status)) {
+        return {};
+    }
+    // By the folder's own time, which moves when a file in it comes or goes:
+    // a download still under way is looked at again once the rest is there.
+    static std::mutex mutex;
+    static std::map<std::string, std::pair<std::filesystem::file_time_type, Looked>> known;
+    const std::filesystem::file_time_type stamp = std::filesystem::last_write_time(path, ec);
+    const std::string                     key   = path.string();
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (const auto found = known.find(key); !ec && found != known.end() && found->second.first == stamp) {
+            return found->second.second;
+        }
+    }
+    Looked looked = look_into(path);
+    if (!ec) {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (known.size() > 4096) {
+            known.clear();
+        }
+        known[key] = {stamp, looked};
+    }
+    return looked;
 }
 
 }  // namespace
@@ -155,40 +202,18 @@ const std::vector<Format>& formats() {
     return all;
 }
 
-Format format_of(const std::filesystem::path& path) {
-    std::error_code ec;
-    const std::filesystem::file_status status = std::filesystem::status(path, ec);
-    if (ec) {
-        return Format::None;
+Format format_of(const std::filesystem::path& path) { return look_at(path).format; }
+
+std::string quant_method(const std::filesystem::path& path) { return look_at(path).method; }
+
+std::string quant_name(std::string_view method) {
+    std::string name(method);
+    // The initials are written as such, the names of programs as they are.
+    if (name != "bitsandbytes" && name != "compressed-tensors") {
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     }
-    if (std::filesystem::is_regular_file(status)) {
-        const std::string extension = lowered(path.extension().string());
-        return extension == ".gguf" ? Format::Gguf : extension == ".litertlm" ? Format::LiteRt : Format::None;
-    }
-    if (!std::filesystem::is_directory(status)) {
-        return Format::None;
-    }
-    // By the folder's own time, which moves when a file in it comes or goes:
-    // a download still under way is looked at again once the rest is there.
-    static std::mutex mutex;
-    static std::map<std::string, std::pair<std::filesystem::file_time_type, Format>> known;
-    const std::filesystem::file_time_type stamp = std::filesystem::last_write_time(path, ec);
-    const std::string                     key   = path.string();
-    {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (const auto found = known.find(key); !ec && found != known.end() && found->second.first == stamp) {
-            return found->second.second;
-        }
-    }
-    const Format format = look_into(path);
-    if (!ec) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        if (known.size() > 4096) {
-            known.clear();
-        }
-        known[key] = {stamp, format};
-    }
-    return format;
+    return name;
 }
 
 std::uintmax_t model_bytes(const std::filesystem::path& path) {

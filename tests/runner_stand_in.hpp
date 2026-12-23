@@ -32,17 +32,18 @@ inline bool copy_stand_in(const std::filesystem::path& to) {
     return !ec;
 }
 
-/// It as `version` of SmaLLM, the way an install leaves one. A `broken` one
-/// starts nothing.
-inline std::filesystem::path bring_stand_in(const std::string& version, bool broken = false) {
-    const std::filesystem::path folder = runner::folder_of("smallm") / version;
-    CHECK(copy_stand_in(folder / program_name("smallm")));
+/// It as `version` of SmaLLM, or of the runtime called `id`, the way an
+/// install leaves one. A `broken` one starts nothing.
+inline std::filesystem::path bring_stand_in(const std::string& version, bool broken = false,
+                                            const std::string& id = "smallm") {
+    const std::filesystem::path folder = runner::folder_of(id) / version;
+    CHECK(copy_stand_in(folder / program_name(id)));
     if (broken) {
         std::ofstream(folder / "broken") << "\n";
     }
     std::ofstream(folder / "installed.json", std::ios::binary)
-        << nlohmann::json{{"version", version}, {"program", program_name("smallm")}, {"bytes", 1000}}.dump();
-    std::ofstream(runner::folder_of("smallm") / "active", std::ios::binary) << version << '\n';
+        << nlohmann::json{{"version", version}, {"program", program_name(id)}, {"bytes", 1000}}.dump();
+    std::ofstream(runner::folder_of(id) / "active", std::ios::binary) << version << '\n';
     return folder;
 }
 

@@ -44,7 +44,7 @@ const state = {
   // Fetched, and null until it has been.
   config: null, models: null, providers: null, runtimes: null, devices: null, recents: null,
   trainer: null, flavors: null, about: null, history: null, recipes: null, kit: null, ci: null, mcp: null, self: null,
-  fonts: null,
+  fonts: null, marketFormats: null,
 
   // Long jobs, as last reported.
   build: null, install: null, run: null, llama: null, mlx: null,

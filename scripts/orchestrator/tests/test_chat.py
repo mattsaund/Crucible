@@ -10,6 +10,7 @@ tests/test_chat.cpp walks the same turns through the real core.
 
 import json
 import ntpath
+import posixpath
 import os
 import re
 import sys
@@ -792,7 +793,8 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         steps = chat.steps
         self.assertEqual([steps.project_path(p, "/home/me/p/") for p in ("/home/me/p/src/a.py", "./src/a.py", "src/a.py", "/home/me/other/a.py")],
                          ["src/a.py", "src/a.py", "src/a.py", "/home/me/other/a.py"])
-        self.assertEqual(steps.project_path(".\\a.py", "/p"), ".\\a.py")   # a name like any other here
+        with mock.patch.object(steps, "os", types.SimpleNamespace(path=posixpath, sep="/")):
+            self.assertEqual(steps.project_path(".\\a.py", "/p"), ".\\a.py")   # a name like any other there
         with mock.patch.object(steps, "os", types.SimpleNamespace(path=ntpath, sep="\\")):
             for root in ("C:\\Users\\me\\p", "C:/Users/me/p", "c:/users/me/p/"):
                 self.assertEqual([steps.project_path(p, root) for p in

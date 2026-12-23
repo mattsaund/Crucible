@@ -102,6 +102,49 @@ TEST(a_search_reads_what_each_repository_is_and_can_do) {
     CHECK(parse_search("not json", "").listings.empty());
 }
 
+TEST(each_format_is_searched_for_in_its_own_way) {
+    const auto asked = [](Format format) { return search_url("qwen 3", format, Sort::Best, 40); };
+    CHECK(asked(Format::Gguf).rfind("https://huggingface.co/api/models?filter=gguf&limit=40&search=qwen%203", 0) == 0);
+    CHECK(asked(Format::Mlx).find("?filter=mlx&") != std::string::npos);
+    CHECK(asked(Format::Exl3).find("?filter=exl3&") != std::string::npos);
+    // Nearly everything on the hub is Safetensors, so of those only the ones
+    // it says a server of text can run.
+    CHECK(asked(Format::Safetensors).find("?filter=safetensors&apps=vllm&") != std::string::npos);
+    CHECK(format_from_id("exl3") == Format::Exl3);
+    CHECK(format_from_id("safetensors") == Format::Safetensors);
+    // One there is no search for, and nothing at all.
+    CHECK(format_from_id("onnx") == Format::Gguf);
+    CHECK(format_from_id("") == Format::Gguf);
+    CHECK_EQ(formats().size(), std::size_t{4});
+}
+
+TEST(what_is_only_kept_in_safetensors_is_no_model_in_that_format) {
+    const char* const found = R"([
+      {"id": "Qwen/Qwen4-35B-A3B", "pipeline_tag": "image-text-to-text", "tags": ["transformers", "safetensors"],
+       "safetensors": {"parameters": {"BF16": 56823261808, "I64": 35}, "total": 56823261843}},
+      {"id": "a/Qwen4-35B-A3B-GGUF", "tags": ["gguf", "safetensors"]},
+      {"id": "a/Qwen4-35B-A3B-MLX-4bit", "tags": ["mlx", "safetensors"]},
+      {"id": "a/Qwen4-35B-A3B-exl3-4.0bpw", "tags": ["safetensors", "exl3"]},
+      {"id": "a/qwen3.5-0.8b-hw3-lora", "tags": ["safetensors", "base_model:adapter:Qwen/Qwen3.5-0.8B"]},
+      {"id": "a/tuned", "tags": ["peft", "safetensors"]},
+      {"id": "unsloth/Qwen3-8B-bnb-4bit", "tags": ["transformers", "safetensors"],
+       "safetensors": {"parameters": {"BF16": 622854144, "F32": 100, "U8": 3792658432}, "total": 4415512676}}
+    ])";
+    const auto ids = [&](Format format) {
+        std::string out;
+        for (const Listing& listing : parse_search(found, "", format).listings) {
+            out += listing.name + " ";
+        }
+        return out;
+    };
+    CHECK_EQ(ids(Format::Safetensors), std::string("Qwen4-35B-A3B Qwen3-8B-bnb-4bit "));
+    CHECK_EQ(ids(Format::Exl3), std::string("Qwen4-35B-A3B Qwen4-35B-A3B-exl3-4.0bpw Qwen3-8B-bnb-4bit "));
+    CHECK_EQ(parse_search(found, "", Format::Gguf).listings.size(), std::size_t{7});
+    // Two weights to a number at four bits, and the numbers are what the hub
+    // counts: the name knows better.
+    CHECK(parse_search(found, "", Format::Safetensors).listings.back().params_b == 8.0);
+}
+
 TEST(best_match_keeps_what_is_in_use_now_first_and_orders_the_rest_by_use) {
     std::vector<Listing> listings(4);
     listings[0].id = "new/tiny";     listings[0].trending = 2;  listings[0].downloads = 29;    listings[0].likes = 2;
@@ -181,6 +224,108 @@ TEST(an_mlx_repository_is_its_files_without_the_card) {
     CHECK_EQ(option.name, std::string("4bit"));
     CHECK_EQ(option.files.size(), std::size_t{3});
     CHECK_EQ(option.bytes, std::uint64_t{4300});
+}
+
+TEST(a_safetensors_repository_is_the_weights_at_the_top_of_it) {
+    // openai/gpt-oss-20b as it is: the model in three parts, and twice more.
+    const Detail oss = parse_model(R"({
+      "id": "openai/gpt-oss-20b", "tags": ["transformers", "safetensors"],
+      "config": {"model_type": "gpt_oss", "quantization_config": {"quant_method": "mxfp4"},
+                 "chat_template_jinja": "{% if tools %}<|tool_call|>{% endif %} reasoning_content"},
+      "siblings": [
+        {"rfilename": ".gitattributes", "size": 1570}, {"rfilename": "LICENSE", "size": 11357},
+        {"rfilename": "README.md", "size": 7095}, {"rfilename": "chat_template.jinja", "size": 16738},
+        {"rfilename": "config.json", "size": 1806}, {"rfilename": "metal/model.bin", "size": 13750886400},
+        {"rfilename": "model-00000-of-00002.safetensors", "size": 4792272488},
+        {"rfilename": "model-00001-of-00002.safetensors", "size": 4798702184},
+        {"rfilename": "model-00002-of-00002.safetensors", "size": 4170342232},
+        {"rfilename": "model.safetensors.index.json", "size": 36355},
+        {"rfilename": "original/model.safetensors", "size": 13761300984}, {"rfilename": "tokenizer.json", "size": 27868174}]
+    })", Format::Safetensors);
+    CHECK_EQ(oss.options.size(), std::size_t{1});
+    if (oss.options.empty()) {
+        return;
+    }
+    // Its name does not say how it was rounded off, and its config does.
+    CHECK_EQ(oss.options[0].name, std::string("MXFP4"));
+    CHECK_EQ(oss.options[0].method, std::string("mxfp4"));
+    CHECK_EQ(oss.options[0].files.size(), std::size_t{8});
+    CHECK_EQ(oss.options[0].bytes, std::uint64_t{4792272488ULL + 4798702184ULL + 4170342232ULL + 11357 + 16738 + 1806 + 36355 + 27868174});
+    CHECK_EQ(oss.listing.architecture, std::string("gpt_oss"));
+    CHECK(oss.listing.tools);
+    CHECK(oss.listing.reasoning);
+
+    // Mistral keeps the same weights a second time, in a layout of its own.
+    // A repository with those alone has them for its weights.
+    const std::vector<File> twice{{"consolidated.safetensors", 500, {}}, {"model.safetensors", 400, {}}, {"params.json", 1, {}}};
+    CHECK_EQ(folder_option("a/b", twice).bytes, std::uint64_t{401});
+    CHECK_EQ(folder_option("a/b", {twice[0], twice[2]}).bytes, std::uint64_t{501});
+    // No weights to be had is nothing to download, whatever else is there.
+    CHECK(folder_option("a/b", {{"config.json", 5, {}}, {"pytorch_model.bin", 900, {}}}).files.empty());
+    CHECK(folder_option("a/b", {{"../model.safetensors", 5, {}}}).files.empty());
+
+    // Not rounded off at all, it is called what it is written in.
+    const auto option = [](const char* page, Format format) {
+        const Detail detail = parse_model(page, format);
+        return detail.options.empty() ? std::string("none") : detail.options.front().name;
+    };
+    CHECK_EQ(option(R"({"id": "Qwen/Qwen3-0.6B", "config": {"model_type": "qwen3"}, "safetensors": {"parameters": {"BF16": 751632384, "I64": 1}},
+                        "siblings": [{"rfilename": "model.safetensors", "size": 9}]})", Format::Safetensors), std::string("BF16"));
+    CHECK_EQ(option(R"({"id": "Qwen/Qwen3-8B-GPTQ-Int4", "siblings": [{"rfilename": "model.safetensors", "size": 9}]})",
+                    Format::Safetensors), std::string("GPTQ-Int4"));
+    // Each is in the format its config.json says, on the hub as on the disk.
+    const char* const exl3 = R"({"id": "LatentWanderer/Qwen_Qwen3-0.6B-6.5bpw-h8-exl3",
+        "config": {"model_type": "qwen3", "quantization_config": {"quant_method": "exl3"}},
+        "siblings": [{"rfilename": "model.safetensors", "size": 9}]})";
+    CHECK_EQ(option(exl3, Format::Exl3), std::string("6.5bpw-h8"));
+    CHECK_EQ(option(exl3, Format::Safetensors), std::string("none"));
+    CHECK_EQ(option(R"({"id": "Qwen/Qwen3-0.6B", "config": {"model_type": "qwen3"}, "siblings": [{"rfilename": "model.safetensors", "size": 9}]})",
+                    Format::Exl3), std::string("none"));
+}
+
+TEST(a_name_says_what_model_it_is_and_how_it_was_rounded_off) {
+    const auto split = [](const char* name) {
+        const auto [base, quant] = split_quant(name);
+        return base + "|" + quant;
+    };
+    CHECK_EQ(split("Qwen3-8B"), std::string("Qwen3-8B|"));
+    CHECK_EQ(split("Qwen3-8B-FP8"), std::string("Qwen3-8B|FP8"));
+    CHECK_EQ(split("Qwen2.5-7B-Instruct-GPTQ-Int4"), std::string("Qwen2.5-7B-Instruct|GPTQ-Int4"));
+    CHECK_EQ(split("Qwen3-8B-unsloth-bnb-4bit"), std::string("Qwen3-8B|unsloth-bnb-4bit"));
+    CHECK_EQ(split("Qwen3-0.6B-quantized.w4a16"), std::string("Qwen3-0.6B|quantized.w4a16"));
+    CHECK_EQ(split("fp8"), std::string("fp8|"));
+    CHECK_EQ(split(""), std::string("|"));
+}
+
+TEST(an_exl3_repository_keeps_each_size_on_a_branch) {
+    CHECK_EQ(branches_url("turboderp/Qwen3-8B-exl3"), std::string("https://huggingface.co/api/models/turboderp/Qwen3-8B-exl3/refs"));
+    const std::vector<std::string> names = parse_branches(
+        R"({"tags": [], "branches": [{"name": "main", "ref": "refs/heads/main"}, {"name": "8.0bpw_H8"}, {"name": "4.0bpw"}, {}, 7], "converts": []})");
+    CHECK_EQ(names.size(), std::size_t{2});
+    CHECK(!names.empty() && names[0] == "8.0bpw_H8");
+    CHECK(parse_branches("not json").empty());
+    CHECK(parse_branches("[]").empty());
+    // Asked for, fetched from and kept each by itself.
+    CHECK_EQ(model_url("a/b", "4.0bpw"), std::string("https://huggingface.co/api/models/a/b/revision/4.0bpw?blobs=true"));
+    CHECK_EQ(model_url("a/b"), std::string("https://huggingface.co/api/models/a/b?blobs=true"));
+    CHECK_EQ(file_url("a/b", "model.safetensors", "h6/4.0bpw"),
+             std::string("https://huggingface.co/a/b/resolve/h6%2F4.0bpw/model.safetensors"));
+    const std::filesystem::path models = "/m";
+    CHECK(destination(models, "a/b-exl3", "4.0bpw") == models / "a" / "b-exl3-4.0bpw");
+    CHECK(destination(models, "a/b-exl3", "../h6") == models / "a" / "b-exl3-.._h6");
+}
+
+TEST(what_cannot_be_divided_has_to_fit_on_one_card) {
+    // 12, 16 and 12 GB: a model of 20 fits on all of them and on none.
+    const Machine workstation{39 * kGiB, 46 * kGiB, 3, false, 15 * kGiB};
+    const Runs    whole{false, true};
+    CHECK(fit(20 * kGiB, Format::Safetensors, workstation) == Fit::Gpu);
+    CHECK(fit(20 * kGiB, Format::Safetensors, workstation, whole) == Fit::TooLarge);
+    CHECK(fit(12 * kGiB, Format::Safetensors, workstation, whole) == Fit::Gpu);
+    CHECK(fit(20 * kGiB, Format::Safetensors, workstation, Runs{false, false}) == Fit::Cpu);
+    const Machine no_gpu{0, 32 * kGiB, 0, false, 0};
+    CHECK(fit(4 * kGiB, Format::Safetensors, no_gpu, whole) == Fit::TooLarge);
+    CHECK(fit(4 * kGiB, Format::Safetensors, no_gpu) == Fit::Cpu);
 }
 
 TEST(what_will_run_here_is_said_from_the_cards_and_the_memory) {
@@ -385,6 +530,27 @@ TEST(the_hub_answers_when_asked_for_real) {
     Detail detail;
     CHECK(model("unsloth/Qwen3-0.6B-GGUF", Format::Gguf, detail, error));
     CHECK(!detail.options.empty());
+    for (const Format format : {Format::Safetensors, Format::Exl3}) {
+        CHECK(search(search_url("qwen3", format, Sort::Best, 40), page, error));
+        std::printf("      %zu in %s, next %s\n", page.listings.size(), std::string(format_id(format)).c_str(), page.next.c_str());
+        CHECK(page.listings.size() > 10);
+        Page after;
+        CHECK(search(page.next, after, error));
+        CHECK(!after.listings.empty());
+    }
+    for (const auto& [id, format] : {std::pair("Qwen/Qwen3-0.6B", Format::Safetensors), std::pair("Qwen/Qwen3-0.6B-FP8", Format::Safetensors),
+                                     std::pair("turboderp/Qwen3-8B-exl3", Format::Exl3), std::pair("mlx-community/Qwen3-0.6B-4bit", Format::Mlx)}) {
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(model(id, format, detail, error));
+        std::printf("      %s in %lld ms: %s, %.1fB, tools %d, reasoning %d\n", id,
+                    static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()),
+                    detail.listing.architecture.c_str(), detail.listing.params_b, detail.listing.tools, detail.listing.reasoning);
+        CHECK(detail.options.size() > 1);
+        for (const Option& option : detail.options) {
+            std::printf("        %s: %s%s%s, %zu files, %llu, %s\n", option.name.c_str(), option.repo.c_str(), option.revision.empty() ? "" : "@",
+                        option.revision.c_str(), option.files.size(), static_cast<unsigned long long>(option.bytes), option.method.c_str());
+        }
+    }
     if (!error.empty()) {
         std::printf("      %s\n", error.c_str());
     }

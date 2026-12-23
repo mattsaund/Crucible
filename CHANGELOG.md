@@ -168,6 +168,15 @@ choose from, and the terminal brought up to the app.
 - **Models from Hugging Face run as they are.** A folder of Safetensors runs on
   mistral.rs, Transformers, vLLM, SGLang or LMDeploy, and an EXL3 model on
   ExLlamaV3, with nothing to convert first.
+- **The Models tab finds Safetensors and EXL3 models**, beside GGUF and MLX. A
+  model's smaller versions, like FP8, AWQ and GPTQ, are repositories of their
+  own on Hugging Face and are listed with it here. So is every size of an EXL3
+  model. Each says whether it fits your cards and what it still takes to run
+  it.
+- **A model goes to a runtime that reads it.** Not every one reads weights that
+  were made smaller by AWQ, GPTQ or bitsandbytes. Some refuse them, and one
+  answers in nonsense. Crucible knows which do, offers an expert only those,
+  and names what a model needs when none of them is installed.
 - **`cruciblecli` does what the app does.** Every page of Settings, Create with
   its recipes, Bench with its board and charts, files, git and a preview.
   `/shelf` lists what the experts made in a chat, to read there or to download.

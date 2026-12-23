@@ -240,7 +240,8 @@ actions['models-reset'] = () => setModelsDir('');
 function runtimeSelect(expert, seat) {
   const file = seat.provider ? null : inFolder(seat.model);
   if (!file) return '';
-  const able = (state.models.runtimes || []).filter((r) => r.formats.includes(file.format || 'gguf'));
+  const able = (state.models.runtimes || []).filter((r) => r.formats.includes(file.format || 'gguf')
+    && !(file.refused || []).includes(r.id));
   const own = seat.runtime || '';
   if (able.length < 2 && !own) return '';
   const standing = (state.config.runtimes || {})[file.format || 'gguf'];

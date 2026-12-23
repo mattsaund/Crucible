@@ -528,7 +528,40 @@ TEST(the_models_tab_draws_a_search_a_choice_and_downloads) {
     CHECK(html.find("<script>-GGUF") == std::string::npos);
     CHECK(html.find("&lt;script&gt;-GGUF") != std::string::npos);
     CHECK(html.find("<b>model</b>") == std::string::npos);
-    page().eval("state.market = null; state.menu = null; state.snapshot.downloads = []; state.logos = null; 'reset'");
+    // Nothing is lacking for one llama.cpp runs.
+    CHECK(html.find("data-page=\"runtimes\"") == std::string::npos);
+    // The formats are a menu, each with what it takes that nothing runs yet.
+    page().eval(R"(state.marketFormats = { formats: [
+        { id: 'gguf', name: 'GGUF', lacks: '', installable: false },
+        { id: 'mlx', name: 'MLX', lacks: 'MLX needs a Mac', installable: false },
+        { id: 'safetensors', name: 'Safetensors', lacks: 'Needs a runtime', installable: true } ] };
+      state.menu = 'market-format'; 'set')");
+    const std::string formats = page().eval("views.models()");
+    CHECK(formats.find("data-act=\"market-format-menu\"") != std::string::npos);
+    CHECK(formats.find("data-value=\"safetensors\"") != std::string::npos);
+    CHECK(formats.find("Needs a runtime") != std::string::npos);
+    CHECK(formats.find("MLX needs a Mac") != std::string::npos);
+    // One that nothing here runs can be downloaded all the same, and says
+    // what it takes, with the way there where installing it is all it takes.
+    page().eval(R"(state.menu = null; market().detail.format = 'safetensors'; market().option = 'AWQ';
+      market().detail.options = [
+        { name: 'BF16', repo: 'a/b', bytes: 6e9, files: 3, fit: 'gpu', here: false, lacks: '', installable: false },
+        { name: 'AWQ', repo: 'a/b-AWQ', bytes: 2e9, files: 3, fit: 'gpu', here: false, lacks: 'Needs vLLM or SGLang',
+          installable: true },
+        { name: 'NVFP4', repo: 'a/b-NVFP4', bytes: 2e9, files: 3, fit: 'none', here: false, lacks: 'Linux only',
+          installable: false } ]; 'set')");
+    const std::string needs = page().eval("views.models()");
+    CHECK(needs.find("Needs vLLM or SGLang") != std::string::npos);
+    CHECK(needs.find("data-act=\"settings-page\" data-page=\"runtimes\"") != std::string::npos);
+    CHECK(needs.find("data-act=\"market-download\"") != std::string::npos);
+    CHECK(needs.find("<span class=\"tag\">Safetensors</span>") != std::string::npos);
+    page().eval("market().option = 'NVFP4'; 'set'");
+    const std::string never = page().eval("views.models()");
+    CHECK(never.find("Linux only") != std::string::npos);
+    CHECK(never.find("Not here") != std::string::npos);
+    CHECK(never.find("data-page=\"runtimes\"") == std::string::npos);
+    page().eval("state.market = null; state.menu = null; state.snapshot.downloads = []; state.logos = null;"
+                " state.marketFormats = null; 'reset'");
 }
 
 TEST(logos_are_asked_for_after_the_list_two_at_a_time_and_drawn_when_they_come) {
@@ -1727,7 +1760,11 @@ TEST(a_model_no_runtime_here_reads_says_so_and_an_expert_can_have_a_runtime_of_i
             state.runners = null;
             state.models = { directory: '/m', display: '/m', cannot: )JS" + cannot + R"JS(, runtimes: )JS" + runtimes + R"JS(,
               models: [{ name: 'small.gguf', path: '/m/small.gguf', bytes: 1000, format: 'gguf' },
-                       { name: 'Qwen/Qwen3-4B', path: '/m/Qwen/Qwen3-4B', bytes: 2000, format: 'safetensors' }] };
+                       { name: 'Qwen/Qwen3-4B', path: '/m/Qwen/Qwen3-4B', bytes: 2000, format: 'safetensors' },
+                       { name: 'Qwen/Qwen3-4B-AWQ', path: '/m/Qwen/Qwen3-4B-AWQ', bytes: 1000, format: 'safetensors',
+                         refused: ['transformers'] },
+                       { name: 'Qwen/Qwen3-4B-GPTQ', path: '/m/Qwen/Qwen3-4B-GPTQ', bytes: 1000, format: 'safetensors',
+                         refused: ['transformers'], cannot: 'Needs vLLM' }] };
             state.snapshot.experts = [{ id: 'math', name: 'Math', tag: 'MATH', blurb: '', phase: 'idle' }];
             state.config = { ...state.config, runtimes: )JS" + chosen + R"JS(, experts: [{ id: 'math', name: 'Math', )JS" + seat + R"JS( }] };
             state.settingsPage = 'experts';
@@ -1761,6 +1798,19 @@ TEST(a_model_no_runtime_here_reads_says_so_and_an_expert_can_have_a_runtime_of_i
     // A provider's model runs where the provider runs it.
     CHECK(drawn("[" + llama + ", " + small + "]", "{}", "model: 'small.gguf', provider: 'openai'", "{}")
               .find("expert-runtime") == std::string::npos);
+
+    // One whose weights are rounded off in a way that not every runtime of
+    // its format reads: offered by those that do, and by none it says so.
+    const std::string plain = "{ id: 'transformers', name: 'Transformers', formats: ['safetensors'] }";
+    const std::string fast  = "{ id: 'vllm', name: 'vLLM', formats: ['safetensors'] }";
+    const std::string quick = "{ id: 'sglang', name: 'SGLang', formats: ['safetensors'] }";
+    const std::string three = drawn("[" + plain + ", " + fast + ", " + quick + "]", "{}", "model: 'Qwen/Qwen3-4B-AWQ'",
+                                    "{ safetensors: 'transformers' }");
+    CHECK(three.find("<option value=\"\" selected>Default (vLLM)</option>") != std::string::npos);
+    CHECK(three.find("<option value=\"sglang\">SGLang</option>") != std::string::npos);
+    CHECK(three.find("<option value=\"transformers\">") == std::string::npos);
+    CHECK(drawn("[" + plain + "]", "{}", "model: ''", "{}")
+              .find("value=\"Qwen/Qwen3-4B-GPTQ\" disabled title=\"Needs vLLM\"") != std::string::npos);
 }
 
 TEST(a_seat_on_a_providers_model_shows_it_before_the_providers_are_read) {

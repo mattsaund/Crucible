@@ -3,7 +3,7 @@
 // What kind of model a path is.
 //
 // GGUF is one file. The rest are mostly folders, told apart by what is in
-// them: a Huggingface download, the same quantized for ExLlama, one converted
+// them: a Hugging Face download, the same quantized for ExLlama, one converted
 // for MLX, one exported for ONNX Runtime or for OpenVINO. Which runtime can
 // run a model follows from this and nothing else, so it is read from the
 // files themselves and never guessed from a name.
@@ -20,7 +20,7 @@ enum class Format {
     None,         ///< not a model this program knows
     Gguf,         ///< llama.cpp's: one .gguf file
     Mlx,          ///< Apple's MLX: a folder, its weights written by MLX
-    Safetensors,  ///< as published on Huggingface: a folder of .safetensors
+    Safetensors,  ///< as published on Hugging Face: a folder of .safetensors
     Exl3,         ///< the same, quantized for ExLlamaV3
     Onnx,         ///< exported for ONNX Runtime: a folder with a genai_config.json
     OpenVino,     ///< exported for OpenVINO: a folder with an openvino_model.xml
@@ -41,6 +41,14 @@ const std::vector<Format>& formats();
 /// head of its first weights, and remembers the answer until the folder
 /// changes: the models list asks about every folder each time it is drawn.
 Format format_of(const std::filesystem::path& path);
+
+/// How its weights were rounded off, as the folder's config.json calls it:
+/// "awq", "gptq", "fp8". Empty for one that was not, and for a file. A
+/// runtime reads some of them and not others.
+std::string quant_method(const std::filesystem::path& path);
+
+/// What that is called on screen: "AWQ", "FP8", "bitsandbytes".
+std::string quant_name(std::string_view method);
 
 /// The size of its weights, a file's or everything in a folder that holds
 /// them. Zero when it cannot be read.

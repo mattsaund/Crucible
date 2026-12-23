@@ -625,7 +625,7 @@ fn base_gguf(app: &App, x: &Create, r: &Value) -> String {
 fn find_base(models: &[Value], made: &[String], r: &Value) -> String {
     let base = base_of(r);
     let source = [s(base, "path"), s(base, "id")].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
-    let ggufs: Vec<&Value> = models.iter().filter(|m| s(m, "format") != "mlx" && !s(m, "name").to_lowercase().contains("mmproj")).collect();
+    let ggufs: Vec<&Value> = models.iter().filter(|m| crate::pages::is_gguf(m) && !s(m, "name").to_lowercase().contains("mmproj")).collect();
     if source.to_lowercase().ends_with(".gguf") {
         if ggufs.iter().any(|m| s(m, "path") == source) {
             return source;
@@ -953,7 +953,7 @@ fn draft_step(app: &mut App, row: &Row, by: f64) {
 
 fn condensable(app: &App) -> Vec<Value> {
     let all = app.data.get("models").map_or(&[][..], |m| items_of(m, "models"));
-    all.iter().filter(|m| s(m, "format") != "mlx" && !s(m, "name").to_lowercase().contains("mmproj")).cloned().collect()
+    all.iter().filter(|m| crate::pages::is_gguf(m) && !s(m, "name").to_lowercase().contains("mmproj")).cloned().collect()
 }
 
 /// What a condensed copy is called before anybody names it.

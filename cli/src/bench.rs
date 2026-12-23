@@ -379,7 +379,7 @@ pub fn on_push(app: &mut App) {
 
 fn models_here(app: &App) -> Vec<Value> {
     let all = app.data.get("models").map_or(&[][..], |m| items_of(m, "models"));
-    all.iter().filter(|m| s(m, "format") != "mlx" && !s(m, "name").to_lowercase().contains("mmproj")).cloned().collect()
+    all.iter().filter(|m| crate::pages::is_gguf(m) && !s(m, "name").to_lowercase().contains("mmproj")).cloned().collect()
 }
 
 fn leaf(path: &str) -> &str {

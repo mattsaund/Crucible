@@ -75,7 +75,7 @@ const FORMAT_NAMES = { gguf: 'GGUF', mlx: 'MLX', safetensors: 'Safetensors', exl
 const formatName = (format) => FORMAT_NAMES[format || 'gguf'] || String(format).toUpperCase();
 const isGguf = (m) => (m.format || 'gguf') === 'gguf';
 /// Why nothing here runs that model, or nothing when something does.
-const cannotRun = (m) => (state.models && state.models.cannot && state.models.cannot[m.format || 'gguf']) || '';
+const cannotRun = (m) => (state.models && state.models.cannot && state.models.cannot[m.format || 'gguf']) || m.cannot || '';
 
 /// The model in the folder a seat names: by its name there, by its path, or
 /// by a bare file name the folder has in a subfolder, which is what the seat

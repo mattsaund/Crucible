@@ -185,10 +185,15 @@ that are Python, and takes a few gigabytes.
    those.
 5. **Install Transformers** with a folder of Safetensors in the models folder.
    Its experts can be chosen now, where they were gray before.
-6. **Delete** one while its model is loaded. The answer that is being written
+6. **Download for it.** Models, format Safetensors, `Qwen/Qwen3-0.6B`: FP8 and
+   GPTQ-Int8 stand beside BF16, and GPTQ-Int8 names the runtimes that read it,
+   which Transformers is not one of. Format EXL3, `turboderp/Qwen3-0.6B-exl3`:
+   one option for each size, and 4.0bpw goes to
+   `turboderp/Qwen3-0.6B-exl3-4.0bpw` in the models folder.
+7. **Delete** one while its model is loaded. The answer that is being written
    is finished first, the model goes back to llama.cpp, and the folder under
    `runtimes/runners` is gone.
-7. **An update.** `CRUCIBLE_RUNNERS_URL=file:///a/folder` reads releases from a
+8. **An update.** `CRUCIBLE_RUNNERS_URL=file:///a/folder` reads releases from a
    folder in place of GitHub and PyPI, laid out as `tests/test_runners.cpp`
    does it.
 

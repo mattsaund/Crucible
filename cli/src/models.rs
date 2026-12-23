@@ -9,6 +9,8 @@ use crate::form::{Did, Form, Row};
 use crate::list::{self, List};
 use crate::markdown;
 use crate::overlay::Item;
+use crate::pages::{format_name, model_cannot};
+use crate::settings::{self, Settings};
 use crate::state::{b, list as items_of, n, s, words};
 use crate::text::{self, bytes, clock, compact, count, fit, fit_middle, line_width, pad, pad_left};
 use crate::theme;
@@ -21,6 +23,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 const SORTS: [(&str, &str); 4] = [("best", "Best match"), ("downloads", "Most downloads"), ("likes", "Most likes"), ("updated", "Recently updated")];
+const FORMATS: [&str; 4] = ["gguf", "mlx", "safetensors", "exl3"];
 const TABS: [&str; 2] = ["Hugging Face", "On this machine"];
 const HUB: usize = 0;
 
@@ -119,6 +122,7 @@ pub fn show(app: &mut App, query: &str, repo: &str, file: &str) {
 
 pub fn entering(app: &mut App) {
     app.fetch("models");
+    app.fetch("market.formats");
     if page(app).is_some_and(|m| m.results.is_none()) {
         search(app);
     }
@@ -326,6 +330,16 @@ fn end_download(app: &mut App) {
     }
 }
 
+/// Enter, on a line of an opened model.
+fn chosen(app: &mut App, id: &str) {
+    if let Some(name) = id.strip_prefix("o:") {
+        take(app, name);
+    } else if id == "@runtimes" {
+        app.go(Screen::Settings(Box::new(Settings::open("runtimes"))));
+        settings::entering(app);
+    }
+}
+
 /// What Enter does to an option: fetch it, stop fetching it, or give it to
 /// an expert once it is here.
 fn take(app: &mut App, name: &str) {
@@ -354,6 +368,10 @@ fn local(app: &App) -> &[Value] {
 /// What a downloaded option is called in the models folder, which is what a
 /// seat is given.
 fn here_name(app: &App, option: &Value) -> String {
+    let folder = s(option, "folder");
+    if !folder.is_empty() {
+        return folder;
+    }
     let names = words(option, "names");
     let repo = s(option, "repo");
     let leaf = |file: &Value| s(file, "name").rsplit('/').next().unwrap_or_default().to_string();
@@ -364,7 +382,15 @@ fn here_name(app: &App, option: &Value) -> String {
 }
 
 fn give(app: &mut App, name: String) {
-    let mut items = vec![Item::new("Delegator", "@delegator").hint("Picks the expert")];
+    let here = local(app).iter().find(|m| s(m, "name") == name);
+    let format = here.map(|m| s(m, "format")).unwrap_or_default();
+    let why = here.map(|m| model_cannot(app, m)).unwrap_or_default();
+    if !why.is_empty() {
+        return app.fail(&why);
+    }
+    // The delegator runs in Crucible itself, or on MLX.
+    let routes = matches!(format.as_str(), "" | "gguf" | "mlx");
+    let mut items = if routes { vec![Item::new("Delegator", "@delegator").hint("Picks the expert")] } else { Vec::new() };
     items.extend(app.state.experts.iter().map(|e| Item::new(&e.name, &e.id).hint(e.model_name()).on(e.model == name)));
     app.pick("Give it to", items, move |app, item| {
         if item.value == "@delegator" {
@@ -384,14 +410,28 @@ fn give(app: &mut App, name: String) {
 
 // --- keys -------------------------------------------------------------------------
 
-fn set_format(app: &mut App) {
+/// What it still takes to run a format's models here. Nothing when something
+/// runs them.
+fn lacks(app: &App, format: &str) -> String {
+    let all = app.data.get("market.formats").map_or(&[][..], |f| items_of(f, "formats"));
+    all.iter().find(|f| s(f, "id") == format).map(|f| s(f, "lacks")).unwrap_or_default()
+}
+
+/// What the models are kept as: each format has runtimes of its own.
+fn pick_format(app: &mut App) {
     let Some(m) = page(app) else { return };
-    m.format = if m.format == "gguf" { "mlx" } else { "gguf" };
-    m.open.clear();
-    m.detail = None;
-    m.in_view = false;
-    m.results = None;
-    search(app);
+    let on = m.format;
+    let items = FORMATS.iter().map(|id| Item::new(&format_name(id), id).hint(&lacks(app, id)).on(*id == on)).collect();
+    app.pick("Format", items, |app, item| {
+        let Some(m) = page(app) else { return };
+        let Some(format) = FORMATS.into_iter().find(|id| *id == item.value && *id != m.format) else { return };
+        m.format = format;
+        m.open.clear();
+        m.detail = None;
+        m.in_view = false;
+        m.results = None;
+        search(app);
+    });
 }
 
 fn pick_sort(app: &mut App) {
@@ -416,7 +456,7 @@ pub fn key(app: &mut App, key: KeyEvent) {
             m.tab = (m.tab + 1) % TABS.len();
             return;
         }
-        KeyCode::Char('f') if ctrl => return set_format(app),
+        KeyCode::Char('f') if ctrl => return pick_format(app),
         KeyCode::Char('s') if ctrl => return pick_sort(app),
         KeyCode::Char('x') if ctrl => return end_download(app),
         _ => {}
@@ -481,9 +521,7 @@ pub fn key(app: &mut App, key: KeyEvent) {
         match m.form.key(&rows, key) {
             Did::Act => {
                 let id = rows[m.form.at].id.clone();
-                if let Some(name) = id.strip_prefix("o:") {
-                    take(app, name);
-                }
+                chosen(app, &id);
             }
             Did::Nothing => match key.code {
                 KeyCode::Esc | KeyCode::Left | KeyCode::Char('q' | 'h') => m.in_view = false,
@@ -518,7 +556,7 @@ pub fn key(app: &mut App, key: KeyEvent) {
         _ if ctrl => {}
         KeyCode::Esc | KeyCode::Char('q') => app.back(),
         KeyCode::Char('/') => m.typing = true,
-        KeyCode::Char('f') => set_format(app),
+        KeyCode::Char('f') => pick_format(app),
         KeyCode::Char('s') => pick_sort(app),
         KeyCode::Char('x') | KeyCode::Delete => end_download(app),
         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
@@ -578,9 +616,7 @@ pub fn click(app: &mut App, x: u16, y: u16) {
             m.in_view = true;
             m.typing = false;
             let id = rows[m.form.at].id.clone();
-            if let Some(name) = id.strip_prefix("o:") {
-                take(app, name);
-            }
+            chosen(app, &id);
         }
     }
 }
@@ -613,6 +649,7 @@ pub fn fit_word(fit: &str) -> (&'static str, Style) {
         "partial" => ("Partial offload", theme::lit()),
         "cpu" => ("CPU only", theme::lit()),
         "mac" => ("Mac only", theme::bad()),
+        "none" => ("Not here", theme::bad()),
         _ => ("Too large", theme::bad()),
     }
 }
@@ -696,7 +733,7 @@ fn detail_rows(app: &App) -> Vec<Row> {
     rows.push(Row::head("DOWNLOAD"));
     let options = m.options();
     if options.is_empty() {
-        rows.push(Row::note(&format!("Nothing to download as {}", m.format.to_uppercase())));
+        rows.push(Row::note(&format!("Nothing to download as {}", format_name(m.format))));
     }
     let names = options.iter().map(|o| text::width(&s(o, "name"))).max().unwrap_or(0).clamp(6, cols.saturating_sub(28).max(6));
     for o in options {
@@ -720,6 +757,22 @@ fn detail_rows(app: &App) -> Vec<Row> {
             let (share, said, _) = progress(d);
             rows.push(Row::bar(share, &format!("{}{said}", chrome::percent(share))));
         }
+    }
+    // A model can be downloaded before what runs it. Which of them need what,
+    // when it is not the same for all.
+    let mut needs: Vec<(String, Vec<String>)> = Vec::new();
+    for o in options.iter().filter(|o| !s(o, "lacks").is_empty()) {
+        let why = s(o, "lacks");
+        match needs.iter_mut().find(|(w, _)| *w == why) {
+            Some((_, whose)) => whose.push(s(o, "name")),
+            None => needs.push((why, vec![s(o, "name")])),
+        }
+    }
+    for (why, whose) in &needs {
+        rows.push(Row::note(&if whose.len() == options.len() { why.clone() } else { format!("{}: {why}", whose.join(", ")) }));
+    }
+    if options.iter().any(|o| b(o, "installable")) {
+        rows.push(Row::button("@runtimes", "Runtimes", ""));
     }
 
     rows.push(Row::head("README"));
@@ -764,7 +817,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         .map(|f| {
             let name = s(f, "name");
             let whose: Vec<&str> = app.state.experts.iter().filter(|e| e.model == name && e.provider.is_empty()).map(|e| e.name.as_str()).collect();
-            (name, n(f, "bytes"), s(f, "format").to_uppercase(), whose.join(", "))
+            (name, n(f, "bytes"), format_name(&s(f, "format")), whose.join(", "))
         })
         .collect();
     let folder = app.data.get("models").map(|x| s(x, "display")).unwrap_or_default();
@@ -777,11 +830,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut keys: Vec<chrome::Key> = if m.tab != HUB {
         if files.is_empty() { Vec::new() } else { vec![("enter", "give it to an expert")] }
     } else if m.typing {
-        vec![("down", "results"), ("ctrl+f", if m.format == "gguf" { "MLX" } else { "GGUF" }), ("ctrl+s", "sort")]
+        vec![("down", "results"), ("ctrl+f", "format"), ("ctrl+s", "sort")]
     } else if m.in_view {
         m.form.keys(&rows, &[("o", "open its page"), ("/", "search")])
     } else {
-        vec![("enter", "open"), ("/", "search"), ("f", if m.format == "gguf" { "MLX" } else { "GGUF" }), ("s", "sort")]
+        vec![("enter", "open"), ("/", "search"), ("f", "format"), ("s", "sort")]
     };
     if !m.typing || m.tab != HUB {
         keys.extend(ending);
@@ -802,14 +855,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             return chrome::empty(frame, body, if known { "Nothing here yet" } else { "Reading..." });
         }
         let whose = cols >= 76;
-        let names = cols.saturating_sub(chrome::EDGE + 1 + 6 + 11 + if whose { 24 } else { 0 });
+        let kinds = files.iter().map(|f| text::width(&f.2)).max().unwrap_or(0).max(4) + 2;
+        let names = cols.saturating_sub(chrome::EDGE + 1 + kinds + 11 + if whose { 24 } else { 0 });
         m.local.draw(frame.buffer_mut(), body, files.len(), 1, true, |i, here| {
             let (name, size, format, experts) = &files[i];
             let mut spans = vec![Span::styled(pad(&fit_middle(&text::one_line(name), names), names), chrome::name(here))];
             if whose {
                 spans.push(Span::styled(format!("  {}", pad(experts, 22)), theme::flame()));
             }
-            spans.push(Span::styled(pad_left(format, 6), theme::faint()));
+            spans.push(Span::styled(pad_left(format, kinds), theme::faint()));
             spans.push(Span::styled(pad_left(&bytes(*size), 11), theme::dim()));
             vec![spans]
         });
@@ -818,7 +872,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // What is searched for, how, and whether it is being asked.
     let mut line = vec![Span::raw(" ".repeat(chrome::EDGE)), Span::styled("/ ", if m.typing { theme::flame() } else { theme::faint() })];
-    let state = joined(&[if m.loading { "searching".into() } else { String::new() }, m.format.to_uppercase(), SORTS[m.sort].1.to_string()], "   ");
+    let state = joined(&[if m.loading { "searching".into() } else { String::new() }, format_name(m.format), SORTS[m.sort].1.to_string()], "   ");
     let from = line_width(&line);
     let room = cols.saturating_sub(from + state.len() + 3).max(8);
     let (_, caret) = m.query.caret(10_000);
@@ -1055,6 +1109,81 @@ fn tidy(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay::Overlay;
+    use crate::pretend;
+    use ratatui::crossterm::event::KeyModifiers;
+
+    /// The Models page in a window, as it is once everything is answered.
+    fn at_models() -> App {
+        let mut app = pretend::app();
+        crate::commands::run(&mut app, "models");
+        see(&mut app);
+        app
+    }
+
+    fn see(app: &mut App) {
+        pretend::settle(app);
+        let mut screen = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 40)).unwrap();
+        screen.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle(crate::engine::Msg::Term(ratatui::crossterm::event::Event::Key(KeyEvent::new(code, KeyModifiers::NONE))));
+        see(app);
+    }
+
+    fn menu(app: &App) -> Vec<(String, String)> {
+        let Some(Overlay::Picker(p)) = &app.overlay else { panic!("no menu is open") };
+        p.items.iter().map(|x| (x.label.clone(), x.hint.clone())).collect()
+    }
+
+    #[test]
+    fn a_format_is_chosen_from_the_ones_there_are_each_with_what_it_lacks() {
+        let mut app = at_models();
+        page(&mut app).unwrap().format = "gguf";
+        page(&mut app).unwrap().typing = false;
+        press(&mut app, KeyCode::Char('f'));
+        let row = |name: &str, hint: &str| (name.to_string(), hint.to_string());
+        assert_eq!(menu(&app), vec![row("GGUF", ""), row("MLX", "Apple silicon only"), row("Safetensors", "Needs a runtime"), row("EXL3", "Needs gcc or clang")]);
+        // The chosen one is searched for at once.
+        app.handle(crate::engine::Msg::Term(ratatui::crossterm::event::Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))));
+        app.handle(crate::engine::Msg::Term(ratatui::crossterm::event::Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))));
+        app.handle(crate::engine::Msg::Term(ratatui::crossterm::event::Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))));
+        assert_eq!(page(&mut app).unwrap().format, "safetensors");
+        let search = app.engine.asked.iter().find(|(_, method, _)| method == "market.search").unwrap();
+        assert_eq!(s(&search.2, "format"), "safetensors");
+    }
+
+    #[test]
+    fn a_model_that_lacks_its_runtime_says_so_and_leads_to_the_runtimes() {
+        let mut app = at_models();
+        page(&mut app).unwrap().typing = false;
+        press(&mut app, KeyCode::Enter);
+        let rows = detail_rows(&app);
+        // One of its three needs something, so it is said of that one.
+        assert!(rows.iter().any(|r| r.label.contains("AWQ: Needs vLLM, SGLang or LMDeploy")), "{:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());
+        assert!(rows.iter().any(|r| r.id == "@runtimes"));
+        chosen(&mut app, "@runtimes");
+        assert!(matches!(app.screen, Screen::Settings(_)));
+        assert!(app.engine.asked.iter().any(|(_, method, _)| method == "runners.list"), "{:?}", app.engine.asked);
+    }
+
+    #[test]
+    fn a_model_kept_as_a_folder_is_given_by_its_folder_and_only_where_something_runs_it() {
+        let mut app = at_models();
+        let folder = json!({"name": "AWQ", "repo": "someone/x-AWQ", "folder": "someone/x-AWQ", "names": ["model.safetensors"]});
+        assert_eq!(here_name(&app, &folder), "someone/x-AWQ");
+        let row = json!({"name": "someone/x-AWQ", "format": "safetensors", "bytes": 5});
+        app.data.insert("models".into(), json!({"models": [row], "cannot": {"safetensors": "Needs a runtime for Safetensors"}}));
+        give(&mut app, "someone/x-AWQ".into());
+        assert!(app.overlay.is_none());
+        assert_eq!(app.note.as_ref().unwrap().0, "Needs a runtime for Safetensors");
+        app.data.insert("models".into(), json!({"models": [row], "cannot": {}}));
+        give(&mut app, "someone/x-AWQ".into());
+        // Not to the delegator, which runs in Crucible itself.
+        assert!(!menu(&app).iter().any(|(name, _)| name == "Delegator"));
+        assert_eq!(menu(&app).len(), app.state.experts.len());
+    }
 
     #[test]
     fn a_card_is_read_without_its_pictures_and_its_html() {

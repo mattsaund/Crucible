@@ -803,16 +803,22 @@ bool remove(std::string_view id, std::string& error) {
 }
 
 void update_all(const Stop& stop) {
+    // Crucible asks for this at every start, and once a day is enough. A
+    // little less than a day, so that one opened every morning asks then.
+    constexpr std::int64_t   kGoodFor = std::int64_t{20} * 60 * 60;
     std::vector<std::string> here;
+    std::vector<std::string> ask;
     for (const Status& one : statuses()) {
         if (!one.installed.empty()) {
             here.emplace_back(one.runner->id);
+            if (one.latest.empty() || now_seconds() - one.checked_at > kGoodFor) {
+                ask.emplace_back(one.runner->id);
+            }
         }
     }
-    if (here.empty()) {
-        return;
+    if (!ask.empty()) {
+        check(ask, stop);
     }
-    check(here, stop);
     for (const std::string& id : here) {
         std::string ignored;
         if (const Runner* runner = find(id); !said_stop(stop) && runner != nullptr && status(*runner).update) {

@@ -15,7 +15,7 @@
 ///
 /// The quotes are escaped as well as the tags, because most callers of this
 /// interpolate into `value="..."` and one of them is showing names that came
-/// back from Huggingface. Escaping only `<` and `>` is correct for a text
+/// back from Hugging Face. Escaping only `<` and `>` is correct for a text
 /// node and wrong in an attribute, and the difference is a closing quote
 /// somebody else chose.
 const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };

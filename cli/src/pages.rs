@@ -196,16 +196,32 @@ pub fn cannot_run(app: &App, format: &str) -> String {
     app.data.get("models").and_then(|m| m.get("cannot")).map(|c| s(c, format)).unwrap_or_default()
 }
 
+/// The same for one model: not everything that runs its format reads weights
+/// rounded off as its are.
+pub fn model_cannot(app: &App, m: &Value) -> String {
+    let format = s(m, "format");
+    let why = cannot_run(app, if format.is_empty() { "gguf" } else { &format });
+    if why.is_empty() { s(m, "cannot") } else { why }
+}
+
 /// The runtimes here that run the models of a format, the usual one first.
 pub fn able(app: &App, format: &str) -> Vec<(String, String)> {
     let format = if format.is_empty() { "gguf" } else { format };
     known(app, "models", "runtimes").iter().filter(|r| words(r, "formats").iter().any(|f| f == format)).map(|r| (s(r, "id"), s(r, "name"))).collect()
 }
 
-/// The one that runs a format's models where an expert has none of its own.
-pub fn usual(app: &App, format: &str) -> Option<(String, String)> {
+/// The ones that run the model an expert has.
+pub fn able_for(app: &App, expert: &str) -> Vec<(String, String)> {
+    let Some(model) = model_of(app, expert) else { return Vec::new() };
+    let refused = words(model, "refused");
+    able(app, &s(model, "format")).into_iter().filter(|r| !refused.contains(&r.0)).collect()
+}
+
+/// The one that runs an expert's model where it has none of its own.
+pub fn usual_for(app: &App, expert: &str) -> Option<(String, String)> {
+    let format = format_of(app, expert).unwrap_or_else(|| "gguf".into());
     let chosen = conf(app, &format!("runtimes.{format}"));
-    let able = able(app, format);
+    let able = able_for(app, expert);
     able.iter().find(|r| r.0 == chosen).or(able.first()).cloned()
 }
 
@@ -254,16 +270,20 @@ fn general(app: &App) -> Vec<Row> {
 
 // --- Experts ------------------------------------------------------------------------
 
-/// The format of an expert's model, when that is a file in the folder.
-pub fn format_of(app: &App, id: &str) -> Option<String> {
+/// An expert's model, when that is a file in the folder.
+fn model_of<'a>(app: &'a App, id: &str) -> Option<&'a Value> {
     let seat = seat_of(app, id)?;
     let model = s(seat, "model");
     if !s(seat, "provider").is_empty() || model.is_empty() {
         return None;
     }
     let files = known(app, "models", "models");
-    let file = files.iter().find(|m| s(m, "name") == model || s(m, "path") == model).or_else(|| files.iter().find(|m| leaf(&s(m, "name")) == model))?;
-    Some(Some(s(file, "format")).filter(|f| !f.is_empty()).unwrap_or_else(|| "gguf".into()))
+    files.iter().find(|m| s(m, "name") == model || s(m, "path") == model).or_else(|| files.iter().find(|m| leaf(&s(m, "name")) == model))
+}
+
+/// The format of an expert's model.
+fn format_of(app: &App, id: &str) -> Option<String> {
+    model_of(app, id).map(|m| Some(s(m, "format")).filter(|f| !f.is_empty()).unwrap_or_else(|| "gguf".into()))
 }
 
 /// What a runtime is called, by its id.
@@ -299,7 +319,7 @@ fn expert_row(app: &App, e: &Expert) -> Row {
         row = row.tag(&runner_name(app, &own), theme::lit());
     }
     row = row.also('e', "edit", &format!("expert-edit:{}", e.id));
-    if !own.is_empty() || format_of(app, &e.id).is_some_and(|f| able(app, &f).len() > 1) {
+    if !own.is_empty() || able_for(app, &e.id).len() > 1 {
         row = row.also('r', "runtime", &format!("expert-runtime:{}", e.id));
     }
     row.also('x', "eject", &format!("expert-remove:{}", e.id))
@@ -1209,9 +1229,23 @@ mod tests {
         assert!(!offered(&app));
         app.data.insert("models".into(), json!({"models": models, "runtimes": [llama, small]}));
         assert!(offered(&app));
-        assert_eq!(usual(&app, "gguf").unwrap().1, "llama.cpp");
+        assert_eq!(usual_for(&app, "writing").unwrap().1, "llama.cpp");
         app.config["runtimes"] = json!({"gguf": "smallm"});
-        assert_eq!(usual(&app, "gguf").unwrap().1, "SmaLLM");
+        assert_eq!(usual_for(&app, "writing").unwrap().1, "SmaLLM");
+        // One that does not read the model is not among them, chosen or not.
+        app.data.insert("models".into(), json!({"models": [{"name": "someone/a.gguf", "format": "gguf", "refused": ["smallm"]}], "runtimes": [llama, small]}));
+        assert!(!offered(&app));
+        assert_eq!(usual_for(&app, "writing").unwrap().1, "llama.cpp");
+    }
+
+    #[test]
+    fn a_model_can_need_more_than_a_runtime_for_its_format() {
+        let mut app = app();
+        app.data.insert("models".into(), json!({"cannot": {"exl3": "Needs a runtime for EXL3"}}));
+        assert_eq!(model_cannot(&app, &json!({"name": "a", "format": "safetensors"})), "");
+        assert_eq!(model_cannot(&app, &json!({"name": "a", "format": "safetensors", "cannot": "Needs vLLM"})), "Needs vLLM");
+        assert_eq!(model_cannot(&app, &json!({"name": "a", "format": "exl3", "cannot": "Needs vLLM"})), "Needs a runtime for EXL3");
+        assert_eq!(model_cannot(&app, &json!({"name": "a.gguf"})), "");
     }
 
     #[test]

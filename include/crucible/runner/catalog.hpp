@@ -117,6 +117,8 @@ struct Runner {
     bool divides = false;
     /// It runs on a graphics card and on nothing else.
     bool card_only = false;
+    /// Whether it can use `card` on `machine`. Null for one that uses any.
+    bool (*uses)(const Machine& machine, const Card& card) = nullptr;
     /// Says a limit even for "until it stops", because its own is short.
     bool wants_limit = false;
     /// It refuses a request with a sampling setting OpenAI does not have:
@@ -129,7 +131,13 @@ struct Runner {
     /// it, and keeps what it made.
     bool slow_first = false;
 
+    /// The ways of rounding weights off it cannot read, as a config.json
+    /// calls them. It says so when it is asked to, or loads the model and
+    /// answers in nonsense, so it is not asked.
+    std::vector<std::string_view> refuses;
+
     bool reads_format(Format format) const;
+    bool takes(std::string_view method) const;   ///< see quant_method; every one takes none at all
 };
 
 /// llama.cpp's id: the one that is always here, and the only one that makes
@@ -145,6 +153,13 @@ const Runner* find(std::string_view id);
 /// Whether any of them reads `format`: a model nothing here can run is not
 /// listed among the models.
 bool any_reads(Format format);
+
+/// Those of `cards` that `runner` can use, in the same order.
+std::vector<Card> usable(const Runner& runner, std::vector<Card> cards, const Machine& machine = machine_here());
+
+/// Whether `runner` leaves the graphics card of `machine` alone, and runs a
+/// model on the processor. False where there is no card to speak of.
+bool passes_card_by(const Runner& runner, const Machine& machine = machine_here());
 
 /// uv, which installs the Python ones: fetched like a runtime, never listed.
 const Runner& uv();

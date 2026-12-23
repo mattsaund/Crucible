@@ -330,6 +330,64 @@ TEST(which_runtime_runs_what_is_chosen_through_the_api) {
     CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string());
 }
 
+TEST(a_model_says_which_runtimes_do_not_read_it_and_a_format_what_it_takes) {
+    const TempDir        temp;
+    const ScopedDataHome scoped(temp.path() / "data");
+    const ScopedSetting  nobody("CRUCIBLE_RUNNERS_URL", "file://" + (temp.path() / "nobody").generic_string());
+    RosterHost           host;
+    host.config_.models_dir = (temp.path() / "models").string();
+    std::string error;
+    Expert      seat;
+    seat.id = "writing", seat.name = "Writing", seat.blurb = "stories, letters, essays";
+    CHECK(host.config_.roster.add(std::move(seat), error));
+    for (const char* name : {"plain", "awq"}) {
+        const std::filesystem::path folder = temp.path() / "models" / name;
+        std::filesystem::create_directories(folder);
+        std::ofstream(folder / "config.json")
+            << (std::string(name) == "awq" ? R"({"quantization_config": {"quant_method": "awq", "bits": 4}})" : "{}");
+        std::ofstream(folder / "model.safetensors", std::ios::binary) << std::string("\x02\0\0\0\0\0\0\0{}", 10);
+    }
+    api::Surface surface(host);
+    const auto   call = [&surface](const char* method, json params) {
+        return ask(surface, json{{"id", 1}, {"method", method}, {"params", std::move(params)}}.dump());
+    };
+    const auto named = [](const json& list, const char* key, const std::string& name) {
+        for (const json& one : list) {
+            if (one[key] == name) {
+                return one;
+            }
+        }
+        return json{};
+    };
+
+    // What there is to search in, and what each takes that nothing runs yet.
+    json formats = call("market.formats", {})["result"]["formats"];
+    CHECK_EQ(formats.size(), std::size_t{4});
+    CHECK(named(formats, "id", "gguf") == json({{"id", "gguf"}, {"name", "GGUF"}, {"lacks", ""}, {"installable", false}}));
+    CHECK_EQ(named(formats, "id", "safetensors")["lacks"].get<std::string>(), std::string("Needs a runtime"));
+    CHECK(named(formats, "id", "safetensors")["installable"] == true);
+    CHECK(!named(formats, "id", "exl3")["lacks"].get<std::string>().empty());
+
+    // One runtime reads the plain one, and says it does not read the other,
+    // which takes another, by name.
+    bring_stand_in("5.27.1", false, "transformers");
+    CHECK(named(call("market.formats", {})["result"]["formats"], "id", "safetensors")["lacks"] == "");
+    const json here = call("models", {})["result"];
+    CHECK(!here["cannot"].contains("safetensors"));
+    CHECK(!named(here["models"], "name", "plain").contains("refused"));
+    CHECK(!named(here["models"], "name", "plain").contains("cannot"));
+    const json awq = named(here["models"], "name", "awq");
+    CHECK(awq["refused"] == json({"mistralrs", "transformers"}));
+    const std::string why = awq["cannot"].get<std::string>();
+    CHECK(why.rfind("Needs ", 0) == 0 || why == "Nothing here runs AWQ models");
+    host.config_.experts["writing"].path = (temp.path() / "models" / "awq").string();
+    json reply = call("expert.runtime", {{"id", "writing"}, {"runtime", "transformers"}});
+    CHECK(reply["ok"] == false);
+    CHECK_EQ(reply.value("error", std::string()), std::string("Transformers does not run AWQ models"));
+    host.config_.experts["writing"].path = (temp.path() / "models" / "plain").string();
+    CHECK(call("expert.runtime", {{"id", "writing"}, {"runtime", "transformers"}})["ok"] == true);
+}
+
 TEST(an_unknown_method_names_itself_in_the_refusal) {
     api::Surface surface = bare();
     const json   reply   = ask(surface, R"({"id":1,"method":"summon"})");

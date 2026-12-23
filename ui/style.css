@@ -1095,13 +1095,10 @@ button.tree-row.dir:hover { background: none; color: var(--faint); }
   border-radius: 6px; padding: .5rem .7rem;
 }
 .market-controls { margin: .7rem 0; }
-.market-controls .action { padding: .3rem .8rem; }
-/* The sort menu hangs below its button, at the column's right edge. */
+/* The format's menu and the sort's hang below their buttons, at the column's
+   left edge and its right. */
 .popmenu.below { top: calc(100% + .35rem); bottom: auto; left: auto; right: 0; min-width: 13rem; }
-.segmented { display: flex; }
-.segmented .action { border-radius: 0; }
-.segmented .action:first-child { border-radius: 5px 0 0 5px; }
-.segmented .action:last-child { border-radius: 0 5px 5px 0; margin-left: -1px; }
+.popmenu.below.start { left: 0; right: auto; }
 .market-results { overflow-y: auto; min-height: 0; flex: 1; margin: 0 -.4rem; }
 button.market-row {
   display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: .75rem; align-items: center;

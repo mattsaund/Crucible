@@ -2109,7 +2109,8 @@ const runner::Runner* Engine::runner_of(const ModelParams& params) const {
     const runner::Format format = runner::format_of(params.path);
     const Config         now    = config();
     const auto           chosen = now.runtimes.find(std::string(runner::format_id(format)));
-    return runner::choose(format, params.runtime, chosen != now.runtimes.end() ? chosen->second : std::string());
+    return runner::choose(format, params.runtime, chosen != now.runtimes.end() ? chosen->second : std::string(),
+                          runner::quant_method(params.path));
 }
 
 std::uint64_t Engine::runner_bytes(const runner::Runner& runner, const ModelParams& params) {
@@ -2143,7 +2144,7 @@ runner::Placement Engine::runner_place(const runner::Runner& runner, const Model
             first.push_back(slot(index));
         }
     }
-    std::vector<runner::Card> cards = runner::cards_here(first);
+    std::vector<runner::Card> cards = runner::usable(runner, runner::cards_here(first));
     if (gpu.mode == "single" && cards.size() > 1 && !first.front().empty()) {
         cards.resize(1);
     }
@@ -2169,7 +2170,9 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
             crowded = true;
             return nullptr;
         }
-        if (const std::string why = runner::unavailable(runner); !why.empty()) {
+        std::string why = runner::unavailable(runner);
+        why             = why.empty() ? runner::refusal(runner, runner::quant_method(params.path)) : why;
+        if (!why.empty()) {
             error = why;
             return nullptr;
         }

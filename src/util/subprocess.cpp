@@ -1053,7 +1053,7 @@ bool names_a_secret(std::string_view name) {
     std::transform(upper.begin(), upper.end(), upper.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     if (upper.rfind("TOKENIZERS_", 0) == 0) {
-        return false;   // Huggingface's settings for its tokenizers
+        return false;   // Hugging Face's settings for its tokenizers
     }
     for (const char* mark : {"API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
                              "CREDENTIAL"}) {

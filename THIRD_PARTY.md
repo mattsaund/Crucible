@@ -82,7 +82,7 @@ the AppImage refuses to build without it.
 ## What it talks to the network with
 
 Every request Crucible makes -- the version check, a web search, a download
-from Huggingface or of a runtime, a prompt sent to a provider -- is made by
+from Hugging Face or of a runtime, a prompt sent to a provider -- is made by
 running `curl`, the one already on the machine. It is not distributed with
 Crucible and nothing of it is linked in. On Windows 10 and later and on macOS
 it ships with the system; on Linux the installer checks for it.
@@ -294,7 +294,7 @@ What it asks for directly:
 | [transformers](https://github.com/huggingface/transformers) | Apache-2.0 | loads the base model and its tokenizer |
 | [peft](https://github.com/huggingface/peft) | Apache-2.0 | LoRA and QLoRA adapters |
 | [accelerate](https://github.com/huggingface/accelerate) | Apache-2.0 | places the model on the device |
-| [datasets](https://github.com/huggingface/datasets) | Apache-2.0 | reads a Huggingface dataset |
+| [datasets](https://github.com/huggingface/datasets) | Apache-2.0 | reads a Hugging Face dataset |
 | [bitsandbytes](https://github.com/bitsandbytes-foundation/bitsandbytes) | MIT | the four-bit quantization QLoRA is |
 | [safetensors](https://github.com/huggingface/safetensors) | Apache-2.0 | the weight format the result is saved in |
 | [sentencepiece](https://github.com/google/sentencepiece) | Apache-2.0 | tokenizers that need it |

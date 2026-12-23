@@ -105,7 +105,7 @@ std::vector<std::string> surroundings(const Runner& runner, const fs::path& home
                                  "DO_NOT_TRACK=1",     "HF_HUB_DISABLE_TELEMETRY=1", "NO_COLOR=1"};
     if (runner.source == Source::Trainer) {
         // A local folder, never a download: a name that looked like a
-        // Huggingface repository would otherwise be fetched.
+        // Hugging Face repository would otherwise be fetched.
         env.push_back("HF_HOME=" + (lab::pyenv::root() / "huggingface").string());
         return env;
     }
@@ -193,7 +193,7 @@ int free_port() {
     return port;
 }
 
-std::string telling_line(const std::deque<std::string>& lines) {
+std::string telling_line(const std::deque<std::string>& lines, bool sure) {
     std::string found;
     int         best = 0;
     for (const std::string& printed : lines) {
@@ -201,9 +201,10 @@ std::string telling_line(const std::deque<std::string>& lines) {
         const std::string low   = lowered(line);
         const auto        holds = [&low](const char* what) { return low.find(what) != std::string::npos; };
         int               rank  = 0;
-        if (holds("out of memory") || holds("outofmemory")) {
-            rank = 4;
-        } else if (holds("see root cause above") || holds("see stack trace") || holds("process is not alive")) {
+        if (holds("out of memory") || holds("outofmemory") || holds(" [type=")) {
+            rank = 4;   // the last is what a setting was refused for
+        } else if (holds("see root cause above") || holds("see stack trace") || holds("process is not alive")
+                   || holds("validation error for ")) {
             rank = 1;   // points at another line, which says more
         } else if (holds("error: ") || holds("exception: ") || holds("error loading") || holds("unsupported")
                    || holds("not supported") || holds("unknown model")) {
@@ -217,9 +218,20 @@ std::string telling_line(const std::deque<std::string>& lines) {
         if (low.rfind("  ", 0) == 0 && rank < 4) {
             rank = rank == 3 ? 1 : 0;
         }
-        if (rank > 0 && rank >= best) {
+        if (rank > (sure ? 2 : 0) && rank >= best) {
             best  = rank;
             found = line;
+        }
+    }
+    // "(APIServer pid=42)   Value error, why [type=value_error, input_value=...]"
+    // is "why".
+    if (const std::size_t end = found.find(" [type="); end != std::string::npos) {
+        found.resize(end);
+        for (const char* mark : {" pid=", "alue error, "}) {
+            if (const std::size_t at = found.find(mark); at != std::string::npos) {
+                const std::size_t from = mark[0] == ' ' ? found.find(')', at) : at + std::string_view(mark).size() - 1;
+                found = from == std::string::npos ? found : found.substr(from + 1);
+            }
         }
     }
     // "(EngineCore pid=42) ERROR 12-23 04:51:57 [core.py:842] ValueError: why"
@@ -284,13 +296,13 @@ std::string unavailable(const Runner& runner) {
     return needs.empty() ? needs : std::string(runner.name) + " does not run here now. " + needs;
 }
 
-const Runner* choose(Format format, std::string_view own, std::string_view standing) {
+const Runner* choose(Format format, std::string_view own, std::string_view standing, std::string_view method) {
     // One that was chosen and has been deleted since leaves its models to the
     // next choice, and has them back when it is installed again.
     const Runner* named = nullptr;
     for (const std::string_view id : {own, standing}) {
         if (const Runner* one = id.empty() ? nullptr : find(id); one != nullptr && one->reads_format(format)) {
-            if (unavailable(*one).empty()) {
+            if (one->takes(method) && unavailable(*one).empty()) {
                 return one;
             }
             named = named == nullptr ? one : named;
@@ -302,16 +314,56 @@ const Runner* choose(Format format, std::string_view own, std::string_view stand
         if (!one.reads_format(format)) {
             continue;
         }
+        reads = reads == nullptr ? &one : reads;
+        if (!one.takes(method)) {
+            continue;
+        }
         // Its own format is what MLX is there for, installed yet or not.
         if (unavailable(one).empty() || (one.source == Source::Trainer && format == Format::Mlx)) {
             return &one;
         }
-        reads = reads == nullptr ? &one : reads;
         if (could == nullptr && one.needs(machine_here()).empty()) {
             could = &one;
         }
     }
-    return named != nullptr ? named : could != nullptr ? could : reads;
+    // The one that was asked for says why it is not to be, unless another is
+    // what the model takes.
+    return named != nullptr && named->takes(method) ? named : could != nullptr ? could : named != nullptr ? named : reads;
+}
+
+std::string refusal(const Runner& runner, std::string_view method) {
+    return runner.takes(method) ? std::string() : std::string(runner.name) + " does not run " + quant_name(method) + " models";
+}
+
+std::string lacking(Format format, std::string_view method) {
+    std::vector<std::string_view> would;
+    bool                          any = true;   // whether every one of them would do
+    for (const Runner& one : catalog()) {
+        if (!one.reads_format(format)) {
+            continue;
+        }
+        const bool takes = one.takes(method);
+        if (takes && unavailable(one).empty()) {
+            return {};
+        }
+        if (one.needs(machine_here()).empty()) {
+            any = any && takes;
+            if (takes) {
+                would.push_back(one.name);
+            }
+        }
+    }
+    if (would.empty()) {
+        return "Nothing here runs " + (method.empty() ? std::string(format_name(format)) : quant_name(method)) + " models";
+    }
+    if (any) {
+        return "Needs a runtime";
+    }
+    std::string said = "Needs ";
+    for (std::size_t i = 0; i < would.size(); ++i) {
+        said += (i == 0 ? "" : i + 1 == would.size() ? " or " : ", ") + std::string(would[i]);
+    }
+    return said;
 }
 
 Server::Server() = default;
@@ -357,11 +409,11 @@ const Runner* Server::runner() const { return running() ? ask_.runner : nullptr;
 
 std::string Server::base_url() const { return "http://127.0.0.1:" + std::to_string(port_) + "/v1"; }
 
-std::string Server::last_words() const {
+std::string Server::last_words(bool sure) const {
     // They may still be on their way through the pipe.
     wait_a_moment([this] { return drained_.load(); });
     const std::lock_guard<std::mutex> lock(tail_mutex_);
-    return detail::telling_line(tail_);
+    return detail::telling_line(tail_, sure);
 }
 
 std::optional<std::string> Server::ended() const {
@@ -549,7 +601,10 @@ bool Server::start(const Ask& ask, const Installed& version, const std::function
         return failed(ended_early());
     }
     if (!said.ok()) {
-        return failed(std::string(runner.name) + " loaded " + what + " and would not answer: " + said.reason());
+        // "HTTP 500" says nothing. What it printed over it does.
+        const std::string why = said.status >= 500 ? last_words(/*sure=*/true) : std::string();
+        return failed(std::string(runner.name) + " loaded " + what + " and would not answer: "
+                      + (why.empty() ? said.reason() : why));
     }
     {
         const std::lock_guard<std::mutex> lock(tail_mutex_);

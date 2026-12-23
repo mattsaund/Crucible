@@ -130,10 +130,11 @@ pub fn answer(method: &str, params: &Value) -> Result<Value, String> {
         "preview.candidates" => json!({"pages": ["index.html", "潮汐.html"]}),
         "app.name" => json!({"name": "潮汐", "can": true}),
         "app.package" => json!({"file": "/nowhere/潮汐", "launch": "/nowhere/潮汐"}),
+        "market.formats" => json!({"formats": [{"id": "gguf", "name": "GGUF", "lacks": "", "installable": false}, {"id": "mlx", "name": "MLX", "lacks": "Apple silicon only", "installable": false}, {"id": "safetensors", "name": "Safetensors", "lacks": "Needs a runtime", "installable": true}, {"id": "exl3", "name": "EXL3", "lacks": "Needs gcc or clang", "installable": false}]}),
         "market.search" => json!({"listings": [listing("someone/潮汐-7B-GGUF"), listing("someone/else-with-a-very-long-name-indeed-and-then-some-GGUF")], "next": "more"}),
         "market.model" => {
             let mut detail = listing(&s(params, "id"));
-            detail["options"] = json!([{"name": "Q4_K_M", "repo": params["id"], "bytes": 4_000_000_000u64, "files": 1, "fit": "gpu", "recommended": true, "names": ["x-Q4_K_M.gguf"]}, {"name": "Q8_0", "repo": params["id"], "bytes": 8_000_000_000u64, "files": 2, "fit": "no", "here": true}]);
+            detail["options"] = json!([{"name": "Q4_K_M", "repo": params["id"], "bytes": 4_000_000_000u64, "files": 1, "fit": "gpu", "recommended": true, "names": ["x-Q4_K_M.gguf"]}, {"name": "Q8_0", "repo": params["id"], "bytes": 8_000_000_000u64, "files": 2, "fit": "no", "here": true}, {"name": "AWQ", "repo": params["id"], "bytes": 4_000_000_000u64, "files": 9, "fit": "gpu", "folder": "someone/AWQ", "lacks": "Needs vLLM, SGLang or LMDeploy", "installable": true}]);
             detail["machine"] = json!({"vram": 8_000_000_000u64, "ram": 1, "gpus": 1});
             detail
         }

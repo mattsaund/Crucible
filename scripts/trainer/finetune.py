@@ -128,14 +128,14 @@ def base_reference(recipe: dict) -> str:
     if ref.lower().endswith(".gguf"):
         fail(
             "the base model is a GGUF, which cannot be fine-tuned",
-            "GGUF is a quantized inference format. Pick the model's Huggingface "
+            "GGUF is a quantized inference format. Pick the model's Hugging Face "
             "repository as the base instead -- the GGUF you have was made from it.",
         )
     if base.get("source") == "local":
         directory = Path(ref)
         if not (directory / "config.json").exists():
             fail(
-                f"{ref} is not a Huggingface model directory",
+                f"{ref} is not a Hugging Face model directory",
                 "It needs the config.json and safetensors the model was published with.",
             )
     return ref
@@ -216,7 +216,7 @@ def read_records(recipe: dict, tokenizer) -> list[tuple[str, list[list[int]]]]:
     """Every record in every data asset of the recipe, as (text, answer spans).
 
     Three shapes are accepted because three shapes are what people have: a
-    Huggingface dataset, a folder of text, and JSONL of either {"text": ...}
+    Hugging Face dataset, a folder of text, and JSONL of either {"text": ...}
     or {"messages": [...]}.
     """
     records: list[tuple[str, list[list[int]]]] = []
@@ -1026,7 +1026,7 @@ def to_gguf(merged: Path, out: Path, recipe: dict, args) -> Path | None:
     if not args.convert_script or not Path(args.convert_script).exists():
         emit(
             "note",
-            text="no llama.cpp converter here, so the result is a Huggingface "
+            text="no llama.cpp converter here, so the result is a Hugging Face "
                  "model directory rather than a GGUF",
         )
         return None
