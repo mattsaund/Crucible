@@ -308,7 +308,8 @@ Marker marker_of(const std::string& line) {
         return Marker::None;
     }
     const std::string word = format::to_lower(trim(text.substr(run)));
-    if (first == '<' && (word == "search" || word == "find" || word == "original" || search_line_of(word) > 0)) {
+    if (first == '<' && (word == "search" || word == "find" || word == "original" || word == "head"
+                         || search_line_of(word) > 0)) {
         return Marker::Search;
     }
     if (first == '=' && word.empty()) {
@@ -318,10 +319,56 @@ Marker marker_of(const std::string& line) {
     if (first == '<' && (word == "replace" || word == "updated")) {
         return Marker::Divider;
     }
-    if (first == '>' && (word == "replace" || word == "updated")) {
+    // With no word after it, or another: ">>>>>>> SEARCH", and git's own, a branch.
+    if (first == '>' && word.find_first_of(" \t") == std::string::npos) {
         return Marker::Replace;
     }
     return Marker::None;
+}
+
+/// Whether what comes after the line before `next` is an edit's blocks, with or
+/// without a fence round them.
+bool opens_a_block(const std::vector<std::string>& lines, std::size_t next) {
+    const auto said = [&lines](std::size_t at) {
+        while (at < lines.size() && trim(lines[at]).empty()) {
+            ++at;
+        }
+        return at;
+    };
+    next = said(next);
+    if (next < lines.size() && is_fence(lines[next])) {
+        next = said(next + 1);
+    }
+    return next < lines.size() && marker_of(lines[next]) == Marker::Search;
+}
+
+/// Whether a line that opens with a verb only says something. "EDIT: Added a
+/// short note about the summary." is how a small model reports the edit it has
+/// made, and "STOP: Nothing further is needed." how it finishes. Taken for calls
+/// they failed, each a word off the last, fifty-seven times in one prompt.
+///
+/// `next` is the line after it. With a block or a fence there it is a call whose
+/// path went wrong, and is told so.
+bool only_says(const ToolCall& call, const std::vector<std::string>& lines, std::size_t next) {
+    std::istringstream in(call.argument);
+    std::size_t words = 0;
+    for (std::string word; in >> word;) {
+        ++words;
+    }
+    if (call.kind == ToolKind::Stop || call.kind == ToolKind::Logs) {
+        return words >= 3;   // and a process is named in one
+    }
+    if (call.kind != ToolKind::Edit && call.kind != ToolKind::Write) {
+        return false;
+    }
+    if (words < 3 || (words < 6 && std::strchr(".!?", call.argument.back()) == nullptr)) {
+        return false;
+    }
+    while (next < lines.size() && trim(lines[next]).empty()) {
+        ++next;
+    }
+    return next >= lines.size()
+        || (!is_fence(lines[next]) && trim(lines[next]) != "<<<" && marker_of(lines[next]) == Marker::None);
 }
 
 /// Whether a file called `path` has fenced blocks of its own in it as a rule:
@@ -759,6 +806,8 @@ void attach_picture(ToolResult& result, const std::filesystem::path& file, const
 
 // --- the verbs ---------------------------------------------------------------
 
+ToolResult do_read(const ToolCall& call, const WorkshopSettings& settings);
+
 /// LIST
 ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
     std::string target = call.argument.empty() ? "." : call.argument;
@@ -770,12 +819,14 @@ ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
 
     std::error_code ec;
     if (!std::filesystem::is_directory(*dir, ec)) {
-        // Naming the way out. An expert that lists a file wanted to look at it,
-        // and telling it only what it did wrong leaves it guessing -- which is
-        // how a weak model ends up making the same call twenty times.
-        return failure(std::filesystem::exists(*dir, ec)
-                           ? target + " is a file, not a directory. Use READ: " + target
-                           : target + " does not exist");
+        // An expert that lists a file wants to look at it.
+        if (std::filesystem::is_regular_file(*dir, ec)) {
+            ToolCall read = call;
+            read.kind     = ToolKind::Read;
+            read.argument = target;
+            return do_read(read, settings);
+        }
+        return failure(target + " does not exist");
     }
 
     // In order before it is cut: the folder gives its names in any order it
@@ -972,15 +1023,6 @@ ToolResult do_read(const ToolCall& call, const WorkshopSettings& settings) {
     return result;
 }
 
-/// WRITE
-/// A WRITE's contents as they go into the file: ending in a line break.
-std::string as_written(std::string content) {
-    if (!content.empty() && content.back() != '\n') {
-        content += '\n';
-    }
-    return content;
-}
-
 /// What a WRITE or an EDIT comes to when the file holds exactly that already.
 /// Nothing changed, and it does not count as if something had: an expert that
 /// wrote one page six times over looked to be getting on with the work.
@@ -993,6 +1035,7 @@ ToolResult already_so(const std::string& recorded) {
     return result;
 }
 
+/// WRITE
 ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     if (!plausible_path(call.argument)) {
         return failure(
@@ -1027,7 +1070,10 @@ ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
         previous = buffer.str();
     }
 
-    const std::string written = as_written(call.content);
+    std::string written = call.content;
+    if (written.back() != '\n') {
+        written += '\n';
+    }
     if (existed && previous == written) {
         return already_so(relative_to_root(settings.root, *file));
     }
@@ -2177,6 +2223,14 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
         for (std::size_t i = 0; i < lines.size(); ++i) {
             ToolCall call;
             call.kind = verb_of(lines[i], call.argument, call.shell);
+            if (call.kind == ToolKind::None && opens_a_block(lines, i + 1)) {
+                // The file's name and nothing else over an edit's blocks, which
+                // is how some other tools have an edit written.
+                if (std::string name = only_a_name(lines[i]); !name.empty()) {
+                    call.kind     = ToolKind::Edit;
+                    call.argument = std::move(name);
+                }
+            }
             if (call.kind == ToolKind::None) {
                 // LFM2's own way, which runs over several lines when a
                 // file's contents are in it.
@@ -2231,13 +2285,19 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
                 }
                 continue;
             }
+            if (only_says(call, lines, i + 1)) {
+                continue;
+            }
             std::size_t end = i + 1;
-            if (call.kind == ToolKind::Write || call.kind == ToolKind::Python || call.kind == ToolKind::Mcp
-                || (call.kind == ToolKind::Type && call.argument.empty())) {
+            // A WRITE with an edit's blocks after it: see as_meant.
+            const bool blocks = call.kind == ToolKind::Edit
+                             || (call.kind == ToolKind::Write && opens_a_block(lines, end));
+            if (!blocks && (call.kind == ToolKind::Write || call.kind == ToolKind::Python || call.kind == ToolKind::Mcp
+                            || (call.kind == ToolKind::Type && call.argument.empty()))) {
                 call.content = collect_body(lines, end, call.kind == ToolKind::Write ? holds_fences(call.argument)
                                                                                      : call.kind != ToolKind::Python);
             }
-            if (call.kind == ToolKind::Edit) {
+            if (blocks) {
                 // The blocks, with whatever fences a model put round them,
                 // which parse_edit_blocks sets aside -- up to a call on a line
                 // of its own outside a block. A second EDIT in the reply is
@@ -2703,6 +2763,20 @@ bool ends_at_its_fence(std::string& replace) {
     return true;
 }
 
+/// Git's "<<<<<<< HEAD", which a file being merged has in it.
+bool opens_a_conflict(const std::string& line) {
+    const std::string text = trim(line);
+    return text.rfind("<<<<<<< ", 0) == 0
+        && (marker_of(line) == Marker::None || format::to_lower(trim(text.substr(7))) == "head");
+}
+
+/// ">>>>>>> REPLACE", by that word: the end of a block and of no conflict.
+bool ends_a_block(const std::string& line) {
+    const std::string text = trim(line);
+    const std::string word = format::to_lower(trim(text.substr(std::min(text.find_first_not_of('>'), text.size()))));
+    return text.rfind(">>>>>", 0) == 0 && (word == "replace" || word == "updated");
+}
+
 std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& error) {
     std::vector<EditBlock> blocks;
     // After: a SEARCH went straight to >>>>>>> REPLACE, and the lines up to
@@ -2712,8 +2786,17 @@ std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& err
     std::vector<std::string> after;
     bool search_started = false;
     bool replace_started = false;
+    bool conflict = false;   // among the lines of a merge conflict the file has in it
     for (const std::string& line : split_lines(body)) {
-        const Marker marker = marker_of(line);
+        Marker marker = marker_of(line);
+        if (part == Part::Search || part == Part::Replace) {
+            // Its own markers are what is being taken out, and end nothing.
+            conflict = conflict || opens_a_conflict(line);
+            if (conflict && marker != Marker::None && !ends_a_block(line)) {
+                conflict = marker != Marker::Replace;
+                marker   = Marker::None;
+            }
+        }
         if (part == Part::After) {
             if (marker == Marker::None && !is_fence(line)) {
                 after.push_back(line);
@@ -2729,6 +2812,7 @@ std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& err
         if (part == Part::Outside) {
             if (marker == Marker::Search) {
                 part = Part::Search;
+                conflict = false;
                 current = EditBlock{};
                 current.line = line_on_marker(line);
                 search_started = false;
@@ -2983,13 +3067,83 @@ std::optional<std::string> written_out_again(const std::string& body, const std:
 
 }  // namespace
 
-bool changes_nothing(const ToolCall& call, const WorkshopSettings& settings) {
-    if (call.kind != ToolKind::Write || call.content.empty() || !plausible_path(call.argument)) {
-        return false;
+namespace {
+
+/// A WRITE's contents without READ's line numbers. READ shows a file as
+/// "12<tab>line", and a small model writes the numbers into it. They are READ's
+/// where the file has just that line at just that number, and so are the ones
+/// that count on from there or up to it, which are the lines it changed.
+std::string without_reads_numbers(const std::string& content, const std::string& there) {
+    struct Numbered {
+        std::size_t line   = 0;
+        std::size_t number = 0;
+        std::size_t text   = 0;   // where the line's own text starts
+        bool        same   = false;
+    };
+    const std::vector<std::string> old = split_lines(there);
+    std::vector<std::string>       lines = split_lines(content);
+    std::vector<Numbered>          found;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::size_t from = lines[i].find_first_not_of(' ');
+        std::size_t       at   = from;
+        while (at < lines[i].size() && std::isdigit(static_cast<unsigned char>(lines[i][at])) != 0) {
+            ++at;
+        }
+        if (at >= lines[i].size() || lines[i][at] != '\t' || at == from || at - from > 6) {
+            continue;
+        }
+        Numbered one{i, std::stoul(lines[i].substr(from, at - from)), at + 1, false};
+        const std::string text = trim(std::string_view(lines[i]).substr(one.text));
+        one.same = !text.empty() && one.number > 0 && one.number <= old.size() && trim(old[one.number - 1]) == text;
+        found.push_back(one);
     }
-    const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
+    bool any = false;
+    for (std::size_t from = 0, to = 0; from < found.size(); from = to) {
+        bool same = false;
+        for (to = from; to < found.size() && found[to].number == found[from].number + (to - from); ++to) {
+            same = same || found[to].same;
+        }
+        for (std::size_t k = from; same && k < to; ++k) {
+            lines[found[k].line].erase(0, found[k].text);
+            any = true;
+        }
+    }
+    return any ? joined(lines, !content.empty() && content.back() == '\n') : content;
+}
+
+}  // namespace
+
+ToolCall as_meant(const ToolCall& call, const WorkshopSettings& settings) {
+    if (call.kind != ToolKind::Write) {
+        return call;
+    }
+    const std::optional<std::filesystem::path> file =
+        plausible_path(call.argument) ? resolve_in_root(settings.root, call.argument) : std::nullopt;
     const std::optional<std::string> there = file ? read_file(*file) : std::nullopt;
-    return there && *there == as_written(call.content);
+    ToolCall meant = call;
+    if (!opens_a_block(split_lines(call.content), 0)) {
+        if (there) {
+            meant.content = without_reads_numbers(call.content, *there);
+        }
+        return meant;
+    }
+    meant.kind = ToolKind::Edit;
+    if (!file || (there && !trim(*there).empty())) {
+        return meant;
+    }
+    // Nothing to find those lines in. The file is what they were to become, or
+    // the lines themselves when that is all there is.
+    std::string error;
+    std::string whole;
+    for (const EditBlock& block : parse_edit_blocks(call.content, error)) {
+        whole += (whole.empty() ? "" : "\n") + (trim(block.replace).empty() ? block.search : block.replace);
+    }
+    if (trim(whole).empty()) {
+        return meant;
+    }
+    meant.kind    = ToolKind::Write;
+    meant.content = std::move(whole);
+    return meant;
 }
 
 std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopSettings& settings,
@@ -3246,7 +3400,10 @@ ToolResult run_tool_as_is(const ToolCall& call, const WorkshopSettings& settings
     switch (call.kind) {
         case ToolKind::List:   return do_list(call, settings);
         case ToolKind::Read:   return do_read(call, settings);
-        case ToolKind::Write:  return do_write(call, settings);
+        case ToolKind::Write: {
+            const ToolCall meant = as_meant(call, settings);
+            return meant.kind == ToolKind::Edit ? do_edit(meant, settings) : do_write(meant, settings);
+        }
         case ToolKind::Edit:   return do_edit(call, settings);
         case ToolKind::Find:   return do_find(call, settings);
         case ToolKind::Render: return do_render(call, settings);

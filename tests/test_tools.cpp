@@ -100,7 +100,6 @@ TEST(a_file_written_as_it_already_is_was_not_changed) {
     call.kind     = tools::ToolKind::Write;
     call.argument = "a.txt";
     call.content  = "one\ntwo";
-    CHECK(tools::changes_nothing(call, settings));
     tools::ToolResult result = tools::run_tool(call, settings, {}, {});
     CHECK(result.ok);
     CHECK(result.changed.empty());
@@ -118,11 +117,149 @@ TEST(a_file_written_as_it_already_is_was_not_changed) {
     // One letter off is a change, and so is a file that was not there.
     call.kind    = tools::ToolKind::Write;
     call.content = "one\nTwo";
-    CHECK(!tools::changes_nothing(call, settings));
     CHECK_EQ(tools::run_tool(call, settings, {}, {}).changed.size(), std::size_t{1});
     call.argument = "b.txt";
-    CHECK(!tools::changes_nothing(call, settings));
     CHECK_EQ(tools::run_tool(call, settings, {}, {}).changed.size(), std::size_t{1});
+}
+
+TEST(a_write_that_holds_an_edits_blocks_is_an_edit) {
+    const TempDir dir;
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    const auto put = [&dir](const char* name, const char* text) { std::ofstream(dir.path() / name) << text; };
+    const auto holds = [&dir](const char* name) {
+        std::ifstream in(dir.path() / name);
+        std::ostringstream text;
+        text << in.rdbuf();
+        return text.str();
+    };
+    const auto run = [&settings](const std::string& reply) {
+        const std::optional<tools::ToolCall> call = tools::parse_tool_call(reply, "");
+        return call ? tools::run_tool(*call, settings, {}, {}) : tools::ToolResult{};
+    };
+
+    // As the smaller LFM2 writes one in seven of its files. Each used to go in
+    // whole, markers and all.
+    put("style.css", "body {}\nh1 { color: #333; }\n");
+    tools::ToolResult result = run("WRITE: style.css  \n<<<<<<< SEARCH  \nh1 { color: #333; }  \n=======\n"
+                                   "h1 { color: blue; }\n>>>>>>> REPLACE\n");
+    CHECK(result.ok);
+    CHECK_EQ(result.summary.substr(0, 16), std::string("edited style.css"));
+    CHECK_EQ(holds("style.css"), std::string("body {}\nh1 { color: blue; }\n"));
+    // In a fence, with the last marker as the divider, and with git's own.
+    CHECK(run("WRITE: style.css\n```css\n<<<<<<< SEARCH\nbody {}\nh1 { color: blue; }\n>>>>>>> REPLACE\n"
+              "body {}\nh1 { color: navy; }\n```\n").ok);
+    CHECK_EQ(holds("style.css"), std::string("body {}\nh1 { color: navy; }\n"));
+    CHECK(run("WRITE: style.css\n<<<<<<< HEAD\nh1 { color: navy; }\n=======\nh1 { color: red; }\n>>>>>>>\n").ok);
+    CHECK_EQ(holds("style.css"), std::string("body {}\nh1 { color: red; }\n"));
+    // Lines that are not in it change nothing, and it is said.
+    result = run("WRITE: style.css\n<<<<<<< SEARCH\nh2 {}\n=======\nh2 { color: red; }\n>>>>>>> REPLACE\n");
+    CHECK(!result.ok);
+    CHECK(result.output.find("not in the file") != std::string::npos);
+    CHECK_EQ(holds("style.css"), std::string("body {}\nh1 { color: red; }\n"));
+
+    // With no such file, or an empty one, it is what the lines were to become,
+    // or the lines when that is all there is.
+    CHECK(run("WRITE: poem.txt\n<<<<<<< SEARCH\nLeaves fall.\n=======\nLeaves fall slowly.\n>>>>>>> REPLACE\n").ok);
+    CHECK_EQ(holds("poem.txt"), std::string("Leaves fall slowly.\n"));
+    put("note.txt", "\n");
+    CHECK(run("WRITE: note.txt\n<<<<<<< SEARCH\nIt says hi.\n>>>>>>> REPLACE\n").ok);
+    CHECK_EQ(holds("note.txt"), std::string("It says hi.\n"));
+
+    // A model that calls tools in its own format does it as well.
+    std::string why;
+    const std::optional<tools::ToolCall> native = tools::call_from_native(
+        "write_file", R"({"path": "style.css", "content": "<<<<<<< SEARCH\nbody {}\n=======\nbody { margin: 0; }\n>>>>>>> REPLACE"})", why);
+    CHECK(native.has_value() && tools::run_tool(*native, settings, {}, {}).ok);
+    CHECK_EQ(holds("style.css"), std::string("body { margin: 0; }\nh1 { color: red; }\n"));
+
+    // Only the file's name over the blocks, as other tools have it.
+    const std::optional<tools::ToolCall> named = tools::parse_tool_call(
+        "I will make it blue.\n\n**style.css**\n```\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n```\n", "");
+    CHECK(named.has_value());
+    CHECK(named->kind == tools::ToolKind::Edit);
+    CHECK_EQ(named->argument, std::string("style.css"));
+    // And over anything else it is a name.
+    CHECK(!tools::parse_tool_call("**style.css**\n```\nbody {}\n```\n", "").has_value());
+}
+
+TEST(a_merge_conflict_can_be_taken_out_with_an_edit) {
+    std::string error;
+    const std::string file = "a = 0\n<<<<<<< HEAD\nx = 1\n=======\nx = 2\n>>>>>>> feature\nb = 0\n";
+    const std::vector<tools::EditBlock> blocks = tools::parse_edit_blocks(
+        "<<<<<<< SEARCH\n<<<<<<< HEAD\nx = 1\n=======\nx = 2\n>>>>>>> feature\n=======\nx = 2\n>>>>>>> REPLACE\n", error);
+    CHECK_EQ(error, std::string());
+    CHECK_EQ(blocks.size(), std::size_t{1});
+    const std::optional<std::string> after = tools::apply_edit_blocks(file, blocks, error);
+    CHECK(after.has_value());
+    CHECK_EQ(after.value_or(""), std::string("a = 0\nx = 2\nb = 0\n"));
+}
+
+TEST(line_numbers_read_shows_do_not_go_into_the_file) {
+    const TempDir dir;
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    { std::ofstream(dir.path() / "README.md") << "# Budget\n\nFor income.\n"; }
+    const auto meant = [&settings](const char* name, const char* content) {
+        tools::ToolCall call;
+        call.kind     = tools::ToolKind::Write;
+        call.argument = name;
+        call.content  = content;
+        return tools::as_meant(call, settings).content;
+    };
+    // The line it added counts on from the ones that were there.
+    CHECK_EQ(meant("README.md", "1\t# Budget  \n2\t\n3\tFor income.\n4\thello.txt says hi."),
+             std::string("# Budget  \n\nFor income.\nhello.txt says hi."));
+    // The first one changed, and only one of them with its number.
+    CHECK_EQ(meant("README.md", "1\t# Money\n2\t\n3\tFor income.\n"), std::string("# Money\n\nFor income.\n"));
+    CHECK_EQ(meant("README.md", "# Budget\n3\tFor income.\n"), std::string("# Budget\nFor income.\n"));
+    // A table of its own numbers, in that file or in a new one, is left alone.
+    for (const char* name : {"README.md", "data.tsv"}) {
+        CHECK_EQ(meant(name, "1\tpear\n2\tplum\n"), std::string("1\tpear\n2\tplum\n"));
+    }
+}
+
+TEST(a_sentence_after_a_verb_with_nothing_to_act_on_is_an_answer) {
+    const auto kind = [](const char* reply) {
+        const std::optional<tools::ToolCall> call = tools::parse_tool_call(reply, "");
+        return call ? std::string(tools::tool_kind_name(call->kind)) : std::string("none");
+    };
+    // How LFM2 reports the edit it has just made, and says it is finished.
+    CHECK_EQ(kind("EDIT: Added a short note about the budget summary to README.md."), std::string("none"));
+    CHECK_EQ(kind("EDIT: Added the note.\n"), std::string("none"));
+    CHECK_EQ(kind("WRITE: I have updated the file and checked it.\n\nOpen index.html to see it."), std::string("none"));
+    CHECK_EQ(kind("STOP: No further action needed, the request is complete."), std::string("none"));
+    CHECK_EQ(kind("LOGS: style.css successfully replaced with the new one."), std::string("none"));
+    // What it says next may be a call all the same.
+    CHECK_EQ(kind("LOGS: style.css was written with the new rules.\nREAD: app.js"), std::string("read"));
+    // A path that went wrong, with what goes in the file, is a call to be told about.
+    CHECK_EQ(kind("EDIT: the heading in style.css is made blue\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE"),
+             std::string("edit"));
+    CHECK_EQ(kind("WRITE: a page for the tips you asked about.\n```\n<h1>Tips</h1>\n```"), std::string("write"));
+    CHECK_EQ(kind("WRITE: the file index.html\n<h1>Tips</h1>"), std::string("write"));
+    CHECK_EQ(kind("STOP: p1"), std::string("stop"));
+    CHECK_EQ(kind("LOGS: p1"), std::string("logs"));
+}
+
+TEST(a_file_that_is_listed_is_read) {
+    const TempDir dir;
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    { std::ofstream(dir.path() / "app.js") << "let a = 1;\n"; }
+    tools::ToolCall call;
+    call.kind     = tools::ToolKind::List;
+    call.argument = "app.js";
+    const tools::ToolResult result = tools::run_tool(call, settings, {}, {});
+    CHECK(result.ok);
+    CHECK_EQ(result.summary, std::string("read app.js"));
+    CHECK(result.output.find("let a = 1;") != std::string::npos);
+    call.argument = "app.ts";
+    const tools::ToolResult missing = tools::run_tool(call, settings, {}, {});
+    CHECK(!missing.ok);
+    CHECK(missing.output.find("does not exist") != std::string::npos);
 }
 
 TEST(an_edit_that_is_the_whole_file_again_is_taken_as_one) {
@@ -513,26 +650,6 @@ TEST(a_quoted_path_is_the_same_path) {
     // RUN keeps its argument verbatim, because quoting means something to a
     // shell and stripping it would change the command.
     CHECK_EQ(arg("RUN: echo \"hello world\""), std::string("echo \"hello world\""));
-}
-
-TEST(listing_a_file_says_which_command_to_use_instead) {
-    TempDir dir;
-    { std::ofstream(dir.path() / "calc.py") << "x = 1\n"; }
-
-    tools::ToolCall list;
-    list.kind     = tools::ToolKind::List;
-    list.argument = "calc.py";
-    const tools::ToolResult result =
-        tools::run_tool(list, workshop_at(dir.path()), tools::SearchSettings{}, {});
-
-    CHECK(!result.ok);
-    // Telling a model only what it did wrong leaves it guessing, which is how
-    // one ends up making the same call twenty times.
-    CHECK(result.output.find("READ:") != std::string::npos);
-
-    list.argument = "nope.py";
-    CHECK(tools::run_tool(list, workshop_at(dir.path()), tools::SearchSettings{}, {})
-              .output.find("does not exist") != std::string::npos);
 }
 
 TEST(a_read_only_verb_still_works_without_its_colon) {

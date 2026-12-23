@@ -34,6 +34,9 @@ def parse(answer):
     after WRITE, and a SEARCH line as a search."""
     match = re.search(r"^(%s): ?(.*)$" % "|".join(VERBS), answer, re.M)
     search = re.search(r"^SEARCH: ?(.*)$", answer, re.M)
+    if match and match.group(1) in ("WRITE", "EDIT") and len(match.group(2).split()) > 5:
+        if not re.match(r"\s*(```|<{5,9})", answer[match.end():]):
+            match = None   # "EDIT: Made the heading of page.html blue, as asked."
     if not match:
         near = re.search(r"^(%s) \S" % "|".join(VERBS), answer, re.M)
         inside = re.search(r"^.*\S (WRITE|EDIT): ?\S.*\n(```|<{5,9} ?SEARCH)", answer, re.M)
@@ -485,12 +488,45 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         bad = {"ok": False, "summary": "no such lines", "output": "error: no such lines"}
         core = run(Coming([said("EDIT: page.html\n<<<<<<< SEARCH\nx"), said("I made it."),
                            said("It is made, truly."), said("DONE")], {"edit": bad}), prompt="Make it blue")
-        self.assertIn(chat.NOTHING_CHANGED, core.quiet[-1][-1]["content"])
+        self.assertIn(chat.NOTHING_CHANGED.format(chat.EVERY_ONE_FAILED), core.quiet[-1][-1]["content"])
         # Not when one of them went in after all.
         core = run(Coming([said("EDIT: page.html\n<<<<<<< SEARCH\nx"), said("WRITE: page.html\n```\ny\n```"),
                            said("It is made."), said("DONE")],
                           {"edit": bad, "write": {"ok": True, "changed": ["page.html"]}}), prompt="Make it blue")
-        self.assertNotIn(chat.NOTHING_CHANGED, core.quiet[-1][-1]["content"])
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+
+    def test_an_edit_reported_as_a_call_is_the_answer(self):
+        write = said("WRITE: page.html\n```\ny\n```")
+        core = run(Coming([write, said("EDIT: Made the heading of page.html blue, as asked."), said("DONE")],
+                          {"write": {"ok": True, "changed": ["page.html"]}}), prompt="Make it blue")
+        self.assertEqual(core.ran, [("write", "page.html")])
+        self.assertEqual(core.reply, "Made the heading of page.html blue, as asked.")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+        # Reported with nothing written, or shown under its name, it is told so.
+        for claim in ("EDIT: Made the heading of page.html blue, as asked.",
+                      "Here is the page:\n\n**page.html**\n```html\n<h1>Hi</h1>\n```\nIt is in the project."):
+            core = run(ScriptedCore([said(claim), said("It was not made.")], auto_edits=True), prompt="Make it blue")
+            self.assertIn(chat.NOTHING_CHANGED.format(""), core.quiet[-1][-1]["content"])
+        # Said in answer to a question, there is nothing to have changed.
+        core = run(ScriptedCore([said("It is blue.")]), prompt="Make it plain to me what color it is")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+
+    def test_what_was_said_over_an_edit_with_only_its_files_name_is_kept(self):
+        for over in ("page.html\n", "**page.html**\n\n", "page.html\n```\n"):
+            self.assertEqual(chat.prose_before_tool_call(
+                "I will make it blue.\n\n" + over + "<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE", "edit"),
+                "I will make it blue.")
+        self.assertEqual(chat.prose_before_tool_call("page.html\n<<<<<<< SEARCH\na", "edit"), "")
+        self.assertEqual(chat.prose_before_tool_call("No call in it.", "edit"), "")
+
+    def test_an_edits_blocks_under_write_are_not_held_back_for_a_look(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "a.css"), "w") as file:
+                file.write("".join("rule %d\n" % n for n in range(20)))
+            known = chat.steps.Known(root)
+            for content, held in (("h1 {}\n", "a.css"), ("<<<<<<< SEARCH\nrule 1\n=======\nrule one\n", ""),
+                                  ("```css\n<<<<<<< HEAD\nrule 1\n", "")):
+                self.assertEqual(known.unseen({"kind": "write", "argument": "a.css", "content": content}), held)
 
     def test_lines_rewritten_over_and_over_are_told_and_then_stopped(self):
         over = chat.steps.REWRITING_OVER

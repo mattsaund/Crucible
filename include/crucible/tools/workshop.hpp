@@ -314,9 +314,12 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
 std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopSettings& settings,
                                            std::string& error);
 
-/// Whether a WRITE would leave the file as it is, so that there is nothing to
-/// ask anybody about.
-bool changes_nothing(const ToolCall& call, const WorkshopSettings& settings);
+/// A WRITE as what it means, whichever way a small model put it. With
+/// SEARCH/REPLACE blocks for its contents it is an EDIT of the file, or the new
+/// lines themselves when there is no such file yet: one in seven of theirs is
+/// like that, and each went into the file with its markers. And the line numbers
+/// READ shows are no part of the file. Any other call comes back as it is.
+ToolCall as_meant(const ToolCall& call, const WorkshopSettings& settings);
 
 /// Whether `path` -- relative, with forward slashes -- matches `glob`. `*`
 /// is any run within a name, `**` any run of names, `?` one character,

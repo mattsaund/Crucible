@@ -1043,7 +1043,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
 
     // --- the tools ---------------------------------------------------------------
     if (method == "turn.ask_edit") {
-        tools::ToolCall call = call_from(params.value("call", json::object()));
+        tools::ToolCall call = tools::as_meant(call_from(params.value("call", json::object())), chat->workshop);
         // Asked as the file the change would leave: a WRITE's contents, or an
         // EDIT's blocks applied. An EDIT that would not apply is not put to
         // the person -- it fails with its reason when it is run.
@@ -1054,11 +1054,6 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                 return json{{"approved", true}};
             }
             call = tools::ToolCall{tools::ToolKind::Write, call.argument, *after, {}, {}};
-        }
-        // Nor is one that leaves the file as it is: there is nothing to say
-        // yes or no to.
-        if (tools::changes_nothing(call, chat->workshop)) {
-            return json{{"approved", true}};
         }
         // The protocol line comes off the transcript before the question goes
         // up, not after it is answered. Left on, the file is on screen twice

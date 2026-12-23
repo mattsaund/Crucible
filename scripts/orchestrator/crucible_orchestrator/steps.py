@@ -450,6 +450,9 @@ def not_there(root, names):
 KNOWN_SHARE = 0.5    # of a file's lines in what replaces it: it was seen somewhere
 
 
+EDIT_BLOCKS = re.compile(r"\s*(?:```.*\n\s*)?<{5,9} ?(?:SEARCH|HEAD|ORIGINAL|FIND)\b", re.IGNORECASE)
+
+
 class Known:
     """The files one request has seen inside, by reading or by changing them."""
 
@@ -475,6 +478,8 @@ class Known:
         path = project_path(call.get("argument") or "", self.root)
         if call.get("kind") != "write" or not self.root or not path or os.path.normpath(path) in self.files:
             return ""
+        if EDIT_BLOCKS.match(call.get("content") or ""):
+            return ""   # an edit, whatever it is called, which goes in only where its lines are
         try:
             where = os.path.join(self.root, path)
             if not os.path.isfile(where):

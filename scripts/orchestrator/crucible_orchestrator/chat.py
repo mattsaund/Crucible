@@ -280,9 +280,15 @@ REVIEW = ("Before you finish, check your work against what was asked: {}\n\nIf a
 NOT_THERE = ("\n\nNot in the project yet, though the request names {}: {}. If it was asked for, "
              "write it now.")
 
-# And when edits were tried and not one went in.
-NOTHING_CHANGED = ("\n\nNo file has been changed by this request: every edit that was tried failed. Make "
-                   "it now, or tell the person that it was not made.")
+# And when edits were tried and not one went in, or only spoken of.
+NOTHING_CHANGED = ("\n\nYou have not written or edited any file for this request{}. If it needs one, do it "
+                   "now, or tell the person that it was not done.")
+EVERY_ONE_FAILED = ": every edit that was tried failed"
+ONLY_DESCRIBED = re.compile(r"^[ \t]*(?:EDIT|WRITE): \S|^[#*` \t-]*[\w./-]+\.[A-Za-z]\w{0,7}[*`: \t]*\n\s*```", re.M)
+
+# "EDIT: Added a short note.", which is how a small expert reports the edit it
+# made. The words are its answer, and the label is not.
+REPORTED_AS = re.compile(r"^[ \t]*(?:EDIT|WRITE|STOP|LOGS): (?=\S+ \S+ \S)", re.M)
 
 # A round that ended with nothing said and nothing called.
 SAID_NOTHING = ("Your last reply was empty. If there is more to do, do it now with your tools. "
@@ -315,6 +321,9 @@ def paragraphs(first, second):
 HTML_BREAKS = re.compile(r"(?:\s*<br\s*/?>)+\s*", re.IGNORECASE)
 
 
+NAMED_BLOCKS = re.compile(r"^[^\n]*\n(?:[ \t]*\n|[ \t]*```[^\n]*\n)*[ \t]*<{5,9} ?\w", re.M)
+
+
 def prose_before_tool_call(answer, kind):
     """What the expert said before it reached for a tool.
 
@@ -342,7 +351,9 @@ def prose_before_tool_call(answer, kind):
         if end < 0:
             break
         at = end + 1
-    return ""
+    # Or only the file's name over an edit's blocks, with no verb at all.
+    named = NAMED_BLOCKS.search(answer) if kind == "edit" else None
+    return answer[:named.start()].rstrip("\n ") if named else ""
 
 
 def doing(kind, argument):
@@ -1229,8 +1240,8 @@ class Turn:
                     missing = steps.not_there(root, wanted)
                     if missing:
                         asked += NOT_THERE.format("it" if len(missing) == 1 else "them", ", ".join(missing))
-                    if refused and not edits:
-                        asked += NOTHING_CHANGED
+                    if not edits and (refused or ONLY_DESCRIBED.search(answer)):
+                        asked += NOTHING_CHANGED.format(EVERY_ONE_FAILED if refused else "")
                     log.append({"role": "user", "content": asked})
                     continue
                 break
@@ -1310,7 +1321,7 @@ class Turn:
                          "ok": ok, "changed": result.get("changed") or []})
             repeats.ran(call, result, len(log) - 1)
             known.ran(call, result)
-            if kind == "edit" and not ok:
+            if kind in ("write", "edit") and not ok:
                 self.look_after(call, log, known, repeats)
             # Twice running is going back and forth, and so is each two after.
             back = states.changed(result.get("changed") or [])
@@ -1360,8 +1371,10 @@ class Turn:
         # the context of the next one. Remembered before a placeholder is put
         # in its place: what goes into the history is what the model said, not
         # what Crucible said about it.
-        if reviews and shown:
-            finished = TRAILING_DONE.sub("", shown).rstrip()
+        if workshop and shown:
+            finished = REPORTED_AS.sub("", shown)
+            if reviews:
+                finished = TRAILING_DONE.sub("", finished).rstrip()
             if finished and finished != shown:
                 self.show(reply=finished)
                 shown = finished
@@ -1435,7 +1448,7 @@ class Turn:
         return kept, read
 
     def look_after(self, call, log, known, repeats):
-        """Under an EDIT that failed, what is in the file, when this request has
+        """Under an edit that failed, what is in the file, when this request has
         not seen it: the lines to change have to be copied from it. One with a
         guess for them guessed again, and again, five times over."""
         path = known.unseen(dict(call, kind="write", content=""))
