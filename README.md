@@ -293,12 +293,17 @@ Every model, local or not, gets the same tools in a trusted folder:
   the app does, over SSH too.
 - A box at the bottom, with what it is doing in one line right above it and the
   expert that has the prompt right below it.
-- Code changes are drawn as diffs and commands as they run, with their output.
-  The thinking sits among them, collapsed until you type `/showthinking`.
+- Code changes are drawn as diffs and commands as they run, with the last lines
+  of what they write while they write it. The thinking sits among them,
+  collapsed until you type `/showthinking`.
+- `/shelf` lists what the experts made in the chat, to read there or to
+  download, and the whole build as a zip.
+- `/expert` picks who answers and loads it right away. `/effort` has the levels
+  its model takes.
 - `/settings` has every page the app has, and `/models` searches Hugging Face
   and downloads what fits your cards.
-- `/effort`, `/expert`, `/resume`, `/files`, `/git`, `/preview`, `/create`,
-  `/bench`, `/server` and the rest. `/help` lists them.
+- `/resume`, `/files`, `/git`, `/preview`, `/create`, `/bench`, `/server` and
+  the rest. `/help` lists them.
 - `!command` runs a command, `@file` attaches a file, and `/name prompt` sends
   a prompt straight to one expert.
 - `cruciblecli -p "prompt"` answers once and exits, for scripts.
