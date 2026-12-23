@@ -460,6 +460,23 @@ const common_chat_templates* LoadedModel::chat_templates(std::string& error) {
 
 namespace {
 
+/// "auto", "none" or "required", the three a request comes down to by here
+/// (see serve/server.cpp). Read here and not by llama.cpp's function for it,
+/// which takes other things from one version to the next, where these values
+/// stay: a runtime with a newer llama.cpp is built from this same source.
+common_chat_tool_choice tool_choice_of(const std::string& said) {
+    if (said == "required") {
+        return COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    }
+    if (said == "none") {
+        return COMMON_CHAT_TOOL_CHOICE_NONE;
+    }
+    if (said != "auto") {
+        throw std::invalid_argument("Invalid tool_choice: " + said);
+    }
+    return COMMON_CHAT_TOOL_CHOICE_AUTO;
+}
+
 /// Whether a chat template says it can do `what`, one of the capabilities
 /// llama.cpp reads off it ("supports_tools" and the like).
 bool template_can(const common_chat_templates* templates, const char* what) {
@@ -509,7 +526,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
             inputs.tools = common_chat_tools_parse_oaicompat(
                 common_json::parse(request.tools_text.empty() ? request.tools.dump() : request.tools_text));
         }
-        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(request.tool_choice);
+        inputs.tool_choice = tool_choice_of(request.tool_choice);
         inputs.parallel_tool_calls = request.parallel_tool_calls.value_or(
             template_can(templates, "supports_parallel_tool_calls"));
     } catch (const std::exception& e) {
