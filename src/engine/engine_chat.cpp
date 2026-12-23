@@ -256,14 +256,24 @@ tools::ToolCall Engine::call_from(const json& params) {
 json Engine::parse_reply(const json& params) {
     const std::string answer    = params.value("answer", "");
     const std::string reasoning = params.value("reasoning", "");
-    std::optional<tools::ToolCall> call = tools::parse_tool_call(answer, reasoning);
     // A call the model spelled out in its own format, and what it said first.
-    std::optional<std::string> prose;
-    if (!call) {
-        if (std::optional<tools::CallInText> written = tools::call_in_text(answer)) {
+    // Looked for before the lines, since its tags may have one of those in
+    // them: read as a line, "READ: index.html</arg_value>" names no file. A
+    // line before it is the first call, though, unless it is a NOTE, which
+    // gives way to an action after it. In the thinking only where nothing was
+    // said, as the lines are, and what is round it there is nothing it said.
+    const bool silent = answer.find_first_not_of(" \t\r\n") == std::string::npos;
+    std::optional<tools::ToolCall> call;
+    std::optional<std::string>     prose;
+    if (std::optional<tools::CallInText> written = tools::call_in_text(silent ? reasoning : answer)) {
+        const std::optional<tools::ToolCall> before = tools::parse_tool_call(written->prose, {});
+        if (!before || before->kind == tools::ToolKind::Note) {
             call  = std::move(written->call);
-            prose = std::move(written->prose);
+            prose = silent ? std::string() : std::move(written->prose);
         }
+    }
+    if (!call) {
+        call = tools::parse_tool_call(answer, reasoning);
     }
     // And what it asked to look up, if anything. A search is asked for in a
     // way of its own -- a SEARCH line, or a tool-trained model's own call on

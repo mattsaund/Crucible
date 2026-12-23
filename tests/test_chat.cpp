@@ -683,6 +683,39 @@ TEST(a_file_the_prompt_names_is_read_before_the_expert_is_asked) {
     CHECK(has(text_of(messages[3]), "The code word is PERIWINKLE."));
 }
 
+TEST(a_turn_runs_the_line_a_model_wrote_inside_its_own_tags) {
+    // As flint wrote it: every turn of a build ended here with nothing read.
+    // Then with the tags on lines of their own, where the closing one was
+    // taken for part of the file's name, and two in a reply.
+    Rig rig(script({reply("Let me look.\n\n<tool_call>READ: notes.txt</arg_value>"), reply("It is PERIWINKLE."),
+                    reply("<tool_call>\nREAD: notes.txt</tool_call>"), reply("Still PERIWINKLE."),
+                    reply("<tool_call>READ: notes.txt</arg_value>\n<tool_call>LIST: .</arg_value>"), reply("PERIWINKLE."),
+                    reply("READ: notes.txt\n<tool_call>LIST: .</arg_value>"), reply("As it was."),
+                    json{{"reasoning", "I will read it.\n<tool_call>READ: notes.txt</arg_value>"}, {"content", ""}},
+                    reply("Thought of.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
+    const auto read = [&rig](const std::string& said) {
+        const Turn turn = rig.ask("What is the code word in my notes?");
+        CHECK_EQ(turn.reply, said);
+        CHECK_EQ(turn.actions.size(), std::size_t{1});
+        CHECK(!turn.actions.empty() && has(turn.actions[0].summary, "read notes.txt"));
+        const std::string result = text_of(rig.requests().back()["messages"].back());
+        CHECK(has(result, "The code word is PERIWINKLE."));
+        return result;
+    };
+    CHECK(!has(read("Let me look.\n\nIt is PERIWINKLE."), "was not run"));
+    CHECK(!has(read("Still PERIWINKLE."), "was not run"));
+    CHECK(has(read("PERIWINKLE."), "\"LIST: .\" after it was not run"));
+    // A line before the tags is the first call.
+    read("As it was.");
+    // At the end of the thinking, with nothing said.
+    read("Thought of.");
+}
+
 TEST(a_turn_is_not_run_the_same_call_again_and_a_second_time_answers_with_no_tools_offered) {
     Rig rig(script({reply("READ: notes.txt"), reply("READ: notes.txt"), reply("READ: notes.txt"),
                     reply("Done.")}));

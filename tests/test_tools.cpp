@@ -887,6 +887,178 @@ TEST(a_call_a_model_spelled_out_in_its_own_format_is_still_the_call) {
     CHECK(!call_in_text("<|tool_call_start|>[write_file(path='a.txt', content='never clo").has_value());
 }
 
+TEST(a_line_of_the_workshops_inside_a_models_own_tags_is_the_call_it_is_without_them) {
+    // flint wrote every call of a build as "<tool_call>READ: index.html
+    // </arg_value>": its own tags round the line it had been told to write,
+    // closed with the one it closes a value with. None was read, and each
+    // turn ended with nothing done.
+    using tools::ToolKind;
+    using tools::call_in_text;
+    struct Line {
+        const char* text;
+        ToolKind    kind;
+        const char* argument;
+    };
+    const Line lines[] = {
+        {"READ: index.html", ToolKind::Read, "index.html"},
+        {"READ index.html", ToolKind::Read, "index.html"},
+        {"LIST: .", ToolKind::List, "."},
+        {"FIND: color in *.css", ToolKind::Find, "color in *.css"},
+        {"RENDER: index.html to page.png", ToolKind::Render, "index.html to page.png"},
+        {"RUN: npm test -- --watch=false", ToolKind::Run, "npm test -- --watch=false"},
+        {"SEARCH: css grid gap", ToolKind::Search, "css grid gap"},
+        {"ASK: which folder?", ToolKind::Ask, "which folder?"},
+        {"NOTE: reading first", ToolKind::Note, "reading first"},
+        {"DONE: the page is made", ToolKind::Done, "the page is made"},
+        {"HANDOFF: write the README", ToolKind::Handoff, "write the README"},
+        {"FETCH: https://example.com/a?b=1", ToolKind::Fetch, "https://example.com/a?b=1"},
+        {"GIT: log -3", ToolKind::Git, "log -3"},
+        {"GH: pr list", ToolKind::Gh, "pr list"},
+        {"START: python3 -m http.server", ToolKind::Start, "python3 -m http.server"},
+        {"STOP: server", ToolKind::Stop, "server"},
+        {"LOGS: server", ToolKind::Logs, "server"},
+        {"SCREENSHOT:", ToolKind::Screenshot, ""},
+        {"CLICK: 10 20", ToolKind::Click, "10 20"},
+        {"MOVE: 10 20", ToolKind::Move, "10 20"},
+        {"TYPE: hello there", ToolKind::Type, "hello there"},
+        {"KEY: ctrl+s", ToolKind::Key, "ctrl+s"},
+        {"SCROLL: down 3", ToolKind::Scroll, "down 3"},
+    };
+    const char* const opens[]  = {"<tool_call>", "<tool_call>\n", "<tool_call>\n<tool_call>"};
+    const char* const closes[] = {"</arg_value>", "</tool_call>", "", "\n", "</arg_value></tool_call>",
+                                  "</arg_value>\n</tool_call>\n", "</tool_call></tool_call>", "\n</tool_call>",
+                                  "</arg_key></arg_value>", "</function></tool_call>", "</arg_value>\n\nThat is first."};
+    for (const Line& line : lines) {
+        for (const char* const open : opens) {
+            for (const char* const close : closes) {
+                for (const char* const before : {"", "I will do that now.\n\n"}) {
+                    const std::string text  = std::string(before) + open + line.text + close;
+                    const auto        found = call_in_text(text);
+                    if (!found || found->call.kind != line.kind || found->call.argument != line.argument) {
+                        harness::report_failure(__FILE__, __LINE__, "not read: " + text);
+                        continue;
+                    }
+                    CHECK_EQ(found->prose, std::string(before).substr(0, std::string(before).find('\n')));
+                    CHECK_EQ(found->call.content, std::string());
+                    CHECK_EQ(found->call.unrun, std::string());
+                }
+            }
+        }
+    }
+
+    // What goes with the line is what goes with it without the tags, up to
+    // the ones that close it.
+    const auto is = [](std::string_view text, ToolKind kind, const std::string& argument, const std::string& content,
+                       const std::string& unrun = {}) {
+        const auto found = call_in_text(text);
+        CHECK(found.has_value());
+        if (found) {
+            CHECK(found->call.kind == kind);
+            CHECK_EQ(found->call.argument, argument);
+            CHECK_EQ(found->call.content, content);
+            CHECK_EQ(found->call.unrun, unrun);
+        }
+    };
+    for (const char* const close : {"</tool_call>", "\n</arg_value>\n</tool_call>", "\n</tool_call>\nThe page is written.", ""}) {
+        const std::string end = close;
+        is("<tool_call>WRITE: a.html\n```html\n<p>hi</p>\n```" + end, ToolKind::Write, "a.html", "<p>hi</p>");
+        is("<tool_call>WRITE: a.html</arg_value>\n```html\n<p>hi</p>\n```" + end, ToolKind::Write, "a.html", "<p>hi</p>");
+        is("<tool_call>PYTHON:\n```\nprint(1)\n```" + end, ToolKind::Python, "", "print(1)");
+        is("<tool_call>EDIT: a.css\n<<<<<<< SEARCH\nred\n=======\nblue\n>>>>>>> REPLACE" + (end.empty() ? "\n" : end),
+           ToolKind::Edit, "a.css", "<<<<<<< SEARCH\nred\n=======\nblue\n>>>>>>> REPLACE\n");
+    }
+    is("<tool_call>WRITE: a.html\n<p>one</p>\n<p>two</p></arg_value></tool_call>\nThe page is written.", ToolKind::Write,
+       "a.html", "<p>one</p>\n<p>two</p>");
+    is("<tool_call>WRITE: a.html</arg_key><arg_value><p>one</p>\n<p>two</p>\n</arg_value></tool_call>", ToolKind::Write,
+       "a.html", "<p>one</p>\n<p>two</p>");
+    is("<tool_call>WRITE: a.html<arg_key>content</arg_key><arg_value><p>one</p>\n<p>two</p></arg_value></tool_call>",
+       ToolKind::Write, "a.html", "<p>one</p>\n<p>two</p>");
+    is("<tool_call>WRITE: a.html\n<arg_key>content</arg_key>\n<arg_value><p>one</p>\n<p>two</p>\n</arg_value>\n</tool_call>",
+       ToolKind::Write, "a.html", "<p>one</p>\n<p>two</p>");
+    is("<tool_call>READ: <arg_key>path</arg_key><arg_value>index.html</arg_value></tool_call>", ToolKind::Read, "index.html", "");
+    is("<tool_call>TOOL: notes/add\n{\"text\": \"x\"}\n</tool_call>", ToolKind::Mcp, "notes/add", "{\"text\": \"x\"}");
+    is("<tool_call>READ: <arg_value>index.html</arg_value></tool_call>", ToolKind::Read, "index.html", "");
+    is("<tool_call>READ: index.html</arg_value> and then the script.", ToolKind::Read, "index.html", "");
+    is("It is time.<tool_call>WRITE: a.js</arg_value>\n```js\nlet a;\n```", ToolKind::Write, "a.js", "let a;");
+    // A tag of its own making. What the command itself closes stays.
+    is("<tool_call>READ: index.html</READ>", ToolKind::Read, "index.html", "");
+    is("<tool_call>RUN: npm test</command></tool_call>", ToolKind::Run, "npm test", "");
+    is("<tool_call>RUN: echo <b>hi</b></tool_call>", ToolKind::Run, "echo <b>hi</b>", "");
+    is("<tool_call>SEARCH: how to close </section></tool_call>", ToolKind::Search, "how to close </section>", "");
+    // A fence left open ends where the call does, and a file of XML keeps the
+    // tags that are its own.
+    is("<tool_call>WRITE: a.html\n```html\n<p>hi</p>\n</tool_call>\nThe page is written.", ToolKind::Write, "a.html",
+       "<p>hi</p>");
+    for (const char* const close : {"", "\n</tool_call>", "\n</tool_call>\nIt is written."}) {
+        is(std::string("<tool_call>WRITE: a.xml\n<all>\n<function>\n<parameter>x</parameter>\n</function>\n</all>") + close,
+           ToolKind::Write, "a.xml", "<all>\n<function>\n<parameter>x</parameter>\n</function>\n</all>");
+        is(std::string("<tool_call>WRITE: a.xml\n<function>\n<parameter>x</parameter>\n</function>") + close, ToolKind::Write,
+           "a.xml", "<function>\n<parameter>x</parameter>\n</function>");
+    }
+    // A page about these tags keeps them.
+    is("<tool_call>WRITE: calls.md\n```\nA model writes\n<tool_call>read_file</tool_call>\nor so.\n```\n</tool_call>",
+       ToolKind::Write, "calls.md", "A model writes\n<tool_call>read_file</tool_call>\nor so.");
+    is("<tool_call>WRITE: calls.md\n```\nA model writes\n<tool_call>read_file</tool_call>\n```", ToolKind::Write, "calls.md",
+       "A model writes\n<tool_call>read_file</tool_call>");
+
+    is("<tool_call>WRITE: calls.md\n<function=read_file><parameter=path>x</parameter></function>\n</tool_call>", ToolKind::Write,
+       "calls.md", "<function=read_file><parameter=path>x</parameter></function>");
+
+    // A verb where the function's name goes, with the model's own arguments.
+    is("<tool_call>READ<arg_key>path</arg_key><arg_value>a.js</arg_value></tool_call>", ToolKind::Read, "a.js", "");
+    is("<tool_call>READ:\n<arg_key>path</arg_key>\n<arg_value>a.js</arg_value>\n</tool_call>", ToolKind::Read, "a.js", "");
+    is(R"(<tool_call>{"name": "RUN", "arguments": {"command": "npm test"}}</tool_call>)", ToolKind::Run, "npm test", "");
+    is("<tool_call>LIST</arg_value>", ToolKind::List, ".", "");
+
+    // Several in one reply: the first is run, and the next is named so the
+    // model hears that it was not.
+    is("<tool_call>READ: a.html</arg_value>\n<tool_call>READ: b.css</arg_value>\n<tool_call>READ: c.js</arg_value>",
+       ToolKind::Read, "a.html", "", "READ: b.css");
+    is("<tool_call>READ: a.html</arg_value><tool_call>RUN: npm test</arg_value>", ToolKind::Read, "a.html", "", "RUN: npm test");
+    is("<tool_call>READ: a.html<tool_call>READ: b.css", ToolKind::Read, "a.html", "", "READ: b.css");
+    is("<tool_call>WRITE: a.html\n<p>hi</p>\n</tool_call>\n<tool_call>READ: a.html</tool_call>", ToolKind::Write, "a.html",
+       "<p>hi</p>", "READ: a.html");
+    is("<tool_call>WRITE: a.html\n```html\n<p>hi</p>\n</tool_call>\n<tool_call>WRITE: b.html\n```html\n<b>\n```\n</tool_call>",
+       ToolKind::Write, "a.html", "<p>hi</p>", "WRITE: b.html");
+    is("<tool_call>NOTE: the page first</tool_call>\n<tool_call>READ: a.html</tool_call>", ToolKind::Read, "a.html", "");
+    // Or on a line without the tags.
+    is("<tool_call>READ: a.html</tool_call>\nREAD: b.css", ToolKind::Read, "a.html", "", "READ: b.css");
+    is("<tool_call>\nREAD: a.html\n</tool_call>\nAnd then\nREAD: b.css", ToolKind::Read, "a.html", "", "READ: b.css");
+    is("<tool_call>\nNOTE: the page first\n</tool_call>\nREAD: a.html", ToolKind::Read, "a.html", "");
+    // Empty tags before one, and a mention of what it will not do.
+    is("<tool_call></tool_call>\n<tool_call>\n<tool_call>READ: a.html</tool_call>", ToolKind::Read, "a.html", "");
+    is("Not `<tool_call>RUN: rm -r build</tool_call>`, but this:\n<tool_call>RUN: ls build</tool_call>", ToolKind::Run,
+       "ls build", "");
+    is("<tool_call>read_file<arg_key>path</arg_key><arg_value>a.js</arg_value></tool_call>\n"
+       "<tool_call>run_command<arg_key>command</arg_key><arg_value>npm test</arg_value></tool_call>",
+       ToolKind::Read, "a.js", "", "RUN: npm test");
+    is("<tool_call>read_file<arg_key>path</arg_key><arg_value>a.js</arg_value></tool_call>\nThen the tests.\n"
+       R"(<tool_call>{"name": "run_command", "arguments": {"command": "npm test"}}</tool_call>)",
+       ToolKind::Read, "a.js", "", "RUN: npm test");
+    is(R"(<tool_call>{"name": "read_file", "arguments": {"path": "a.js"}}</tool_call> and then )"
+       R"(<tool_call>{"name": "run_command", "arguments": {"command": "npm test"}}</tool_call>)",
+       ToolKind::Read, "a.js", "", "RUN: npm test");
+
+    // The model's own call, closed wrongly or not at all.
+    for (const char* const close : {"", "</arg_value>", "</tool_call></tool_call>", "</function>", "\n"}) {
+        is(std::string("<tool_call>read_file<arg_key>path</arg_key><arg_value>a.js</arg_value>") + close, ToolKind::Read, "a.js", "");
+        is(std::string(R"(<tool_call>{"name": "read_file", "arguments": {"path": "a.js"}})") + close, ToolKind::Read, "a.js", "");
+        is(std::string("<tool_call><function=read_file><parameter=path>a.js</parameter></function>") + close, ToolKind::Read,
+           "a.js", "");
+    }
+
+    // Said about one rather than made: words.
+    CHECK(!call_in_text("Write <tool_call>READ: a.txt</tool_call> to read a file.").has_value());
+    CHECK(!call_in_text("The tag is `<tool_call>RUN: npm test</tool_call>`.").has_value());
+    CHECK(!call_in_text("A model writes <tool_call>RUN: npm test and nothing else.").has_value());
+    CHECK(!call_in_text("With <tool_call>READ: a.txt</tool_call> it reads, and\n<tool_call> alone is nothing.").has_value());
+    CHECK(!call_in_text("<tool_call>WRITE a.html with the new header</tool_call>").has_value());
+    CHECK(!call_in_text("<tool_call>READING the file first</tool_call>").has_value());
+    CHECK(!call_in_text("<tool_call>read_file<arg_key>path</arg_key><arg_value>a.js</arg_value></tool_call>\n"
+                        "is how it is written.").has_value());
+    CHECK(!call_in_text("<tool_call>write_file<arg_key>path</arg_key><arg_value>a.html</arg_value>").has_value());
+}
+
 TEST(a_model_is_offered_the_tools_the_folder_allows_and_every_one_of_them_can_be_called) {
     TempDir dir;
     tools::WorkshopSettings settings;
@@ -1542,6 +1714,9 @@ TEST(a_file_being_written_in_the_lines_a_model_is_told_to_write_is_seen_as_it_is
     CHECK(edit.has_value() && edit->verb == "edit" && edit->path == "style.css" && !edit->done);
     const auto edited = tools::writing_in_text("EDIT: style.css\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n");
     CHECK(edited.has_value() && edited->done);
+    // In a model's own tags, which are no part of the file's name.
+    const auto tagged = tools::writing_in_text("I will.<tool_call>WRITE: app.js</arg_value>\n```js\nconst a");
+    CHECK(tagged.has_value() && tagged->path == "app.js" && tagged->text == "const a" && !tagged->done);
     // A mention in a sentence is not a write, and nor is a reply without one.
     CHECK(!tools::writing_in_text("Then I will WRITE: the file.").has_value());
     CHECK(!tools::writing_in_text("Nothing to write here.").has_value());

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -434,6 +435,78 @@ std::vector<std::string_view> between(std::string_view text, std::string_view st
     return found;
 }
 
+constexpr std::string_view kBlockOpen  = "<tool_call>";
+constexpr std::string_view kBlockClose = "</tool_call>";
+
+/// The tags inside a call and after it. A model that starts one of its own
+/// calls and writes something else in it closes it with whichever of these
+/// comes to mind, once or twice or not at all.
+constexpr std::string_view kCallTags[] = {kBlockClose,    "<|tool_call_end|>", "<arg_key>",    "</arg_key>",
+                                          "<arg_value>",  "</arg_value>",      "</parameter>", "</function>"};
+
+/// How long the tag `text` starts with is, or ends with, and 0 for none.
+std::size_t tag_at_start(std::string_view text) {
+    for (const std::string_view tag : kCallTags) {
+        if (text.substr(0, tag.size()) == tag) {
+            return tag.size();
+        }
+    }
+    return 0;
+}
+
+std::size_t tag_at_end(std::string_view text) {
+    for (const std::string_view tag : kCallTags) {
+        if (text.size() >= tag.size() && text.substr(text.size() - tag.size()) == tag) {
+            return tag.size();
+        }
+    }
+    return 0;
+}
+
+/// How long the tag that closes a call at the end of `text` is. A "</function>"
+/// is not one where the text opens a function as well: a file of XML may.
+std::size_t closing_tag(std::string_view text) {
+    const std::size_t      size = tag_at_end(text);
+    const std::string_view tag  = text.substr(text.size() - size);
+    const char* const opens = tag == "</function>" ? "<function" : tag == "</parameter>" ? "<parameter" : nullptr;
+    return opens != nullptr && text.find(opens) != std::string_view::npos ? 0 : size;
+}
+
+/// `text` without the tags that close a call at its end, and the space round it.
+std::string_view without_closing_tags(std::string_view text) {
+    text = trimmed(text);
+    while (const std::size_t tag = closing_tag(text)) {
+        text.remove_suffix(tag);
+        text = trimmed(text);
+    }
+    return text;
+}
+
+/// The function that does what a verb of the workshop's own does, for a model
+/// that writes one where its format has the other's name. Any other name is
+/// left as it is.
+std::string function_named(std::string_view name) {
+    static constexpr std::pair<std::string_view, const char*> kFunctions[] = {
+        {"LIST", "list_files"},   {"READ", "read_file"},      {"WRITE", "write_file"},
+        {"EDIT", "edit_file"},    {"FIND", "find_in_files"},  {"RENDER", "render_page"},
+        {"TOOL", "use_tool"},     {"RUN", "run_command"},     {"SEARCH", "web_search"},
+        {"HANDOFF", "hand_off"},  {"FETCH", "fetch_url"},     {"GIT", "git"},
+        {"GH", "github"},         {"PYTHON", "run_python"},   {"START", "start_process"},
+        {"STOP", "stop_process"}, {"LOGS", "process_logs"},   {"SCREENSHOT", "screenshot"},
+        {"CLICK", "click"},       {"MOVE", "move_mouse"},     {"TYPE", "type_text"},
+        {"KEY", "press_key"},     {"SCROLL", "scroll"},
+    };
+    if (!name.empty() && name.back() == ':') {
+        name = trimmed(name.substr(0, name.size() - 1));
+    }
+    for (const auto& [verb, function] : kFunctions) {
+        if (name == verb) {
+            return function;
+        }
+    }
+    return std::string(name);
+}
+
 /// The call inside a <tool_call> block, as a name and arguments.
 std::optional<ToolCall> call_in_block(std::string_view body) {
     body = trimmed(body);
@@ -445,7 +518,7 @@ std::optional<ToolCall> call_in_block(std::string_view body) {
             return std::nullopt;
         }
         const json arguments = given.value("arguments", json::object());
-        return call_from_native(given.value("name", std::string()),
+        return call_from_native(function_named(given["name"].is_string() ? given["name"].get<std::string>() : std::string()),
                                 arguments.is_string() ? arguments.get<std::string>() : arguments.dump(), why);
     }
     // Qwen: <function=read_file><parameter=path>app.js</parameter></function>
@@ -467,7 +540,7 @@ std::optional<ToolCall> call_in_block(std::string_view body) {
                 std::string(unwrapped(body.substr(key_end + 1, end - key_end - 1)));
             at = end;
         }
-        return call_from_native(name, arguments.dump(), why);
+        return call_from_native(function_named(name), arguments.dump(), why);
     }
     // flint: read_file<arg_key>path</arg_key><arg_value>app.js</arg_value>
     const std::size_t first = body.find("<arg_key>");
@@ -483,7 +556,238 @@ std::optional<ToolCall> call_in_block(std::string_view body) {
             arguments[std::string(trimmed(keys[i]))] = std::string(values[i]);
         }
     }
-    return call_from_native(name, arguments.dump(), why);
+    return call_from_native(function_named(name), arguments.dump(), why);
+}
+
+/// Whether what a verb is followed by names something or is a command, which a
+/// closing tag of any kind is no part of. The others take words.
+bool names_something(ToolKind kind) {
+    switch (kind) {
+        case ToolKind::List:
+        case ToolKind::Read:
+        case ToolKind::Write:
+        case ToolKind::Edit:
+        case ToolKind::Render:
+        case ToolKind::Run:
+        case ToolKind::Fetch:
+        case ToolKind::Git:
+        case ToolKind::Gh:
+        case ToolKind::Start:
+        case ToolKind::Stop:
+        case ToolKind::Logs:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// Where a tag of the model's own making starts that ends `line` and closes
+/// nothing on it, `READ: index.html</READ>`, or the end of the line.
+std::size_t stray_tag(std::string_view line) {
+    const std::size_t tag = line.rfind("</");
+    if (tag == std::string_view::npos || line.find_first_of(" \t\"'/<>", tag + 2) != line.size() - 1 || line.back() != '>'
+        || line.find("<" + std::string(line.substr(tag + 2, line.size() - tag - 3))) != std::string_view::npos) {
+        return line.size();
+    }
+    return tag;
+}
+
+/// `text` past the tags it starts with, and the name of an argument between
+/// two of them: `<arg_key>content</arg_key><arg_value>`.
+std::string_view past_tags(std::string_view text) {
+    std::string_view next = trimmed(text);
+    while (const std::size_t tag = tag_at_start(next)) {
+        const std::size_t named = next.substr(0, tag) == "<arg_key>" ? next.find("</arg_key>") : std::string_view::npos;
+        next = text = trimmed(next.substr(named == std::string_view::npos ? tag : named));
+    }
+    return text;
+}
+
+/// The call in a block that holds a line of the workshop's rather than a
+/// function and its arguments: `<tool_call>READ: index.html</arg_value>`, as
+/// flint wrote every call of a build whose turns all ended with nothing done.
+/// What goes with the line is on the lines after it, as it is without the
+/// tags. Nothing unless the block opens with one.
+std::optional<ToolCall> line_in_block(std::string_view body) {
+    body = without_closing_tags(body);
+    const std::size_t             end   = std::min(body.find('\n'), body.size());
+    const std::string_view        line  = without_closing_tags(body.substr(0, end));
+    const std::optional<ToolCall> opens = parse_tool_call(line, {});
+    if (!opens) {
+        return std::nullopt;
+    }
+    const std::size_t colon = line.find(':');
+    const std::string verb(line.substr(0, colon == std::string_view::npos ? 0 : colon + 1));
+    std::string_view  named = past_tags(line.substr(verb.size()));
+    std::string       with(body.substr(std::min(end + 1, body.size())));
+    // A tag after a name is where its line ends, and what follows it goes
+    // with the call: `WRITE: a.html</arg_key><arg_value><p>`. A command may
+    // have one in it, and is kept as written.
+    const bool verbatim = opens->kind == ToolKind::Run || opens->kind == ToolKind::Git || opens->kind == ToolKind::Gh
+                       || opens->kind == ToolKind::Start || opens->kind == ToolKind::Type || opens->kind == ToolKind::Python;
+    for (std::size_t at = 0; !verbatim && at < named.size(); ++at) {
+        if (tag_at_start(named.substr(at)) > 0) {
+            with  = std::string(named.substr(at)) + "\n" + with;
+            named = named.substr(0, at);
+        }
+    }
+    if (names_something(opens->kind)) {
+        named = named.substr(0, stray_tag(named));
+    }
+    return parse_tool_call(verb + " " + std::string(named) + "\n" + std::string(past_tags(with)), {});
+}
+
+/// The function a block calls in the model's own format, whichever tag it is
+/// closed with.
+std::optional<ToolCall> function_in_block(std::string_view block) {
+    std::string_view body = trimmed(block);
+    while (body.size() >= kBlockClose.size() && body.substr(body.size() - kBlockClose.size()) == kBlockClose) {
+        body = trimmed(body.substr(0, body.size() - kBlockClose.size()));
+    }
+    // flint's last value ends in a tag of its own, which the call needs.
+    std::optional<ToolCall> call = call_in_block(body);
+    if (!call) {
+        call = call_in_block(without_closing_tags(body));
+    }
+    return call ? call : call_in_block(body.substr(0, body.find(kBlockClose)));
+}
+
+/// A line that opens or closes a fence. Only a bare one closes one.
+struct FenceLine {
+    std::size_t at   = 0;
+    bool        bare = false;
+};
+
+std::vector<FenceLine> fence_lines(std::string_view text) {
+    std::vector<FenceLine> fences;
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t      stop = std::min(text.find('\n', at), text.size());
+        const std::string_view line = without_closing_tags(text.substr(at, stop - at));
+        if (line.substr(0, 3) == "```" || line.substr(0, 3) == "~~~") {
+            fences.push_back({at, line.find_first_not_of(line.front()) == std::string_view::npos});
+        }
+        at = stop + 1;
+    }
+    return fences;
+}
+
+/// Whether `at` is in a fence opened after `from` and closed further on. One
+/// that is never closed, which a model leaves off now and then, holds nothing,
+/// or all the rest of the reply would be part of the file in it.
+bool in_a_fence(const std::vector<FenceLine>& fences, std::size_t from, std::size_t at) {
+    int depth = 0;
+    int here  = -1;
+    for (const FenceLine& fence : fences) {
+        if (fence.at < from) {
+            continue;
+        }
+        if (here < 0 && fence.at >= at) {
+            here = depth;
+        }
+        if (here == 0) {
+            return false;
+        }
+        depth += fence.bare && depth > 0 ? -1 : 1;
+        if (here > 0 && depth < here) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// One <tool_call> as a reply has it.
+struct Block {
+    std::string_view text;     // up to the next one
+    std::string_view inside;   // up to the tags that close it
+    std::string_view after;    // and what is said after those
+};
+
+/// Every block from the one at `at` to the end of the reply. The next one
+/// starts a line, or comes after a closing tag, or on the line the last one is
+/// on. Anywhere else, or in a fence, the tag is part of what a file is to hold.
+std::vector<Block> blocks_from(std::string_view text, const std::vector<FenceLine>& fences, std::size_t at) {
+    std::vector<Block> blocks;
+    while (at != std::string_view::npos) {
+        const std::size_t start = at + kBlockOpen.size();
+        for (at = text.find(kBlockOpen, start); at != std::string_view::npos; at = text.find(kBlockOpen, at + kBlockOpen.size())) {
+            const std::string_view before = text.substr(start, at - start);
+            const std::size_t      line   = before.rfind('\n');
+            if ((line == std::string_view::npos || trimmed(before.substr(line)).empty() || tag_at_end(trimmed(before)) > 0)
+                && !in_a_fence(fences, start, at)) {
+                break;
+            }
+        }
+        // It is closed on the last line that ends in one of the tags, past the
+        // first line. What a model says after that is not part of the file.
+        const std::string_view block = text.substr(start, at == std::string_view::npos ? at : at - start);
+        std::size_t            close = block.size();
+        for (std::size_t line = std::min(block.find('\n'), block.size()); line < block.size();) {
+            line = std::min(block.find('\n', line + 1), block.size());
+            if (closing_tag(trimmed(block.substr(0, line))) > 0 && !in_a_fence(fences, start, start + line)) {
+                close = line;
+            }
+        }
+        blocks.push_back({block, block.substr(0, close), block.substr(close)});
+    }
+    return blocks;
+}
+
+/// Whether nothing is said after the last tag in `block`.
+bool ends_with_its_tags(std::string_view block) {
+    const std::string_view text = trimmed(block);
+    return tag_at_end(text) > 0 || std::none_of(std::begin(kCallTags), std::end(kCallTags), [&](std::string_view tag) {
+               return text.find(tag) != std::string_view::npos;
+           });
+}
+
+/// The call the blocks from the one at `at` ask for: the first that does
+/// anything, with the one after it named in `unrun`, as parse_tool_call takes
+/// the lines of a reply.
+///
+/// A function in the model's own format is a call only when the reply ends on
+/// one, since a reply may show one while explaining it. A line of the
+/// workshop's is a call wherever the tag starts a line, as it is without the
+/// tag, or follows a sentence. In the middle of one it is being written about,
+/// unless the reply ends on it.
+std::optional<ToolCall> call_in_blocks(std::string_view text, const std::vector<FenceLine>& fences, std::size_t at) {
+    const std::vector<Block> blocks = blocks_from(text, fences, at);
+    const std::size_t        said   = text.substr(0, at).find_last_not_of(" \t");
+    const bool begins = said == std::string_view::npos || std::string_view("\n.!?").find(text[said]) != std::string_view::npos;
+    const bool ends   = ends_with_its_tags(blocks.back().text);
+    std::optional<ToolCall> call;
+    const auto take = [&call](std::optional<ToolCall> one) {
+        if (!one || (call && one->kind == ToolKind::Note)) {
+            return;
+        }
+        if (!call || call->kind == ToolKind::Note) {
+            call = std::move(one);
+        } else if (call->unrun.empty()) {
+            std::string verb(tool_kind_name(one->kind));
+            for (char& c : verb) {
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+            call->unrun = std::string(trimmed(verb + ": " + one->argument));
+        }
+    };
+    for (const Block& block : blocks) {
+        const bool whole = ends && ends_with_its_tags(block.text);
+        std::optional<ToolCall> one;
+        if (call || begins || (whole && tag_at_end(text) > 0)) {
+            one = line_in_block(block.inside);
+        }
+        // A verb with nothing after it may be where the function's name goes.
+        if ((!one || one->argument.empty()) && (whole || (ends && (call || begins)))) {
+            if (std::optional<ToolCall> function = function_in_block(block.text)) {
+                one = std::move(function);
+            }
+        }
+        if (!one && !call && !without_closing_tags(block.text).empty()) {
+            return std::nullopt;
+        }
+        take(std::move(one));
+        take(parse_tool_call(block.after, {}));
+    }
+    return call;
 }
 
 }  // namespace
@@ -507,16 +811,16 @@ std::optional<CallInText> call_in_text(std::string_view answer) {
         }
     }
 
-    // Qwen, flint and Hermes: <tool_call>...</tool_call>
-    constexpr std::string_view kBlockOpen  = "<tool_call>";
-    constexpr std::string_view kBlockClose = "</tool_call>";
-    if (const std::size_t at = text.rfind(kBlockOpen); at != std::string_view::npos
-        && text.size() >= kBlockClose.size() && text.substr(text.size() - kBlockClose.size()) == kBlockClose) {
-        const std::string_view body =
-            text.substr(at + kBlockOpen.size(), text.size() - kBlockClose.size() - at - kBlockOpen.size());
-        if (std::optional<ToolCall> call = call_in_block(body)) {
-            return CallInText{std::move(*call), std::string(trimmed(text.substr(0, at)))};
+    // Qwen, flint and Hermes: <tool_call>...</tool_call>. A reply may write
+    // about the tag before it makes a call, a few times at most.
+    constexpr int                kMentions = 8;
+    const std::vector<FenceLine> fences    = fence_lines(text);
+    std::size_t                  block     = text.find(kBlockOpen);
+    for (int tried = 0; tried < kMentions && block != std::string_view::npos; ++tried) {
+        if (std::optional<ToolCall> call = call_in_blocks(text, fences, block)) {
+            return CallInText{std::move(*call), std::string(trimmed(text.substr(0, block)))};
         }
+        block = text.find(kBlockOpen, block + kBlockOpen.size());
     }
 
     // gpt-oss: ...to=functions.read_file <|constrain|>json<|message|>{...}<|call|>
@@ -746,7 +1050,9 @@ std::optional<WritingInText> writing_in_text(std::string_view answer) {
             while (line > 0 && (answer[line - 1] == ' ' || answer[line - 1] == '\t')) {
                 --line;
             }
-            if (line == 0 || answer[line - 1] == '\n') {
+            // Or straight after a model's own tag, which is read the same.
+            if (line == 0 || answer[line - 1] == '\n'
+                || (line >= kBlockOpen.size() && answer.substr(line - kBlockOpen.size(), kBlockOpen.size()) == kBlockOpen)) {
                 if (found == std::string_view::npos || at > found) {
                     found = at;
                     verb  = name;
@@ -762,7 +1068,8 @@ std::optional<WritingInText> writing_in_text(std::string_view answer) {
     std::size_t       end   = answer.find('\n', colon);
     WritingInText     writing;
     writing.verb = verb;
-    writing.path = std::string(trimmed(answer.substr(colon + 1, (end == std::string_view::npos ? answer.size() : end) - colon - 1)));
+    writing.path = std::string(
+        without_closing_tags(answer.substr(colon + 1, (end == std::string_view::npos ? answer.size() : end) - colon - 1)));
     if (writing.path.empty() || end == std::string_view::npos) {
         return writing.path.empty() ? std::nullopt : std::optional<WritingInText>(writing);
     }
