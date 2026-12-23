@@ -75,6 +75,7 @@ extern const unsigned int  kMarkSvg_size;
 #include "crucible/session/shelf.hpp"
 #include "crucible/api/surface.hpp"
 #include "crucible/app/starter.hpp"
+#include "crucible/tools/page_calls.hpp"
 #include "crucible/tools/page_storage.hpp"
 #include "crucible/tools/terminal.hpp"
 #include "crucible/tools/workshop.hpp"
@@ -467,6 +468,9 @@ int App::run() {
     // The request is a string of JSON and so is the reply, which keeps the
     // page's side symmetrical with Python's. The page parses it once more;
     // that is cheap and it keeps one encoder.
+    // What a call was answered with is let go of once the page has it: the
+    // library kept it for as long as the window was open. See page_calls.hpp.
+    view.init(std::string(tools::kPageCalls));
     const std::string token = page_token();
     const auto refused = [&view](const std::string& id) {
         view.resolve(id, 0, json{{"ok", false}, {"error", "refused"}}.dump());

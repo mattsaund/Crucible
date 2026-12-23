@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "crucible/tools/page_calls.hpp"
 #include "crucible/tools/page_storage.hpp"
 #include "test_helpers.hpp"
 
@@ -3927,6 +3928,103 @@ TEST(a_made_apps_page_is_served_with_its_storage_before_anything_of_its_own) {
     app.eval("sessionStorage.setItem('tab', '3'); 'set'");
     CHECK_EQ(app.eval("handed.join('|')"), R"(session {"tab":"3"})");
 }
+
+#if defined(CRUCIBLE_WEBVIEW_HEADER)
+/// The script the webview library puts in every page, as it stands in the
+/// header this was built with: the string `create_init_script` makes, with
+/// `sent.push(JSON.parse(message))` for the way a message leaves the page.
+/// Empty when it is not written there the way it was.
+std::string webview_script() {
+    std::ifstream     file(CRUCIBLE_WEBVIEW_HEADER, std::ios::binary);
+    const std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::size_t made  = header.find("std::string create_init_script(");
+    const std::size_t start = header.find("\"(function() {", made);
+    const std::size_t end   = header.find("})()\";", start);
+    if (made == std::string::npos || start == std::string::npos || end == std::string::npos) {
+        return "";
+    }
+    // The text of the literals, which are joined by the name of the function
+    // that posts a message.
+    std::string script;
+    bool        inside = false;
+    for (std::size_t i = start; i < end + 5; ++i) {
+        const char c = header[i];
+        if (c == '"') {
+            inside = !inside;
+        } else if (!inside) {
+            script += header.compare(i, 7, "post_fn") == 0 ? "function (message) { sent.push(JSON.parse(message)); }" : "";
+        } else if (c == '\\') {
+            const char next = header[++i];
+            script += next == 'n' ? "\n" : next == '\n' || next == '\r' ? "" : std::string(1, next);
+        } else {
+            script += c;
+        }
+    }
+    return script;
+}
+
+TEST(what_a_call_was_answered_with_is_let_go_of_once_the_page_has_it) {
+    // The library keeps every call's promise, and so every answer, for as
+    // long as the window is open. Its own script is run here, with ours put
+    // in after it as webview::init does, and calls made through the function
+    // it binds.
+    const std::string theirs = webview_script();
+    CHECK(theirs.find("_promises") != std::string::npos);
+    const std::string page = "var window = this; var sent = []; var said = [];"
+                             "window.crypto = { getRandomValues: function (a) {"
+                             "  for (var i = 0; i < a.length; i++) a[i] = (i * 37 + SEED) & 255; return a; } };"
+                             "function ask(fn) { fn().then(function (v) { said.push('got ' + JSON.stringify(v)); },"
+                             "  function (e) { said.push('failed ' + (e && e.message || JSON.stringify(e))); }); return ''; }"
+                             "function answer(n, status, result) {"
+                             "  window.__webview__.onReply(sent[n].id, status, result); return ''; }";
+    const std::string ours(crucible::tools::kPageCalls);
+    Engine app({"var SEED = 1;", page, theirs, "window.__webview__.onBind('early')", ours,
+                "window.__webview__.onBind('rpc')"});
+    CHECK_EQ(app.load_error(), "");
+    CHECK_EQ(app.eval("String(window.__webview__.unanswered())"), "0");
+
+    // Asked as the library asks: an id, the name bound, and the arguments.
+    app.eval("ask(function () { return rpc('{\"method\":\"about\"}', 'token'); })");
+    app.eval("ask(function () { return early(); })");
+    CHECK_EQ(app.eval("JSON.stringify([sent[0].method, sent[0].params, sent[1].method, sent[1].params])"),
+             R"(["rpc",["{\"method\":\"about\"}","token"],"early",[]])");
+    CHECK_EQ(app.eval("String(sent[0].id !== sent[1].id && typeof sent[0].id === 'string') + ' '"
+                      " + window.__webview__.unanswered()"),
+             "true 2");
+
+    // Answered in any order, each to who asked, and then let go of: an
+    // answer that comes again is nobody's.
+    app.eval("answer(1, 0, '{\"a\":[1,2]}')");
+    CHECK_EQ(app.eval("said.join('|') + ' ' + window.__webview__.unanswered()"), R"(got {"a":[1,2]} 1)");
+    app.eval("answer(1, 0, '7')");
+    app.eval("answer(0, 0, undefined)");
+    CHECK_EQ(app.eval("said.join('|') + ' ' + window.__webview__.unanswered()"), R"(got {"a":[1,2]}|got undefined 0)");
+
+    // One that failed, and one that is not JSON.
+    app.eval("said = []; ask(function () { return rpc('x'); }); ask(function () { return rpc('y'); })");
+    app.eval("answer(2, 1, '\"refused\"')");
+    app.eval("answer(3, 0, '{not json')");
+    CHECK_EQ(app.eval("said.join('|') + ' ' + window.__webview__.unanswered()"),
+             R"(failed "refused"|failed Failed to parse binding result as JSON 0)");
+
+    // A long session of them.
+    app.eval("sent = []; for (var i = 0; i < 2000; i++) { rpc('n' + i); answer(i, 0, '\"' + i + '\"'); } ''");
+    CHECK_EQ(app.eval("sent.length + ' ' + new Set(sent.map(function (m) { return m.id; })).size + ' '"
+                      " + window.__webview__.unanswered()"),
+             "2000 2000 0");
+
+    // The page after a reload is not given what the one before it asked for.
+    Engine next({"var SEED = 2;", page, theirs, ours, "window.__webview__.onBind('rpc')"});
+    next.eval("ask(function () { return rpc('z'); })");
+    const std::string old = app.eval("rpc('last'); sent[sent.length - 1].id");
+    next.eval("window.__webview__.onReply('" + old + "', 0, '\"theirs\"')");
+    CHECK_EQ(next.eval("said.length + ' ' + window.__webview__.unanswered()"), "0 1");
+
+    // Where there is no such bridge there is nothing to replace.
+    Engine bare({"var window = this;", ours});
+    CHECK_EQ(bare.load_error(), "");
+}
+#endif
 
 TEST(the_preview_keeps_what_a_page_puts_in_its_storage_per_project_and_page) {
     // The window hands the page the stand-in, and the frame's document has

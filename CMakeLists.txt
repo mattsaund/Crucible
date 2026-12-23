@@ -567,6 +567,12 @@ if(CRUCIBLE_BUILD_TESTS)
         target_include_directories(crucible_tests PRIVATE ${JSC_INCLUDE_DIRS})
         target_link_libraries(crucible_tests PRIVATE ${JSC_LIBRARIES})
         target_link_directories(crucible_tests PRIVATE ${JSC_LIBRARY_DIRS})
+        # The webview library's own script is read out of its header, to be
+        # run with what replaces part of it (crucible/tools/page_calls.hpp).
+        if(CRUCIBLE_HAS_WEBVIEW)
+            target_compile_definitions(crucible_tests PRIVATE
+                CRUCIBLE_WEBVIEW_HEADER="${webview_SOURCE_DIR}/core/include/webview/webview.h")
+        endif()
     endif()
     # dbghelp turns a crash address into a function name, for the report
     # tests/test_main.cpp prints on Windows -- where a crash otherwise reaches
@@ -728,7 +734,8 @@ if(CRUCIBLE_HAS_WEBVIEW)
     add_executable(crucible-app tools/app_runner.cpp)
     target_link_libraries(crucible-app PRIVATE webview::core_static nlohmann_json::nlohmann_json)
     # webkit_env.hpp, which it shares with Crucible's own window, and
-    # crucible/tools/page_storage.hpp, which it shares with the preview.
+    # crucible/tools/page_storage.hpp and page_calls.hpp, which it shares
+    # with the preview and the window.
     target_include_directories(crucible-app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gui
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/include)
     if(WIN32)

@@ -26,6 +26,9 @@ brought up to the app.
   held the first window for two seconds. The window is drawn first now, and the
   cards answer behind it. Looking for a missing part to download happens behind
   it too.
+- **The window lets go of what it was told once it has it.** It kept every
+  answer the program gave it, each list, file and line of a terminal, for as
+  long as it was open. An app made in Crucible did too.
 - **Memory goes back when a model does, on Linux.** Every load left some sixty
   megabytes behind. Ten minutes of going from one expert to another had Crucible
   at 3.7 GB, and the same test holds steady at under one now.
