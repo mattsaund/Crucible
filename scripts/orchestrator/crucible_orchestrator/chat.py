@@ -515,6 +515,9 @@ JUST_DONE = re.compile(r"\W*(?:done|none|nothing|n/?a)\W*", re.I)
 # that went on to answer properly. Only in capitals and after a full stop, so
 # that "set its status to DONE" is left as it is.
 TRAILING_DONE = re.compile(r"(?:(?<=[.!?:])|(?<=\n))\s*DONE[.!]?\s*$")
+# And the same word as the label on what it then answered: "**DONE:** The page
+# has been written."
+LEADING_DONE = re.compile(r"\A[*_\s]*DONE(?:[*_]*[:.!][*_]*|[*_]+|\s+-+)\s+(?=\S)")
 
 
 def nothing_left(step):
@@ -1413,7 +1416,7 @@ class Turn:
         if workshop and shown:
             finished = REPORTED_AS.sub("", shown)
             if reviews:
-                finished = TRAILING_DONE.sub("", finished).rstrip()
+                finished = LEADING_DONE.sub("", TRAILING_DONE.sub("", finished).rstrip())
             if finished and finished != shown:
                 self.show(reply=finished)
                 shown = finished

@@ -524,6 +524,17 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         core = run(ScriptedCore([said("Sure, here it comes."), said("Leaves fall.")]), prompt="Write a haiku")
         self.assertEqual(len(core.quiet), 1)
 
+    def test_the_word_the_check_asks_for_is_no_label_on_the_answer(self):
+        for said_last, shown in (("**DONE:** The page is there.", "The page is there."),
+                                 ("DONE. The page is there.", "The page is there."),
+                                 ("**DONE**\n\nThe page is there.", "The page is there.")):
+            core = run(Coming([said("I will make the page."), said("WRITE: a.html\n```\n<p>hi</p>\n```"),
+                               said(said_last), said("DONE")],
+                              {"write": {"ok": True, "changed": ["a.html"]}}), prompt="Make a page that says hi")
+            self.assertEqual(core.reply, shown)
+        for as_it_was in ("DONE is the state of the last card now.", "DONE-ness is measured in cards.", "DONE"):
+            self.assertEqual(chat.LEADING_DONE.sub("", as_it_was), as_it_was)
+
     def test_an_edit_reported_as_a_call_is_the_answer(self):
         write = said("WRITE: page.html\n```\ny\n```")
         core = run(Coming([write, said("EDIT: Made the heading of page.html blue, as asked."), said("DONE")],
