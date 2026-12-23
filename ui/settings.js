@@ -959,13 +959,13 @@ function mcpView(c) {
   return `<h2 style="margin-top:1.8rem">MCP SERVERS</h2>
     <div class="hint" style="margin-bottom:.8rem">Programs that give every expert tools. Each runs as you.</div>
     ${servers.length ? `<div class="field">${servers.map(row).join('')}</div>` : ''}
-    <form class="row" data-submit="mcp-add" style="gap:.4rem;flex-wrap:wrap">
+    <form class="row" data-submit="mcp-add" style="gap:.4rem;flex-wrap:wrap;max-width:46rem">
       <input id="mcp-name" data-draft placeholder="name: github" aria-label="Server name" style="flex:0 0 9rem"
              autocomplete="off" spellcheck="false">
       <input id="mcp-command" data-draft placeholder="command: npx -y @modelcontextprotocol/server-github"
-             aria-label="Command" style="flex:1" autocomplete="off" spellcheck="false">
+             aria-label="Command" style="flex:1 1 26rem" autocomplete="off" spellcheck="false">
       <input id="mcp-env" data-draft placeholder="optional: GITHUB_TOKEN=..." aria-label="Environment"
-             style="flex:0 0 14rem" autocomplete="off" spellcheck="false">
+             style="flex:1 1 14rem" autocomplete="off" spellcheck="false">
       <button class="action">Add</button></form>`;
 }
 
