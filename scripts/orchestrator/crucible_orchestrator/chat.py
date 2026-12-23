@@ -280,11 +280,14 @@ REVIEW = ("Before you finish, check your work against what was asked: {}\n\nIf a
 NOT_THERE = ("\n\nNot in the project yet, though the request names {}: {}. If it was asked for, "
              "write it now.")
 
-# And when edits were tried and not one went in, or only spoken of.
+# And when edits were tried and not one went in, or were only spoken of, or the
+# project was looked at and nothing was run that could have changed it. "All files
+# have been modified accordingly", said an expert that had only read one.
 NOTHING_CHANGED = ("\n\nYou have not written or edited any file for this request{}. If it needs one, do it "
                    "now, or tell the person that it was not done.")
 EVERY_ONE_FAILED = ": every edit that was tried failed"
 ONLY_DESCRIBED = re.compile(r"^[ \t]*(?:EDIT|WRITE): \S|^[#*` \t-]*[\w./-]+\.[A-Za-z]\w{0,7}[*`: \t]*\n\s*```", re.M)
+LOOKING = ("list", "read", "find", "note", "logs", "screenshot", "fetch")
 
 # "EDIT: Added a short note.", which is how a small expert reports the edit it
 # made. The words are its answer, and the label is not.
@@ -982,6 +985,7 @@ class Turn:
         rushing = False         # this round follows one that thought for too long
         edits = reviewed_at = 0 # files changed so far, and when it was last checked
         refused = 0             # edits that did not go in
+        looked = ran = 0        # what was only looked at, and what may have changed files itself
         before_check = ""       # what was on screen before the answer being checked
         working = workshop and asks_for_work(params.get("prompt"))
         # The files it names. Those that are not there to begin with are to be
@@ -1240,7 +1244,7 @@ class Turn:
                     missing = steps.not_there(root, wanted)
                     if missing:
                         asked += NOT_THERE.format("it" if len(missing) == 1 else "them", ", ".join(missing))
-                    if not edits and (refused or ONLY_DESCRIBED.search(answer)):
+                    if not edits and (refused or looked and not ran or ONLY_DESCRIBED.search(answer)):
                         asked += NOTHING_CHANGED.format(EVERY_ONE_FAILED if refused else "")
                     log.append({"role": "user", "content": asked})
                     continue
@@ -1317,6 +1321,8 @@ class Turn:
             touched.update(result.get("changed") or [])
             edits += 1 if result.get("changed") else 0
             refused += 1 if kind in ("write", "edit") and not ok else 0
+            looked += 1 if kind in LOOKING else 0
+            ran += 1 if ok and kind not in LOOKING else 0
             done.append({"summary": result.get("summary") or steps.spoken(call),
                          "ok": ok, "changed": result.get("changed") or []})
             repeats.ran(call, result, len(log) - 1)

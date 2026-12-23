@@ -3024,9 +3024,18 @@ namespace {
 /// that to be the file written out again, change and all.
 constexpr double kWrittenOutAgain = 0.7;
 
+/// Whether `text` begins as an HTML page, and with `whole` ends as one too.
+bool is_a_page(const std::string& text, bool whole) {
+    const std::string page = format::to_lower(trim(text));
+    constexpr std::string_view end = "</html>";
+    return (page.rfind("<!doctype html", 0) == 0 || page.rfind("<html", 0) == 0)
+        && (!whole || (page.size() > end.size() && page.compare(page.size() - end.size(), end.size(), end) == 0));
+}
+
 /// The whole new file, from an EDIT that is only a ``` block. Nothing when it is
 /// a part of one, which says nothing about where it goes: most of what the file
-/// has is not in it.
+/// has is not in it. A page from its first tag to its last is all of one, however
+/// little it has in common with the page that is there.
 std::optional<std::string> written_out_again(const std::string& body, const std::optional<std::string>& before) {
     std::vector<std::string> inside;
     std::size_t fences = 0;
@@ -3040,7 +3049,7 @@ std::optional<std::string> written_out_again(const std::string& body, const std:
     if (fences != 2 || inside.empty()) {
         return std::nullopt;
     }
-    if (before) {
+    if (before && !(is_a_page(*before, false) && is_a_page(joined(inside, true), true))) {
         std::map<std::string, std::size_t> there;
         for (const std::string& line : inside) {
             ++there[trim(line)];

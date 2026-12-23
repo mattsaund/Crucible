@@ -494,6 +494,16 @@ class TheCheckBeforeItEnds(unittest.TestCase):
                            said("It is made."), said("DONE")],
                           {"edit": bad, "write": {"ok": True, "changed": ["page.html"]}}), prompt="Make it blue")
         self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+        # And when it only looked. "All files have been modified accordingly",
+        # said an expert that had read one.
+        core = run(Coming([said("READ: page.html"), said("It is blue now."), said("DONE")], {}), prompt="Make it blue")
+        self.assertIn(chat.NOTHING_CHANGED.format(""), core.quiet[-1][-1]["content"])
+        # A command may have changed files itself, and a poem needs none.
+        core = run(Coming([said("RUN: sed -i s/red/blue/ page.html"), said("It is blue now."), said("DONE")], {}),
+                   prompt="Make it blue")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+        core = run(Coming([said("Roses are red."), said("DONE")], {}), prompt="Write a poem")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
 
     def test_an_edit_reported_as_a_call_is_the_answer(self):
         write = said("WRITE: page.html\n```\ny\n```")

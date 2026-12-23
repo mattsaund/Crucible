@@ -291,6 +291,20 @@ TEST(an_edit_that_is_the_whole_file_again_is_taken_as_one) {
         CHECK(error.find("SEARCH/REPLACE") != std::string::npos);
     }
 
+    // A page from its first tag to its last is all of one, however little it
+    // has in common with the page that is there. Over anything but a page it
+    // says nothing about where it goes.
+    const std::string whole = "<!DOCTYPE html>\n<html>\n<body>Another one</body>\n</html>\n";
+    call.content = "```html\n" + whole + "```\n";
+    { std::ofstream(dir.path() / "index.html") << "<!doctype html>\n<html lang=\"en\">\n" + page; }
+    CHECK_EQ(tools::edited_contents(call, settings, error).value_or(""), whole);
+    call.content = "```html\n<!DOCTYPE html>\n<html>\n<body>And the rest as it was\n```\n";
+    CHECK(!tools::edited_contents(call, settings, error).has_value());
+    call.content = "```html\n" + whole + "```\n";
+    { std::ofstream(dir.path() / "app.js") << "let a = 1;\nlet b = 2;\n"; }
+    call.argument = "app.js";
+    CHECK(!tools::edited_contents(call, settings, error).has_value());
+
     // A file that is not there yet is made of it.
     call.argument = "new.css";
     call.content  = "```css\nh1 { color: blue; }\n```\n";
