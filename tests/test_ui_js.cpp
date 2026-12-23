@@ -1515,6 +1515,10 @@ TEST(the_line_beside_an_expert_says_how_it_was_routed_only_when_unusual) {
     CHECK(chosen.find(">93%<") == std::string::npos);
     CHECK(chosen.find("title=\"Chosen by the delegator, 93% sure\"") != std::string::npos);
     CHECK(chosen.find(">swapped in 2.3s<") != std::string::npos);
+    // A turn that failed took its time as well, and what it waited for most
+    // often did not come in.
+    CHECK(page().eval("turnWho({ route: { expert: 'physics', source: 'pinned' }, load_ms: 2300, failed: true })")
+              .find("swapped in") == std::string::npos);
     const std::string pinned = page().eval("turnWho({ route: { expert: 'physics', confidence: 1, source: 'pinned' } })");
     CHECK(pinned.find(">pinned<") == std::string::npos);
     CHECK(pinned.find("100%") == std::string::npos);

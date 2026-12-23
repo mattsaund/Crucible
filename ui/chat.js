@@ -21,8 +21,9 @@ function turnWho(turn) {
   // reply still arriving is doing (liveWho).
   if (route && (route.source === 'keywords' || route.source === 'fallback')) bits.push(route.source);
   // Only when it actually swapped. A turn answered by the model already
-  // resident paid nothing, and a "0.0s" there is noise.
-  if (turn.load_ms > 0) bits.push(`swapped in ${(turn.load_ms / 1000).toFixed(1)}s`);
+  // resident paid nothing, and a "0.0s" there is noise. One that failed has
+  // its time as well, and most often it is that the model did not come in.
+  if (turn.load_ms > 0 && !turn.failed) bits.push(`swapped in ${(turn.load_ms / 1000).toFixed(1)}s`);
   const sure = route && route.confidence > 0 ? `, ${Math.round(route.confidence * 100)}% sure` : '';
   const how = !route ? ''
     : route.source === 'pinned' ? 'Sent to this expert'
