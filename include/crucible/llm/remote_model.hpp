@@ -87,6 +87,8 @@ struct Quirks {
                                      ///< min_p and the repetition penalty too
     bool effort_switches   = false;  ///< hears no switch for thinking but the
                                      ///< effort "none": Ollama
+    bool same_lots         = false;  ///< writes the same reply to the same prompt
+                                     ///< unless told where to start: LiteRT-LM
 
     // The Messages shape, through a gateway that is not Anthropic's own.
     bool no_fallbacks     = false;
@@ -142,9 +144,10 @@ public:
         std::string           model_name = "default_model";  ///< what a request calls the model
         std::filesystem::path model;             ///< the file or folder it serves
         int                   context_tokens = 0;            ///< what it was given
-        bool                  wants_limit    = true;    ///< see runner::Runner, for these three
+        bool                  wants_limit    = true;    ///< see runner::Runner, for these four
         bool                  plain_sampling = false;
         bool                  off_is_none    = false;
+        bool                  same_lots      = false;
     };
 
     /// The model such a server serves. Text only, with the context it was
@@ -282,6 +285,7 @@ struct Event {
 
     int  input_tokens  = -1; ///< the whole prompt, cached or not; -1 when this event did not say
     int  output_tokens = -1;
+    int  thought       = -1; ///< of output_tokens, the ones it thought with
     int  cache_read    = -1; ///< of input_tokens, read from the provider's cache
     int  cache_write   = -1; ///< of input_tokens, written to it
     bool done          = false;
@@ -310,6 +314,13 @@ bool withheld(std::string_view stop);
 /// Whether a refusal says the prompt and the longest reply allowed do not fit
 /// the model's context together.
 bool over_context(std::string_view message);
+
+/// How much of a reply's time went into writing it. `whole` is from the
+/// question to the end, and `seen` from the first of it that was shown. Of its
+/// `tokens`, `hidden` were thought before that by a model that does not show
+/// its thinking and counts it: as fast as the rest, as far as can be told.
+/// 0 for a reply too short to say.
+double writing_ms(double whole, double seen, int tokens, int hidden);
 
 /// Learn from a refused request. True when `quirks` changed, which is the
 /// signal that sending it again is worth doing.

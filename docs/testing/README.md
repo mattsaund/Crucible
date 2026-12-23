@@ -189,7 +189,9 @@ that are Python, and takes a few gigabytes.
    GPTQ-Int8 stand beside BF16, and GPTQ-Int8 names the runtimes that read it,
    which Transformers is not one of. Format EXL3, `turboderp/Qwen3-0.6B-exl3`:
    one option for each size, and 4.0bpw goes to
-   `turboderp/Qwen3-0.6B-exl3-4.0bpw` in the models folder.
+   `turboderp/Qwen3-0.6B-exl3-4.0bpw` in the models folder. Format LiteRT,
+   `litert-community/Qwen3-0.6B`: only the files a computer runs, none made for
+   one phone's chip.
 7. **Delete** one while its model is loaded. The answer that is being written
    is finished first, the model goes back to llama.cpp, and the folder under
    `runtimes/runners` is gone.

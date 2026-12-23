@@ -429,6 +429,46 @@ TEST(a_template_that_reads_a_word_or_two_gives_its_own_default_for_medium) {
     CHECK(cohere.off_is_none);
 }
 
+TEST(a_server_that_hears_only_an_effort_is_switched_by_one) {
+    // Ollama and LiteRT-LM: nothing said to the template reaches it.
+    crucible::remote::ModelFacts facts;
+    facts.reasoning = crucible::reasoning::from_template(kQwen, false);
+    crucible::remote::Quirks quirks;
+    quirks.effort_switches = true;
+    const auto asked = [&](std::string_view effort, std::string_view thinking) {
+        const json body = body_for("http://127.0.0.1:8090/v1", "m", effort, thinking, facts, quirks);
+        CHECK(!body.contains("chat_template_kwargs"));
+        return body.value("reasoning_effort", std::string());
+    };
+    CHECK_EQ(asked("", "off"), std::string("none"));
+    CHECK_EQ(asked("high", "off"), std::string("none"));
+    CHECK_EQ(asked("", "on"), std::string("medium"));   // on is an effort too
+    CHECK_EQ(asked("", ""), std::string());             // and with several, the one it has is its own
+    // With nothing but the switch, nothing said is on: a template may have it
+    // off until it is told, and the menu says it thinks.
+    facts.reasoning.levels.clear();
+    CHECK_EQ(asked("", ""), std::string("medium"));
+    CHECK_EQ(asked("", "off"), std::string("none"));
+}
+
+TEST(a_model_whose_template_a_server_renders_thinks_unless_it_is_told_not_to) {
+    crucible::remote::ModelFacts facts;
+    facts.reasoning = crucible::reasoning::from_template(kQwen, false);
+    const auto said = [&](std::string_view thinking) {
+        const json body = body_for("http://127.0.0.1:8090/v1", "m", "", thinking, facts);
+        return body.contains("chat_template_kwargs") ? body["chat_template_kwargs"].value("enable_thinking", json()) : json();
+    };
+    CHECK(said("") == json(true));
+    CHECK(said("on") == json(true));
+    CHECK(said("off") == json(false));
+    // One that has no such switch is told nothing, and neither is a server
+    // of the user's own, whose template nobody here has read.
+    facts.reasoning = crucible::reasoning::from_template(kPlain, false);
+    CHECK(said("") == json());
+    facts = {};
+    CHECK(said("") == json());
+}
+
 TEST(a_template_mlx_renders_is_told_only_what_its_variables_can_say) {
     using crucible::reasoning::from_template;
     // A block the template opens is shut by a prompt written here, and by

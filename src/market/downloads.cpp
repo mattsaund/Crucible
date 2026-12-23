@@ -310,9 +310,10 @@ void Downloads::run(const std::shared_ptr<Job>& job, std::filesystem::path model
     if (!model(job->download.repo, job->download.format, detail, error)) {
         return fail(error);
     }
-    // A repository of MLX or Safetensors is one option whatever it was called
-    // beside its siblings; what the others hold is told apart by name.
-    const bool whole = job->download.format == Format::Mlx || job->download.format == Format::Safetensors;
+    // A repository of MLX, Safetensors or OpenVINO is one option whatever it
+    // was called beside its siblings; what the others hold is told apart by name.
+    const bool whole = job->download.format == Format::Mlx || job->download.format == Format::Safetensors
+                    || job->download.format == Format::OpenVino;
     const auto found = std::find_if(detail.options.begin(), detail.options.end(), [&](const Option& o) {
         return o.repo == detail.listing.id && (whole || o.name == job->download.option);
     });

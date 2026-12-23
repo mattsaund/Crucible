@@ -7,6 +7,7 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <random>
 
 #include <nlohmann/json.hpp>
 
@@ -401,6 +402,9 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
                 body["repeat_last_n"]           = request.params.repeat_last_n;
             }
         }
+        if (quirks.same_lots) {
+            body["seed"] = std::random_device{}() >> 1;   // for one that reads it with a sign
+        }
     }
     const int limit = request.params.max_tokens > 0 ? request.params.max_tokens
                     : quirks.always_max_tokens       ? kUnboundedReply
@@ -451,17 +455,22 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
             // effort there too, and "none" where that is its way of not
             // thinking.
             const bool templated = profile.source == "template";
-            json       kwargs    = json::object();
+            // Nothing said is on, as it is where Crucible writes the prompt.
+            // Gemma's template has it off until it is told.
+            const bool thinks = on || (templated && profile.can_switch() && !off);
+            json       kwargs = json::object();
             if (quirks.effort_switches) {
                 if (off) {
                     body["reasoning_effort"] = "none";
                 } else if (!effort.empty()) {
                     body["reasoning_effort"] = effort;
+                } else if (thinks && (on || profile.levels.empty())) {
+                    body["reasoning_effort"] = "medium";   // any would do, and one it has to be
                 }
                 break;
             }
-            if ((off || on) && !quirks.no_think_switch) {
-                kwargs["enable_thinking"] = on;
+            if ((off || thinks) && !quirks.no_think_switch) {
+                kwargs["enable_thinking"] = thinks;
                 if (off && templated && profile.off_is_none) {
                     kwargs["reasoning_effort"] = "none";
                 }
@@ -700,6 +709,7 @@ void read_openai_usage(const json& usage, Event& event) {
     event.output_tokens = int_at(usage, "completion_tokens", -1);
     // Part of prompt_tokens, not beside it, and billed for less.
     event.cache_read    = int_at(child(usage, "prompt_tokens_details"), "cached_tokens", -1);
+    event.thought       = int_at(child(usage, "completion_tokens_details"), "reasoning_tokens", -1);
 }
 
 }  // namespace
@@ -842,6 +852,16 @@ bool over_context(std::string_view message) {
     return contains(said, "context")
         && (contains(said, "max_tokens") || contains(said, "maximum context") || contains(said, "context length")
             || contains(said, "context window") || contains(said, "completion"));
+}
+
+double writing_ms(double whole, double seen, int tokens, int hidden) {
+    constexpr int kAny    = 4;    // fewer come all at once, "Paris" at 1300 a second
+    constexpr int kEnough = 16;   // fewer say too little of how fast the rest were
+    const int     shown   = tokens - std::max(hidden, 0);
+    if (hidden > 0) {
+        return shown < kEnough ? whole : std::min(whole, seen * tokens / shown);
+    }
+    return tokens > 0 && tokens < kAny ? 0.0 : seen;
 }
 
 bool adapt(Quirks& quirks, std::string_view kind, std::string_view message) {
@@ -1462,10 +1482,12 @@ private:
         const Clock::time_point started = Clock::now();
         Clock::time_point       first_piece{};
         bool        any_piece    = false;
+        bool        any_thought  = false;   // whether what it thought was shown
         bool        framed       = false;   // whether anything came as a stream's event
         bool        canceled     = false;
         int         input_tokens = -1;
         int         output_tokens = -1;
+        int         thought      = 0;
         int         cache_read   = 0;
         int         cache_write  = 0;
         std::size_t answer_bytes = 0;
@@ -1490,6 +1512,7 @@ private:
             }
             if (!event.reasoning.empty()) {
                 piece();
+                any_thought = true;
                 if (sink.on_reasoning) {
                     sink.on_reasoning(event.reasoning);
                 }
@@ -1512,6 +1535,7 @@ private:
             if (!event.error.empty())       { stream_error = event.error; }
             if (event.input_tokens >= 0)    { input_tokens = event.input_tokens; }
             if (event.output_tokens >= 0)   { output_tokens = event.output_tokens; }
+            if (event.thought >= 0)         { thought = event.thought; }
             if (event.cache_read >= 0)      { cache_read = event.cache_read; }
             if (event.cache_write >= 0)     { cache_write = event.cache_write; }
         };
@@ -1552,8 +1576,11 @@ private:
             return std::chrono::duration<double, std::milli>(to - from).count();
         };
         GenerationStats& stats = result.stats;
-        stats.prompt_ms     += ms(started, any_piece ? first_piece : ended);
-        stats.output_ms     += any_piece ? ms(first_piece, ended) : 0.0;
+        const double     whole = ms(started, ended);
+        const double     wrote = detail::writing_ms(whole, any_piece ? ms(first_piece, ended) : 0.0, output_tokens,
+                                                    any_thought ? 0 : thought);
+        stats.prompt_ms     += whole - wrote;
+        stats.output_ms     += wrote;
         stats.prompt_tokens  = input_tokens >= 0 ? input_tokens
                                                  : detail::estimate_tokens(request.messages);
         // A provider that would not say gets the same rough arithmetic the
@@ -1645,7 +1672,10 @@ private:
                 }
             }
         }
-        stats.hit_limit = stop == "max_tokens" || stop == "length";
+        // LiteRT-LM calls a reply it cut at the limit finished like any other,
+        // so a server on this machine is taken at its count as well.
+        const int most  = request.params.max_tokens;
+        stats.hit_limit = stop == "max_tokens" || stop == "length" || (serial_ && most > 0 && output_tokens >= most);
         return false;
     }
 
@@ -1807,7 +1837,7 @@ ChatModel* Hub::local_server(const LocalServer& server) {
     }
     // What its template takes, which the server renders: read without the
     // lock, since a template is rendered a dozen times to find out.
-    const reasoning::Profile takes = reasoning::of_local_model(server.model);
+    const reasoning::Profile takes = reasoning::of_local_model(server.model, /*shut_here=*/false);
     const std::lock_guard<std::mutex> lock(impl_->mutex);
     auto found = impl_->clients.find(key);
     if (found == impl_->clients.end()) {
@@ -1824,6 +1854,7 @@ ChatModel* Hub::local_server(const LocalServer& server) {
         quirks.always_max_tokens = server.wants_limit;
         quirks.local_sampling    = !server.plain_sampling;
         quirks.effort_switches   = server.off_is_none;
+        quirks.same_lots         = server.same_lots;
         found = impl_->clients
                     .emplace(key, std::make_unique<Client>(provider, server.model_name, impl_->flight,
                                                            facts, quirks, true))

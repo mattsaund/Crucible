@@ -39,6 +39,10 @@ struct Placement {
     std::vector<Card> cards;          ///< empty: it does not go on a card
     bool              fits = false;   ///< there is room now
     bool              ever = false;   ///< there would be, with nothing else on them
+
+    /// It goes on a card and there is no room now: what is there would have to
+    /// go. Nothing has to for one that runs on the processor.
+    bool crowded() const { return !fits && !cards.empty(); }
 };
 Placement place(std::uint64_t bytes, const std::vector<Card>& cards, bool divides);
 

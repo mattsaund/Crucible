@@ -28,11 +28,14 @@ std::string text_of(const json& params, const char* key) {
     return found != params.end() && found->is_string() ? found->get<std::string>() : std::string();
 }
 
-json listing_json(const market::Listing& l) {
+json listing_json(const market::Listing& l, market::Format format) {
+    // Only a GGUF is shown pictures here: whatever runs the others is asked in
+    // words alone, see remote::Hub::local_server.
+    const bool vision = l.vision && format == market::Format::Gguf;
     return json{{"id", l.id}, {"author", l.author}, {"name", l.name},
                 {"downloads", l.downloads}, {"likes", l.likes}, {"updated", l.updated},
                 {"params_b", l.params_b}, {"architecture", l.architecture}, {"context", l.context},
-                {"pipeline", l.pipeline}, {"vision", l.vision}, {"tools", l.tools},
+                {"pipeline", l.pipeline}, {"vision", vision}, {"tools", l.tools},
                 {"reasoning", l.reasoning}, {"gated", l.gated}, {"license", l.license},
                 {"base_model", l.base_model}, {"logo", market::logo_key(l)}};
 }
@@ -62,8 +65,8 @@ RunBy run_by(market::Format format, const Config& config, std::string_view metho
     if (out.lacks.empty() && out.runner->needs != nullptr) {
         out.lacks = out.runner->needs(runner::machine_here());
     }
-    const bool fetched = out.runner->source == runner::Source::Release || out.runner->source == runner::Source::Packages;
-    if (out.lacks.empty() && fetched && !runner::installed(out.runner->id)) {
+    // MLX's own models are left at that on any Mac, for the same reason.
+    if (out.lacks.empty() && format != market::Format::Mlx && !runner::unavailable(*out.runner).empty()) {
         out.lacks       = runner::lacking(format, method);
         out.installable = true;
     }
@@ -84,11 +87,11 @@ Reply market_formats(const json&, const Scene& scene) {
 
 /// A page of a search: the first, or the one the last page said was next.
 Reply market_search(const json& params, const Scene&) {
-    const market::Sort sort = market::sort_from_id(text_of(params, "sort"));
-    std::string url = text_of(params, "next");
+    const market::Sort   sort   = market::sort_from_id(text_of(params, "sort"));
+    const market::Format format = market::format_from_id(text_of(params, "format"));
+    std::string          url    = text_of(params, "next");
     if (url.empty()) {
-        url = market::search_url(text_of(params, "query"), market::format_from_id(text_of(params, "format")),
-                                 sort, 40);
+        url = market::search_url(text_of(params, "query"), format, sort, 40);
     }
     market::Page page;
     std::string  error;
@@ -102,7 +105,7 @@ Reply market_search(const json& params, const Scene&) {
     market::remember_logos(page.listings);
     json listings = json::array();
     for (const market::Listing& listing : page.listings) {
-        listings.push_back(listing_json(listing));
+        listings.push_back(listing_json(listing, format));
     }
     return good(json{{"listings", std::move(listings)}, {"next", page.next}});
 }
@@ -187,15 +190,18 @@ Reply market_model(const json& params, const Scene& scene) {
             }
             one["names"] = std::move(names);
         } else {
-            // What the models folder calls it, which is what an expert is given.
-            one["folder"] = folder.lexically_relative(models).generic_string();
+            // What the models folder calls it, which is what an expert is given:
+            // the folder, or the one file it is.
+            const bool file = format == market::Format::LiteRt && !option.files.empty();
+            one["folder"]   = (file ? market::landing(folder, option.files.front(), format) : folder)
+                                .lexically_relative(models).generic_string();
         }
         options.push_back(std::move(one));
     }
     if (best >= 0) {
         options[static_cast<std::size_t>(best)]["recommended"] = true;
     }
-    json out          = listing_json(detail.listing);
+    json out          = listing_json(detail.listing, format);
     out["format"]     = std::string(market::format_id(format));
     out["options"]    = std::move(options);
     out["machine"]    = json{{"vram", machine.vram}, {"ram", machine.ram}, {"gpus", machine.gpus},

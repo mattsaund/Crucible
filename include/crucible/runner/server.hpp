@@ -16,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,6 +46,11 @@ std::string unavailable(const Runner& runner);
 /// Null when nothing reads the format. One that does not take `method`, how
 /// the model's weights were rounded off, is passed over for one that does.
 const Runner* choose(Format format, std::string_view own, std::string_view standing, std::string_view method = {});
+
+/// The same for the model at `model`, out of `standing`, what is chosen for
+/// each format by its id.
+const Runner* choose_for(const std::filesystem::path& model, std::string_view own,
+                         const std::map<std::string, std::string>& standing);
 
 /// "Transformers does not run AWQ models", or empty when it does.
 std::string refusal(const Runner& runner, std::string_view method);

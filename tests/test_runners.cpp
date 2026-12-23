@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "crucible/llm/chat_model.hpp"
+#include "crucible/llm/reasoning.hpp"
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/runner/cards.hpp"
 #include "crucible/runner/catalog.hpp"
@@ -166,7 +167,7 @@ runner::Server::Ask ask_for(const std::filesystem::path& model) {
 }
 
 /// One question to whatever `server` serves, through the client a chat uses.
-ChatResult question(remote::Hub& hub, const runner::Server& server, std::string& answer) {
+ChatResult question(remote::Hub& hub, const runner::Server& server, std::string& answer, int longest = 32) {
     remote::Hub::LocalServer local;
     local.base_url       = server.base_url();
     local.id             = "smallm";
@@ -177,7 +178,7 @@ ChatResult question(remote::Hub& hub, const runner::Server& server, std::string&
     ChatModel*                     model = hub.local_server(local);
     const std::vector<ChatMessage> messages{{"user", "Hello?"}};
     ModelParams                    params;
-    params.max_tokens = 32;
+    params.max_tokens = longest;
     ChatSink sink;
     sink.on_text = [&answer](std::string_view text) { answer += text; };
     return model->chat(ChatRequest{messages, params, ""}, sink);
@@ -340,6 +341,10 @@ TEST(a_model_goes_on_the_first_card_it_fits_on) {
     // And more than there is anywhere still goes: the rest is the
     // processor's.
     CHECK(!runner::place(90 * kGiB, chosen, true).fits);
+    // What is on the cards is only in the way of what goes there.
+    CHECK(runner::place(90 * kGiB, chosen, true).crowded());
+    CHECK(!small.crowded());
+    CHECK(!runner::place(4 * kGiB, {}, false).crowded());
     CHECK_EQ(runner::place(90 * kGiB, chosen, true).cards.size(), std::size_t{2});
     CHECK(runner::place(kGiB, {}, true).cards.empty());
 }
@@ -364,6 +369,10 @@ TEST(a_runtime_is_given_the_cards_it_can_use_and_no_others) {
     for (const char* id : {"smallm", "koboldcpp", "llamafile", "ollama"}) {
         CHECK_EQ(names(id, nvidia), std::string("Radeon GeForce"));
     }
+    CHECK_EQ(names("litert", nvidia), std::string("Radeon GeForce"));
+    CHECK_EQ(names("openvino", nvidia), std::string());   // Intel's alone
+    CHECK_EQ(runner::usable(*runner::find("openvino"), {{"Intel(R) Arc(tm) B580 Graphics (BMG G21)", "", "0000:03:00.0", 0, 0}}, amd).size(),
+             std::size_t{1});
     // Its build for NVIDIA's cards knows no others. The other knows them all.
     CHECK_EQ(names("llama-server", nvidia), std::string("GeForce"));
     CHECK_EQ(names("llama-server", amd), std::string("Radeon GeForce"));
@@ -624,6 +633,7 @@ TEST(every_runtime_is_started_for_this_machine_alone_and_with_the_context_asked_
     const TempDir dir;
     const ScopedDataHome home(dir.path() / "data");
     write(dir.path() / "m.gguf", "GGUF");
+    write(dir.path() / "m, 2.litertlm", "LITERTLM");
     write(dir.path() / "folder" / "config.json", "{}");
     write(dir.path() / "folder" / "model.safetensors", weights("pt"));
     for (const runner::Runner& one : runner::catalog()) {
@@ -638,7 +648,8 @@ TEST(every_runtime_is_started_for_this_machine_alone_and_with_the_context_asked_
         launch.folder  = dir.path() / "installed" / std::string(one.id);
         launch.program = launch.folder / "bin" / "program";
         launch.format  = one.reads.front();
-        launch.model   = launch.format == Format::Gguf ? dir.path() / "m.gguf" : dir.path() / "folder";
+        launch.model   = launch.format == Format::Gguf     ? dir.path() / "m.gguf"
+                       : launch.format == Format::LiteRt ? dir.path() / "m, 2.litertlm" : dir.path() / "folder";
         launch.port    = 4321;
         launch.context = 5000;
         launch.work    = dir.path() / "work";
@@ -663,7 +674,7 @@ TEST(every_runtime_is_started_for_this_machine_alone_and_with_the_context_asked_
                 all += part + " ";
             }
             for (const auto& file : std::filesystem::directory_iterator(launch.work)) {
-                if (file.path().extension() == ".yml") {
+                if (const std::string kind = file.path().extension().string(); kind == ".yml" || kind == ".json" || kind == ".py") {
                     all += read(file.path());
                 }
             }
@@ -675,6 +686,156 @@ TEST(every_runtime_is_started_for_this_machine_alone_and_with_the_context_asked_
             CHECK(all.find("0.0.0.0") == std::string::npos);
         }
     }
+}
+
+/// A .litertlm file as far as it is read: the list of its sections, with the
+/// one about the model in it, and that section with the tokens it is for and
+/// the chat template.
+std::string litert(std::uint64_t tokens, const std::string& chat_template = {}) {
+    const auto number = [](std::uint64_t value, int wide) {
+        std::string out;
+        for (int i = 0; i < wide; ++i) {
+            out += static_cast<char>(value >> (8 * i) & 255U);
+        }
+        return out;
+    };
+    const auto varint = [](std::uint64_t value) {
+        std::string out;
+        for (; value > 127; value >>= 7) {
+            out += static_cast<char>((value & 127U) | 128U);
+        }
+        return out + static_cast<char>(value);
+    };
+    std::string about("\x0a\x03one", 5);   // a field of text, which is passed over
+    about += '\x28' + varint(tokens);      // the fifth, a number
+    if (!chat_template.empty()) {
+        about += '\x3a' + varint(chat_template.size()) + chat_template;   // the seventh
+    }
+    std::string list;
+    list += number(12, 4) + number(8, 2) + number(8, 2) + number(0, 2) + number(4, 2);   // the root is at 12: its second field at 4
+    list += number(8, 4) + number(12, 4);                                                // at 12, the sections at 28
+    list += number(6, 2) + number(8, 2) + number(4, 2) + number(0, 2);
+    list += number(8, 4) + number(4, 4);                                                 // at 28, their list at 36
+    list += number(2, 4) + number(24, 4) + number(44, 4);                                // two of them, at 64 and 88
+    list += number(12, 2) + number(24, 2) + number(0, 2) + number(4, 2) + number(12, 2) + number(20, 2) + number(0, 4);
+    list += number(16, 4) + number(0, 8) + number(9, 8) + number(3, 1) + number(0, 3);   // at 64, one of weights
+    list += number(40, 4) + number(256, 8) + number(256 + about.size(), 8) + number(5, 1);
+    std::string file = "LITERTLM" + number(1, 4) + number(9, 4) + number(0, 4) + number(0, 4) + number(32 + list.size(), 8) + list;
+    file.resize(256, '\0');
+    return file + about;
+}
+
+TEST(a_model_is_given_no_more_context_than_it_was_made_for) {
+    const TempDir dir;
+    const auto    limit = [&dir](const char* name, const std::string& text) {
+        write(dir.path() / name, text);
+        return runner::context_limit(dir.path() / name);
+    };
+    CHECK_EQ(limit("qwen.litertlm", litert(4096)), std::uint64_t{4096});
+    // Where its name says less, less is what it holds.
+    CHECK_EQ(limit("lfm_int8_ekv2048.litertlm", litert(4096)), std::uint64_t{2048});
+    CHECK_EQ(limit("granite_ekv4096.litertlm", litert(1280)), std::uint64_t{1280});
+    CHECK_EQ(limit("gemma_ekv1024.litertlm", "LITERTLM"), std::uint64_t{1024});
+    CHECK_EQ(limit("gemma.litertlm", litert(0)), std::uint64_t{0});
+    // Cut off anywhere it says nothing, and what is not one at all is not read.
+    for (std::size_t size = 0; size < 262; ++size) {
+        CHECK_EQ(limit("cut.litertlm", litert(4096).substr(0, size)), std::uint64_t{0});
+    }
+    std::string astray = litert(4096);
+    for (std::size_t i = 32; i < 140; ++i) {
+        astray[i] = '\xff';
+    }
+    CHECK_EQ(limit("astray.litertlm", astray), std::uint64_t{0});
+
+    write(dir.path() / "a" / "model.safetensors", weights("pt"));
+    write(dir.path() / "a" / "config.json", R"({"max_position_embeddings": 2048})");
+    CHECK_EQ(runner::context_limit(dir.path() / "a"), std::uint64_t{2048});
+    write(dir.path() / "b" / "model.safetensors", weights("pt"));
+    write(dir.path() / "b" / "config.json", R"({"text_config": {"max_position_embeddings": 131072}})");
+    CHECK_EQ(runner::context_limit(dir.path() / "b"), std::uint64_t{131072});
+    write(dir.path() / "c" / "model.safetensors", weights("pt"));
+    write(dir.path() / "c" / "config.json", "{}");
+    CHECK_EQ(runner::context_limit(dir.path() / "c"), std::uint64_t{0});
+    CHECK_EQ(limit("m.gguf", "GGUF"), std::uint64_t{0});   // whatever runs it reads that itself
+}
+
+TEST(a_model_in_a_litert_file_thinks_as_its_template_says) {
+    const TempDir     dir;
+    const std::string qwen = R"({%- for message in messages -%}
+{{- '<|im_start|>' + message.role + '\n' -}}
+{%- for item in message.content -%}{%- if item['type'] == 'text' -%}{{- item['text'] -}}{%- endif -%}{%- endfor -%}
+{{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}
+{%- if not enable_thinking | default(true) -%}{{- '<think>\n\n</think>\n\n' -}}{%- endif -%}
+{%- endif -%})";
+    const auto file = dir.path() / "qwen.litertlm";
+    write(file, litert(4096, qwen));
+    CHECK_EQ(runner::litert_template(file), qwen);
+    CHECK_EQ(runner::context_limit(file), std::uint64_t{4096});
+    CHECK(reasoning::of_local_model(file, false).can_switch());
+    // One that opens its thinking whatever it is told: only a prompt written
+    // here can shut it, and here the server writes it.
+    const auto opens = dir.path() / "opens.litertlm";
+    write(opens, litert(4096, R"({%- for message in messages -%}
+{%- if message.role == 'user' -%}{{- '<|User|>' + message.content -}}
+{%- elif message.role == 'assistant' -%}
+{%- set content = message.content -%}
+{%- if '</think>' in content -%}{%- set content = content.split('</think>')[-1] -%}{%- endif -%}
+{{- '<|Assistant|>' + content + '<|end|>' -}}
+{%- else -%}{{- message.content -}}{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|Assistant|><think>\n' -}}{%- endif -%})"));
+    CHECK(reasoning::of_local_model(opens, true).can_switch());
+    CHECK(reasoning::of_local_model(opens, false).thinking == reasoning::Thinking::Always);
+    write(dir.path() / "plain.litertlm", litert(4096));
+    CHECK_EQ(runner::litert_template(dir.path() / "plain.litertlm"), std::string());
+    CHECK(reasoning::of_local_model(dir.path() / "plain.litertlm", false).thinking == reasoning::Thinking::None);
+}
+
+TEST(litert_keeps_what_it_makes_of_the_last_two_models) {
+    const TempDir  dir;
+    runner::Launch launch;
+    launch.folder  = dir.path() / "installed";
+    launch.program = launch.folder / "bin" / "python";
+    launch.work    = dir.path() / "work";
+    launch.port    = 4321;
+    std::filesystem::create_directories(launch.work);
+    const std::filesystem::path kept = launch.folder / "kept" / "models";
+    std::vector<std::string>    asked;
+    for (const char* name : {"one.litertlm", "two, 2.litertlm", "three.litertlm"}) {
+        launch.model = dir.path() / name;
+        write(launch.model, name);
+        runner::Command command;
+        std::string     error;
+        CHECK(runner::find("litert")->command(launch, command, error));
+        CHECK_EQ(error, std::string());
+        // A request's name for a model ends at a comma, so there is none.
+        CHECK(command.model.find(',') == std::string::npos);
+        CHECK_EQ(read(kept / command.model / "model.litertlm"), std::string(name));
+        asked.push_back(command.model);
+        std::filesystem::last_write_time(kept / command.model, std::filesystem::file_time_type::clock::now()
+                                                                   - std::chrono::hours(10 - static_cast<int>(asked.size())));
+    }
+    CHECK(!std::filesystem::exists(kept / asked[0]));
+    CHECK(std::filesystem::exists(kept / asked[1]) && std::filesystem::exists(kept / asked[2]));
+    CHECK(std::filesystem::exists(launch.model));   // the model itself is nobody's to delete
+    CHECK(json::parse(read(launch.work / "config.json"))["default"]["backend"] == "cpu");
+    // In full precision on a card with the room for it.
+    const auto on = [&launch](const runner::Card& card) {
+        launch.cards = {card};
+        runner::Command command;
+        std::string     error;
+        CHECK(runner::find("litert")->command(launch, command, error));
+        return json::parse(read(launch.work / "config.json"))["default"];
+    };
+    const std::uint64_t gigabyte = std::uint64_t{1} << 30;
+    const json          roomy    = on({"NVIDIA card", "GPU-x", "", 16 * gigabyte, 15 * gigabyte});
+    CHECK_EQ(roomy.value("backend", ""), std::string("gpu"));
+    CHECK_EQ(roomy.value("activation_data_type", ""), std::string("fp32"));
+    const json full = on({"NVIDIA card", "GPU-x", "", 16 * gigabyte, gigabyte});
+    CHECK_EQ(full.value("backend", ""), std::string("gpu"));
+    CHECK(!full.contains("activation_data_type"));
 }
 
 TEST(a_runtime_that_takes_a_share_of_the_card_is_told_what_the_model_needs) {
@@ -961,6 +1122,9 @@ TEST(a_model_is_served_by_a_runtime_and_answers) {
     CHECK_EQ(result.error, std::string());
     CHECK_EQ(answer, std::string("Four words were said."));
     CHECK_EQ(result.stats.output_tokens, 5);
+    // It says every reply is finished, and one as long as it might be is not.
+    CHECK(!result.stats.hit_limit);
+    CHECK(question(hub, server, answer, 5).stats.hit_limit);
 
     // A home of its own, so no login of the user's is in it, and no key of
     // theirs in what it was started with.

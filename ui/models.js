@@ -388,12 +388,12 @@ function sortPicker() {
 
 views.models = () => {
   const m = market();
+  // A page can have nothing on it to run, and the next one something.
+  const further = m.next ? `<button class="action wide" data-act="market-more" ${m.more ? 'disabled' : ''}>${
+    m.more ? 'Reading...' : 'More'}</button>` : '';
   const results = m.results === null
     ? `<div class="status">${m.loading ? 'Searching...' : ''}</div>`
-    : m.results.length ? m.results.map(resultRow).join('')
-                       + (m.next ? `<button class="action wide" data-act="market-more" ${m.more ? 'disabled' : ''}>${
-                           m.more ? 'Reading...' : 'More'}</button>` : '')
-    : '<div class="status">Nothing found.</div>';
+    : m.results.map(resultRow).join('') + further || '<div class="status">Nothing found.</div>';
   const downloads = downloadsNow();
   return sideView() + `<div class="pane"><div class="market">
       <div class="market-list">
@@ -469,14 +469,14 @@ actions['market-more'] = () => {
   const asked = m.asked;
   m.more = true;
   render();
-  call('market.search', { next: m.next, sort: m.sort })
+  call('market.search', { next: m.next, format: m.format, sort: m.sort })
     .then((page) => {
       if (asked !== m.asked) return;
       m.results = m.results.concat(page.listings);
       m.next = page.next;
       askLogos(page.listings);
     })
-    .catch((error) => { m.error = error.message; })
+    .catch((error) => { if (asked === m.asked) m.error = error.message; })
     .finally(() => { m.more = false; render(); });
 };
 

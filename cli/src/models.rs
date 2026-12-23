@@ -23,7 +23,6 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 const SORTS: [(&str, &str); 4] = [("best", "Best match"), ("downloads", "Most downloads"), ("likes", "Most likes"), ("updated", "Recently updated")];
-const FORMATS: [&str; 4] = ["gguf", "mlx", "safetensors", "exl3"];
 const TABS: [&str; 2] = ["Hugging Face", "On this machine"];
 const HUB: usize = 0;
 
@@ -34,7 +33,7 @@ pub struct Models {
     typing: bool,
     /// When the search was last changed: it is asked once the typing stops.
     typed: Option<Instant>,
-    format: &'static str,
+    format: String,
     sort: usize,
     results: Option<Vec<Value>>,
     next: String,
@@ -65,7 +64,7 @@ impl Models {
             query: Composer::with(query, false),
             typing: true,
             typed: None,
-            format: if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "mlx" } else { "gguf" },
+            format: if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "mlx" } else { "gguf" }.into(),
             sort: 0,
             results: None,
             next: String::new(),
@@ -110,7 +109,7 @@ fn page(app: &mut App) -> Option<&mut Models> {
 pub fn show(app: &mut App, query: &str, repo: &str, file: &str) {
     let mut m = Models::new(query);
     if !repo.is_empty() || !query.is_empty() {
-        m.format = "gguf";
+        m.format = "gguf".into();
     }
     m.typing = query.is_empty();
     app.go(Screen::Models(Box::new(m)));
@@ -147,6 +146,7 @@ fn search(app: &mut App) {
             Ok(reply) => {
                 m.results = Some(items_of(&reply, "listings").to_vec());
                 m.next = s(&reply, "next");
+                more(app);   // a page can have nothing on it to run, and the next one something
             }
             Err(error) => {
                 m.results = Some(Vec::new());
@@ -166,7 +166,7 @@ fn more(app: &mut App) {
     }
     m.loading = true;
     let asked = m.asked;
-    let params = json!({"next": m.next, "sort": SORTS[m.sort].0});
+    let params = json!({"next": m.next, "format": m.format, "sort": SORTS[m.sort].0});
     app.call("market.search", params, move |app, result| {
         let Some(m) = page(app).filter(|m| m.asked == asked) else { return };
         m.loading = false;
@@ -410,22 +410,15 @@ fn give(app: &mut App, name: String) {
 
 // --- keys -------------------------------------------------------------------------
 
-/// What it still takes to run a format's models here. Nothing when something
-/// runs them.
-fn lacks(app: &App, format: &str) -> String {
-    let all = app.data.get("market.formats").map_or(&[][..], |f| items_of(f, "formats"));
-    all.iter().find(|f| s(f, "id") == format).map(|f| s(f, "lacks")).unwrap_or_default()
-}
-
-/// What the models are kept as: each format has runtimes of its own.
+/// What the models are kept as: each format has runtimes of its own, and
+/// says what it still takes to run its models here.
 fn pick_format(app: &mut App) {
-    let Some(m) = page(app) else { return };
-    let on = m.format;
-    let items = FORMATS.iter().map(|id| Item::new(&format_name(id), id).hint(&lacks(app, id)).on(*id == on)).collect();
+    let Some(on) = page(app).map(|m| m.format.clone()) else { return };
+    let all = app.data.get("market.formats").map_or(&[][..], |f| items_of(f, "formats"));
+    let items = all.iter().map(|f| Item::new(&s(f, "name"), &s(f, "id")).hint(&s(f, "lacks")).on(s(f, "id") == on)).collect();
     app.pick("Format", items, |app, item| {
-        let Some(m) = page(app) else { return };
-        let Some(format) = FORMATS.into_iter().find(|id| *id == item.value && *id != m.format) else { return };
-        m.format = format;
+        let Some(m) = page(app).filter(|m| m.format != item.value) else { return };
+        m.format = item.value.clone();
         m.open.clear();
         m.detail = None;
         m.in_view = false;
@@ -733,7 +726,7 @@ fn detail_rows(app: &App) -> Vec<Row> {
     rows.push(Row::head("DOWNLOAD"));
     let options = m.options();
     if options.is_empty() {
-        rows.push(Row::note(&format!("Nothing to download as {}", format_name(m.format))));
+        rows.push(Row::note(&format!("Nothing to download as {}", format_name(&m.format))));
     }
     let names = options.iter().map(|o| text::width(&s(o, "name"))).max().unwrap_or(0).clamp(6, cols.saturating_sub(28).max(6));
     for o in options {
@@ -872,7 +865,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     // What is searched for, how, and whether it is being asked.
     let mut line = vec![Span::raw(" ".repeat(chrome::EDGE)), Span::styled("/ ", if m.typing { theme::flame() } else { theme::faint() })];
-    let state = joined(&[if m.loading { "searching".into() } else { String::new() }, format_name(m.format), SORTS[m.sort].1.to_string()], "   ");
+    let state = joined(&[if m.loading { "searching".into() } else { String::new() }, format_name(&m.format), SORTS[m.sort].1.to_string()], "   ");
     let from = line_width(&line);
     let room = cols.saturating_sub(from + state.len() + 3).max(8);
     let (_, caret) = m.query.caret(10_000);
@@ -1140,11 +1133,14 @@ mod tests {
     #[test]
     fn a_format_is_chosen_from_the_ones_there_are_each_with_what_it_lacks() {
         let mut app = at_models();
-        page(&mut app).unwrap().format = "gguf";
+        page(&mut app).unwrap().format = "gguf".into();
         page(&mut app).unwrap().typing = false;
         press(&mut app, KeyCode::Char('f'));
         let row = |name: &str, hint: &str| (name.to_string(), hint.to_string());
-        assert_eq!(menu(&app), vec![row("GGUF", ""), row("MLX", "Apple silicon only"), row("Safetensors", "Needs a runtime"), row("EXL3", "Needs gcc or clang")]);
+        assert_eq!(
+            menu(&app),
+            vec![row("GGUF", ""), row("MLX", "Apple silicon only"), row("Safetensors", "Needs a runtime"), row("EXL3", "Needs gcc or clang"), row("LiteRT", "Needs LiteRT-LM"), row("OpenVINO", "Needs OpenVINO")]
+        );
         // The chosen one is searched for at once.
         app.handle(crate::engine::Msg::Term(ratatui::crossterm::event::Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))));
         app.handle(crate::engine::Msg::Term(ratatui::crossterm::event::Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))));
@@ -1152,6 +1148,14 @@ mod tests {
         assert_eq!(page(&mut app).unwrap().format, "safetensors");
         let search = app.engine.asked.iter().find(|(_, method, _)| method == "market.search").unwrap();
         assert_eq!(s(&search.2, "format"), "safetensors");
+        // And its next page is asked for in it too.
+        let m = page(&mut app).unwrap();
+        m.loading = false;
+        m.next = "the-page-after".into();
+        m.results = Some(Vec::new());
+        more(&mut app);
+        let after = app.engine.asked.iter().find(|(_, _, params)| s(params, "next") == "the-page-after").unwrap();
+        assert_eq!(s(&after.2, "format"), "safetensors");
     }
 
     #[test]

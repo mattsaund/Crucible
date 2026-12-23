@@ -17,6 +17,7 @@
 #include <common/chat.h>
 #include <nlohmann/json.hpp>
 
+#include "crucible/runner/format.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/gguf.hpp"
 
@@ -267,10 +268,13 @@ Profile from_template(const std::string& source, bool shut_here) {
     }
 
     // --- thinking -------------------------------------------------------------
-    const bool thinks = plain->supports_thinking || harmony || none_apart || !profile.levels.empty();
+    const std::optional<common_chat_params> off = render(std::nullopt, false);
+    const bool switched = off && off->prompt.str() != written;
+    // One that writes another prompt with it off thinks, whether or not
+    // llama.cpp could make out how: a LiteRT file's Qwen, which leaves the
+    // tags to the runtime.
+    const bool thinks = plain->supports_thinking || harmony || none_apart || switched || !profile.levels.empty();
     if (thinks) {
-        const std::optional<common_chat_params> off = render(std::nullopt, false);
-        const bool switched = off && off->prompt.str() != written;
         // Only where the prompt is written here: a server rendering the
         // template itself leaves the block open.
         const bool opened   = shut_here && plain->supports_thinking && !plain->thinking_start_tag.empty()
@@ -293,8 +297,8 @@ Profile from_template(const std::string& source, bool shut_here) {
 
 namespace {
 
-/// The chat template a model on this machine was made with: a GGUF's own,
-/// or an MLX folder's, which is in chat_template.jinja or in
+/// The chat template a model on this machine was made with: a GGUF's own, a
+/// LiteRT file's, or a folder's, which is in chat_template.jinja or in
 /// tokenizer_config.json. Empty when it has none to read.
 std::string template_of(const std::filesystem::path& path) {
     std::error_code ec;
@@ -321,35 +325,39 @@ std::string template_of(const std::filesystem::path& path) {
         }
         return {};
     }
+    if (runner::format_of(path) == runner::Format::LiteRt) {
+        return runner::litert_template(path);
+    }
     const std::optional<gguf::File> header = gguf::File::read(path);
     return header ? header->text("tokenizer.chat_template") : std::string();
 }
 
 }  // namespace
 
-Profile of_local_model(const std::filesystem::path& path) {
+Profile of_local_model(const std::filesystem::path& path, bool shut_here) {
     // Kept for as long as the file is the same: rendering a template a dozen
     // times is a moment, and the box asks every time an expert is chosen in
     // it, as an MLX expert's client does every turn.
     static std::mutex mutex;
     static std::map<std::string, std::pair<std::filesystem::file_time_type, Profile>> known;
-    std::error_code ec;
+    std::error_code   ec;
+    const std::string key = (shut_here ? "" : "served\n") + path.string();
     const std::filesystem::file_time_type stamp = std::filesystem::last_write_time(path, ec);
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        if (const auto found = known.find(path.string()); found != known.end() && found->second.first == stamp) {
+        if (const auto found = known.find(key); found != known.end() && found->second.first == stamp) {
             return found->second.second;
         }
     }
-    // An MLX folder's is rendered by MLX's server, which is told only what
-    // the template's variables can say.
+    // A folder's is rendered by the server that runs it, which is told only
+    // what the template's variables can say.
     std::error_code folder;
-    Profile profile = from_template(template_of(path), !std::filesystem::is_directory(path, folder));
+    Profile profile = from_template(template_of(path), shut_here && !std::filesystem::is_directory(path, folder));
     const std::lock_guard<std::mutex> lock(mutex);
     if (known.size() > 64) {
         known.clear();
     }
-    known[path.string()] = {stamp, profile};
+    known[key] = {stamp, profile};
     return profile;
 }
 

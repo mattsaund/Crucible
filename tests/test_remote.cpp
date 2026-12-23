@@ -11,6 +11,9 @@
 #include "test_helpers.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <set>
 
 #include <nlohmann/json.hpp>
 
@@ -247,6 +250,33 @@ TEST(a_server_on_this_machine_is_always_told_how_long_a_reply_may_be) {
     CHECK_EQ(sampled["repetition_context_size"].get<int>(), 64);
     const json provider = openai(conversation(), ModelParams{});
     CHECK(!provider.contains("top_k") && !provider.contains("repetition_penalty"));
+    CHECK(!provider.contains("seed") && !sampled.contains("seed"));
+
+    // One that draws the same lots every time is told where to start, by a
+    // number that fits whether or not it is read with a sign.
+    local.same_lots = true;
+    std::set<std::int64_t> seeds;
+    for (int i = 0; i < 8; ++i) {
+        seeds.insert(openai(conversation(), ModelParams{}, local)["seed"].get<std::int64_t>());
+    }
+    CHECK(seeds.size() > 1);
+    CHECK(*seeds.begin() >= 0 && *seeds.rbegin() <= std::numeric_limits<std::int32_t>::max());
+}
+
+TEST(what_a_model_thought_and_did_not_show_is_in_the_time_it_took) {
+    // Everything shown: from its first word to the end.
+    CHECK(wire::writing_ms(5000, 1000, 100, 0) == 1000);
+    CHECK(wire::writing_ms(5000, 1000, -1, 0) == 1000);
+    // A quarter shown in a second is four seconds of writing.
+    CHECK(wire::writing_ms(5000, 1000, 100, 75) == 4000);
+    // Never more than there was.
+    CHECK(wire::writing_ms(3000, 1000, 100, 75) == 3000);
+    // Too little shown to go by, or nothing: all of it.
+    CHECK(wire::writing_ms(5000, 5, 100, 97) == 5000);
+    CHECK(wire::writing_ms(5000, 0, 100, 100) == 5000);
+    CHECK(wire::writing_ms(5000, 0, 0, 0) == 0);
+    // "Paris" and the end come together, which is no speed at all.
+    CHECK(wire::writing_ms(5000, 1.5, 2, 0) == 0);
 }
 
 TEST(a_picture_counts_toward_the_token_estimate) {
@@ -440,6 +470,9 @@ TEST(a_chat_completions_stream_reports_usage_from_the_chunk_with_no_choices) {
         R"({"choices":[],"usage":{"prompt_tokens":25,"completion_tokens":7,"total_tokens":32}})");
     CHECK_EQ(event.input_tokens, 25);
     CHECK_EQ(event.output_tokens, 7);
+    CHECK_EQ(event.thought, -1);
+    CHECK_EQ(wire::parse_openai(R"({"choices":[],"usage":{"prompt_tokens":25,"completion_tokens":70,
+        "completion_tokens_details":{"reasoning_tokens":61}}})").thought, 61);
 }
 
 TEST(a_chat_completions_refusal_is_read_in_both_its_shapes) {

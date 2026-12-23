@@ -306,7 +306,7 @@ target_sources(crucible_core PRIVATE ${CRUCIBLE_ORCHESTRATOR_CPP})
 # The MLX delegator's helper, compiled in like the orchestrator, and written
 # out beside the training environment when an MLX model is the delegator. See
 # src/llm/mlx_delegator.cpp.
-target_sources(crucible_core PRIVATE ${CRUCIBLE_MLX_DELEGATOR_CPP})
+target_sources(crucible_core PRIVATE ${CRUCIBLE_MLX_DELEGATOR_CPP} ${CRUCIBLE_OPENVINO_SERVE_CPP})
 
 # The fine-tuning script, compiled in. Absent only if someone deleted it from
 # the source tree; the trainer then reports that rather than writing a file

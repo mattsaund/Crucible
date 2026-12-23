@@ -7,6 +7,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -74,6 +75,131 @@ std::string weights_written_by(const std::filesystem::path& file) {
     }
     const auto about = parsed.find("__metadata__");
     return about != parsed.end() && about->is_object() ? about->value("format", std::string()) : std::string();
+}
+
+/// Part of a file, read as the little-endian numbers in it. Past its end all
+/// of them are zero: a file says where in it to look next, and may be wrong.
+class Numbers {
+public:
+    Numbers(std::ifstream& in, std::uint64_t from, std::uint64_t to) {
+        constexpr std::uint64_t kMost = std::uint64_t{1} << 20;
+        bytes_.resize(to > from && to - from <= kMost ? static_cast<std::size_t>(to - from) : 0);
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(from));
+        in.read(bytes_.data(), static_cast<std::streamsize>(bytes_.size()));
+        bytes_.resize(in.gcount() > 0 ? static_cast<std::size_t>(in.gcount()) : 0);
+    }
+
+    std::uint64_t size() const { return bytes_.size(); }
+
+    std::uint64_t at(std::uint64_t place, unsigned wide) const {
+        std::uint64_t out = 0;
+        for (unsigned i = wide; i-- > 0;) {
+            const std::uint64_t one = place + i;
+            out = out << 8 | (one < bytes_.size() ? static_cast<unsigned char>(bytes_[static_cast<std::size_t>(one)]) : 0U);
+        }
+        return out;
+    }
+
+    // A flat buffer: tables of fields, each found by its number through a
+    // list that says how far into the table it is, and numbers that say how
+    // much further on whatever they stand for begins.
+
+    /// Field `which` of the table at `table`, 0 when it has none.
+    std::uint64_t field(std::uint64_t table, unsigned which) const {
+        const auto          back  = static_cast<std::int32_t>(static_cast<std::uint32_t>(at(table, 4)));
+        const std::uint64_t shape = table - static_cast<std::uint64_t>(static_cast<std::int64_t>(back));
+        const std::uint64_t entry = 4 + 2 * std::uint64_t{which};
+        const std::uint64_t far   = entry + 2 <= at(shape, 2) ? at(shape + entry, 2) : 0;
+        return far == 0 ? 0 : table + far;
+    }
+
+    std::uint64_t value(std::uint64_t table, unsigned which, unsigned wide) const {
+        const std::uint64_t place = field(table, which);
+        return place == 0 ? 0 : at(place, wide);
+    }
+
+    std::uint64_t follow(std::uint64_t place) const { return place + at(place, 4); }
+
+    std::string text(std::uint64_t place, std::uint64_t length) const {
+        return place < size() ? bytes_.substr(static_cast<std::size_t>(place), static_cast<std::size_t>(std::min(length, size())))
+                              : std::string();
+    }
+
+    /// A protocol buffer's number: seven bits in each byte, until one that
+    /// does not say there is another. `place` ends up behind it.
+    std::uint64_t varint(std::uint64_t& place) const {
+        std::uint64_t out = 0;
+        for (unsigned shift = 0; shift < 64; shift += 7) {
+            const std::uint64_t one = at(place++, 1);
+            out |= (one & 127U) << shift;
+            if (one < 128) {
+                break;
+            }
+        }
+        return out;
+    }
+
+private:
+    std::string bytes_;
+};
+
+/// What a .litertlm file says of the model in it.
+struct AboutLiteRt {
+    std::uint64_t tokens = 0;      ///< the most of context it was made for
+    std::string   chat_template;   ///< in Jinja, as its makers wrote it
+};
+
+/// The file begins with a flat buffer that lists its sections, and one of
+/// those is about the model, a protocol buffer.
+AboutLiteRt about_litert(const std::filesystem::path& file) {
+    constexpr std::uint64_t kHead       = 32;   // "LITERTLM", three versions, and where the list ends
+    constexpr std::uint64_t kAboutModel = 5;    // the kind of section it is
+    constexpr std::uint64_t kTokens     = 5;    // the numbers its fields have there
+    constexpr std::uint64_t kTemplate   = 7;
+    constexpr std::uint64_t kMostParts  = 4096;
+    AboutLiteRt             said;
+    std::ifstream           in(file, std::ios::binary);
+    std::array<char, 8>     magic{};
+    if (!in.read(magic.data(), magic.size()) || std::string_view(magic.data(), magic.size()) != "LITERTLM") {
+        return said;
+    }
+    const Numbers       start(in, 0, kHead);
+    const Numbers       head(in, kHead, start.at(24, 8));
+    const std::uint64_t parts = head.follow(head.field(head.follow(0), 1));
+    const std::uint64_t list  = head.follow(head.field(parts, 0));
+    const std::uint64_t count = std::min(head.at(list, 4), kMostParts);
+    for (std::uint64_t i = 0; i < count; ++i) {
+        const std::uint64_t part = head.follow(list + 4 + 4 * i);
+        if (head.value(part, 3, 1) != kAboutModel) {
+            continue;
+        }
+        const Numbers about(in, head.value(part, 1, 8), head.value(part, 2, 8));
+        std::uint64_t place = 0;
+        while (place < about.size()) {
+            const std::uint64_t key = about.varint(place);
+            switch (key & 7U) {
+                case 0:
+                    if (const std::uint64_t number = about.varint(place); key >> 3 == kTokens) {
+                        said.tokens = number;
+                    }
+                    break;
+                case 1: place += 8; break;
+                case 2: {
+                    const std::uint64_t length = about.varint(place);
+                    if (key >> 3 == kTemplate) {
+                        said.chat_template = about.text(place, length);
+                    }
+                    place = length > about.size() ? about.size() : place + length;
+                    break;
+                }
+                case 5: place += 4; break;
+                default: return said;
+            }
+        }
+        break;
+    }
+    return said;
 }
 
 /// What a folder was found to be.
@@ -215,6 +341,39 @@ std::string quant_name(std::string_view method) {
     }
     return name;
 }
+
+std::uint64_t context_limit(const std::filesystem::path& path) {
+    const Format format = format_of(path);
+    if (format == Format::LiteRt) {
+        // The name of one can say it too, "_ekv2048". Where the two do not
+        // agree the smaller is what the file holds.
+        static const std::regex named(R"(ekv(\d{3,7}))", std::regex::icase);
+        const std::string       name = path.filename().string();
+        const std::uint64_t     said = about_litert(path).tokens;
+        std::smatch             match;
+        const std::uint64_t     also = std::regex_search(name, match, named) ? std::stoull(match[1].str()) : 0;
+        return said == 0 || (also > 0 && also < said) ? also : said;
+    }
+    if (format == Format::None || format == Format::Gguf) {
+        return 0;
+    }
+    json config = read_json(path / "config.json");
+    if (!config.is_object()) {
+        return 0;
+    }
+    // A model that also sees or hears keeps its text model's figures apart.
+    if (const auto text = config.find("text_config"); text != config.end() && text->is_object()) {
+        config = json(*text);
+    }
+    for (const char* key : {"max_position_embeddings", "n_positions", "max_seq_len", "seq_length"}) {
+        if (const auto found = config.find(key); found != config.end() && found->is_number_unsigned()) {
+            return found->get<std::uint64_t>();
+        }
+    }
+    return 0;
+}
+
+std::string litert_template(const std::filesystem::path& file) { return about_litert(file).chat_template; }
 
 std::uintmax_t model_bytes(const std::filesystem::path& path) {
     std::error_code ec;

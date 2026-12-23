@@ -362,11 +362,14 @@ TEST(a_model_says_which_runtimes_do_not_read_it_and_a_format_what_it_takes) {
 
     // What there is to search in, and what each takes that nothing runs yet.
     json formats = call("market.formats", {})["result"]["formats"];
-    CHECK_EQ(formats.size(), std::size_t{4});
+    CHECK_EQ(formats.size(), std::size_t{6});
     CHECK(named(formats, "id", "gguf") == json({{"id", "gguf"}, {"name", "GGUF"}, {"lacks", ""}, {"installable", false}}));
     CHECK_EQ(named(formats, "id", "safetensors")["lacks"].get<std::string>(), std::string("Needs a runtime"));
     CHECK(named(formats, "id", "safetensors")["installable"] == true);
     CHECK(!named(formats, "id", "exl3")["lacks"].get<std::string>().empty());
+    // Where one alone would do, it is named.
+    CHECK_EQ(named(formats, "id", "litert")["lacks"].get<std::string>(), std::string("Needs LiteRT-LM"));
+    CHECK(named(formats, "id", "litert")["installable"] == true);
 
     // One runtime reads the plain one, and says it does not read the other,
     // which takes another, by name.

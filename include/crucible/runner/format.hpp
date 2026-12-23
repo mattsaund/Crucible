@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -49,6 +50,15 @@ std::string quant_method(const std::filesystem::path& path);
 
 /// What that is called on screen: "AWQ", "FP8", "bitsandbytes".
 std::string quant_name(std::string_view method);
+
+/// The most tokens of context the model at `path` was made for, by what its
+/// config.json or its file says, and 0 when that is nothing. 0 as well for a
+/// GGUF, which whatever runs it reads itself.
+std::uint64_t context_limit(const std::filesystem::path& path);
+
+/// The chat template in a .litertlm file, which no file beside it has. Empty
+/// when it has none.
+std::string litert_template(const std::filesystem::path& file);
 
 /// The size of its weights, a file's or everything in a folder that holds
 /// them. Zero when it cannot be read.

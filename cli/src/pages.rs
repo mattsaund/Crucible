@@ -186,6 +186,7 @@ pub fn format_name(format: &str) -> String {
         "" | "gguf" => "GGUF".into(),
         "safetensors" => "Safetensors".into(),
         "litert" => "LiteRT".into(),
+        "openvino" => "OpenVINO".into(),
         other => other.to_uppercase(),
     }
 }

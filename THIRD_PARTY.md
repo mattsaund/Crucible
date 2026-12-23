@@ -207,6 +207,8 @@ under its own license:
 | [SGLang](https://github.com/sgl-project/sglang) | Apache-2.0 | PyPI |
 | [LMDeploy](https://github.com/InternLM/lmdeploy) | Apache-2.0 | PyPI |
 | [ExLlamaV3](https://github.com/turboderp-org/exllamav3), served by [TabbyAPI](https://github.com/theroyallab/tabbyAPI) | MIT, AGPL-3.0 | PyPI and their GitHub repositories |
+| [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | Apache-2.0 | PyPI |
+| [OpenVINO](https://github.com/openvinotoolkit/openvino) and [OpenVINO GenAI](https://github.com/openvinotoolkit/openvino.genai) | Apache-2.0 | PyPI |
 
 The ones from PyPI are installed by [uv](https://github.com/astral-sh/uv) (MIT
 or Apache-2.0), fetched from its GitHub releases, into a Python of their own

@@ -194,10 +194,10 @@ Every model, local or not, gets the same tools in a trusted folder:
 ### Models
 
 - **Download from Hugging Face** in **Models**. Search, sort by best match,
-  downloads, likes or recently updated, pick GGUF, MLX, Safetensors or EXL3
-  and a quantization, and see whether it fits on the cards, runs partly on the
-  CPU, or is too large. Downloads carry on after a dropped line or a restart
-  and are checked against Hugging Face's checksum.
+  downloads, likes or recently updated, pick GGUF, MLX, Safetensors, EXL3,
+  LiteRT or OpenVINO and a quantization, and see whether it fits on the cards,
+  runs partly on the CPU, or is too large. Downloads carry on after a dropped
+  line or a restart and are checked against Hugging Face's checksum.
 - Each result shows its own picture when its card names one, and otherwise
   its maker's logo, the original maker's for a repack.
 - GGUF everywhere, MLX on Apple Silicon, where an MLX model can be the
@@ -266,7 +266,7 @@ Every model, local or not, gets the same tools in a trusted folder:
 ### Runtimes
 
 - **Your models run on what you choose.** llama.cpp comes with Crucible and MLX
-  is there on Apple silicon. Settings, Runtimes has eleven more.
+  is there on Apple silicon. Settings, Runtimes has thirteen more.
 
 | Runtime | Models | Runs on |
 |---|---|---|
@@ -281,6 +281,8 @@ Every model, local or not, gets the same tools in a trusted folder:
 | [SGLang](https://github.com/sgl-project/sglang) | Safetensors | NVIDIA on Linux, with g++ 15 or older |
 | [LMDeploy](https://github.com/InternLM/lmdeploy) | Safetensors | NVIDIA on Linux, with gcc |
 | [ExLlamaV3](https://github.com/theroyallab/tabbyAPI) | EXL3 | NVIDIA on Windows, or on Linux with gcc |
+| [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | LiteRT | any graphics card, Apple silicon, or the processor |
+| [OpenVINO](https://github.com/openvinotoolkit/openvino.genai) | OpenVINO | Intel graphics or the processor, on Linux and Windows |
 
 - **Each updates on its own**, without a new Crucible. Install, update and
   delete them one by one, or turn on Auto-update and Crucible keeps the ones you
@@ -291,7 +293,7 @@ Every model, local or not, gets the same tools in a trusted folder:
 - llama.cpp and MLX update from the same page. A newer llama.cpp takes over at
   the next start, the way LM Studio keeps its runtimes current.
 
-![Runtimes: llama.cpp and its version, and eleven more, each with its own install, update or delete](docs/images/runtimes.png)
+![Runtimes: llama.cpp and its version, and thirteen more, each with its own install, update or delete](docs/images/runtimes.png)
 
 ### Hardware
 

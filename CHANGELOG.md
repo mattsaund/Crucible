@@ -9,7 +9,7 @@ now installs it and keeps your config, models and history.
 ## Unreleased
 
 Models that load in half the time, a window that starts at once and does not
-freeze, experts that no longer go round in circles, eleven more runtimes to
+freeze, experts that no longer go round in circles, thirteen more runtimes to
 choose from, and the terminal brought up to the app.
 
 - **A model split over several cards loads to all of them at once.** They were
@@ -155,10 +155,11 @@ choose from, and the terminal brought up to the app.
 - **A new runtime is on trial until a model has answered on it.** If it takes
   Crucible down, the next start goes back to the one before and says so. Ones
   no longer used are deleted.
-- **Eleven more runtimes to choose from.** Settings, Runtimes has SmaLLM,
+- **Thirteen more runtimes to choose from.** Settings, Runtimes has SmaLLM,
   llama.cpp's own server, KoboldCpp, llamafile, Ollama, mistral.rs,
-  Transformers, vLLM, SGLang, LMDeploy and ExLlamaV3 beside llama.cpp and MLX.
-  Each has a version of its own and is installed, updated and deleted by itself.
+  Transformers, vLLM, SGLang, LMDeploy, ExLlamaV3, LiteRT-LM and OpenVINO
+  beside llama.cpp and MLX. Each has a version of its own and is installed,
+  updated and deleted by itself.
   None of them waits for a new Crucible. One that does not run on your machine
   says what it needs.
 - **You say what a model runs on.** One runtime runs every model of a format,
@@ -167,12 +168,16 @@ choose from, and the terminal brought up to the app.
   on.
 - **Models from Hugging Face run as they are.** A folder of Safetensors runs on
   mistral.rs, Transformers, vLLM, SGLang or LMDeploy, and an EXL3 model on
-  ExLlamaV3, with nothing to convert first.
-- **The Models tab finds Safetensors and EXL3 models**, beside GGUF and MLX. A
-  model's smaller versions, like FP8, AWQ and GPTQ, are repositories of their
-  own on Hugging Face and are listed with it here. So is every size of an EXL3
-  model. Each says whether it fits your cards and what it still takes to run
-  it.
+  ExLlamaV3, with nothing to convert first. Google's LiteRT files run on
+  LiteRT-LM, and Intel's OpenVINO models on Intel graphics or any processor.
+- **The Models tab finds Safetensors, EXL3, LiteRT and OpenVINO models**, beside
+  GGUF and MLX. A model's smaller versions, like FP8, AWQ and GPTQ, are
+  repositories of their own on Hugging Face and are listed with it here. So is
+  every size of an EXL3 model. Each says whether it fits your cards and what it
+  still takes to run it.
+- **A provider's speed counts the thinking it keeps to itself.** OpenAI's
+  reasoning models count what they thought and do not show it, and looked many
+  times faster than they are.
 - **A model goes to a runtime that reads it.** Not every one reads weights that
   were made smaller by AWQ, GPTQ or bitsandbytes. Some refuse them, and one
   answers in nonsense. Crucible knows which do, offers an expert only those,

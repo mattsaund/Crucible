@@ -14,8 +14,17 @@
 #include <nlohmann/json.hpp>
 
 #include "crucible/runner/ollama.hpp"
+#include "crucible/util/format.hpp"
 #include "crucible/util/log.hpp"
 #include "crucible/util/subprocess.hpp"
+
+namespace crucible::runner::embedded {
+
+// The server around OpenVINO, which is a library: scripts/openvino/serve.py.
+extern const unsigned char kOpenVinoServePy[];
+extern const unsigned int  kOpenVinoServePy_size;
+
+}  // namespace crucible::runner::embedded
 
 namespace crucible::runner {
 namespace {
@@ -31,6 +40,16 @@ std::string runs_anywhere(const Machine&) { return {}; }
 /// PyTorch has no build for a Mac with an Intel processor.
 std::string needs_torch(const Machine& machine) {
     return machine.macos() && !machine.arm64() ? "Apple silicon, Linux and Windows only" : std::string();
+}
+
+/// Google has no build for one either.
+std::string needs_litert(const Machine& machine) {
+    return machine.macos() && !machine.arm64() ? "Apple silicon, Linux and Windows only" : std::string();
+}
+
+/// Intel's, and made for processors like its own.
+std::string needs_openvino(const Machine& machine) {
+    return machine.macos() || !machine.x64() ? "Linux and Windows on x86 only" : std::string();
 }
 
 /// CUDA 13's wheels, which is what the Python runtimes publish now.
@@ -251,6 +270,11 @@ Names pick_mistralrs(const Machine& machine, const Names& names) {
 /// What Python runs on a card is made for NVIDIA's, and on a Mac for its own.
 bool nvidia_alone(const Machine& machine, const Card& card) { return machine.macos() || !card.uuid.empty(); }
 
+/// Every other maker's card leaves it to the processor.
+bool intel_alone(const Machine&, const Card& card) {
+    return card.uuid.empty() && format::to_lower(card.name).find("intel") != std::string::npos;
+}
+
 /// For Windows there is its build for the processor and no other.
 bool mistralrs_uses(const Machine& machine, const Card& card) {
     return !machine.windows() && nvidia_alone(machine, card);
@@ -359,6 +383,17 @@ bool link_model(const fs::path& model, const fs::path& at, std::string& error) {
     }
     if (ec) {
         error = "the model could not be linked into " + at.parent_path().string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool write_file(const fs::path& file, std::string_view text, std::string& error) {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    out.close();
+    if (!out) {
+        error = file.string() + " could not be written";
         return false;
     }
     return true;
@@ -563,15 +598,19 @@ bool command_lmdeploy(const Launch& launch, Command& out, std::string&) {
     return true;
 }
 
-bool command_transformers(const Launch& launch, Command& out, std::string&) {
-    const fs::path script = launch.program.parent_path()
+/// A script the environment has as a program: "transformers". On Windows it
+/// is one, and elsewhere the environment's Python is handed it.
+std::vector<std::string> installed_script(const Launch& launch, const std::string& name) {
+    const fs::path script = launch.program.parent_path() / name;
 #if defined(_WIN32)
-                          / "transformers.exe";
-    out.argv = {script.string()};
+    return {script.string() + ".exe"};
 #else
-                          / "transformers";
-    out.argv = {launch.program.string(), script.string()};
+    return {launch.program.string(), script.string()};
 #endif
+}
+
+bool command_transformers(const Launch& launch, Command& out, std::string&) {
+    out.argv = installed_script(launch, "transformers");
     out.argv.insert(out.argv.end(), {"serve", launch.model.string(), "--host", "127.0.0.1", "--port",
                                      std::to_string(launch.port), "--max-model-len", std::to_string(launch.context),
                                      "--device", launch.cards.empty() ? "cpu" : "auto"});
@@ -579,6 +618,96 @@ bool command_transformers(const Launch& launch, Command& out, std::string&) {
     // Kernels it would fetch from the hub as the model loads.
     out.env = {"USE_HUB_KERNELS=NO"};
     in_environment(launch, out);
+    show_cards(launch, out);
+    return true;
+}
+
+#if defined(__linux__)
+/// Which card Vulkan's loader is to show, by the number of its kind, which
+/// Linux has under where it sits: "0x2786". Empty where that is not said.
+std::string kind_of_card(const Card& card) {
+    // NVIDIA's driver writes eight digits before the first colon, Linux four.
+    const std::string at = format::to_lower(card.pci.size() > 12 ? card.pci.substr(card.pci.size() - 12) : card.pci);
+    std::ifstream     in("/sys/bus/pci/devices/" + at + "/device");
+    std::string       kind;
+    in >> kind;
+    return kind;
+}
+#endif
+
+/// Everything in `folder` but the `most` that were used last.
+void keep_last(const fs::path& folder, std::size_t most) {
+    std::vector<std::pair<fs::file_time_type, fs::path>> all;
+    std::error_code                                      ec;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code none;
+        all.emplace_back(fs::last_write_time(it->path(), none), it->path());
+    }
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = most; i < all.size(); ++i) {
+        fs::remove_all(all[i].second, ec);
+    }
+}
+
+bool command_litert(const Launch& launch, Command& out, std::string& error) {
+    // It keeps what it makes of a model for the card beside the file it is
+    // given, and loads in half the time from that. It is as large as the
+    // model, so the file is linked into a folder of the runtime's own, and
+    // what is there of all but the last two models goes.
+    const fs::path store = launch.folder / "kept";
+    std::string    name  = launch.model.stem().string();
+    for (char& c : name) {
+        const bool plain = std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '.' || c == '-' || c == '_';
+        c                = plain ? c : '_';   // a request's name for a model ends at a comma
+    }
+    name += "-" + std::to_string(model_bytes(launch.model));
+    const fs::path own = store / "models" / name;
+    if (!link_model(launch.model, own / "model.litertlm", error)) {
+        return false;
+    }
+    std::error_code ec;
+    fs::last_write_time(own, fs::file_time_type::clock::now(), ec);   // used now, whether or not anything in it is new
+    keep_last(store / "models", 2);
+
+    json how{{"backend", launch.cards.empty() ? "cpu" : "gpu"}, {"max_num_tokens", launch.context}, {"cache", "disk"}};
+    // On a card it works in half precision, and the smallest models forget
+    // what they know: the capital of France is Lille there, and Paris in full.
+    // That is as fast on NVIDIA's, and takes more of the card.
+    if (on_nvidia(launch) && launch.cards.front().free > 3 * model_bytes(launch.model) + (std::uint64_t{2} << 30)) {
+        how["activation_data_type"] = "fp32";
+    }
+    const fs::path file = launch.work / "config.json";
+    if (!write_file(file, json{{"default", how}}.dump(2) + "\n", error)) {
+        return false;
+    }
+    out.argv = installed_script(launch, "litert-lm");
+    out.argv.insert(out.argv.end(), {"serve", "--config", file.string(), "--host", "127.0.0.1", "--port",
+                                     std::to_string(launch.port)});
+    out.model = name;
+    out.env   = {"LITERT_LM_DIR=" + store.string()};
+#if defined(__linux__)
+    // It takes the first card Vulkan has, so it is shown the one.
+    if (const std::string kind = launch.cards.empty() ? std::string() : kind_of_card(launch.cards.front()); !kind.empty()) {
+        out.env.push_back("VK_LOADER_DEVICE_ID_FILTER=" + kind);
+    }
+#endif
+    show_cards(launch, out);
+    return true;
+}
+
+bool command_openvino(const Launch& launch, Command& out, std::string& error) {
+    const fs::path script = launch.work / "serve.py";
+    if (!write_file(script, {reinterpret_cast<const char*>(embedded::kOpenVinoServePy), embedded::kOpenVinoServePy_size},
+                    error)) {
+        return false;
+    }
+    // -I: nothing of the user's own Python, and nothing beside the script.
+    out.argv = {launch.program.string(), "-I", "-u", script.string(), "--model", launch.model.string(),
+                "--port", std::to_string(launch.port), "--context", std::to_string(launch.context)};
+    if (!launch.cards.empty()) {
+        out.argv.insert(out.argv.end(), {"--card", launch.cards.front().name,
+                                         "--cache", (launch.folder / "kept").string()});
+    }
     show_cards(launch, out);
     return true;
 }
@@ -591,11 +720,7 @@ bool command_exllamav3(const Launch& launch, Command& out, std::string& error) {
         {"model", {{"model_dir", launch.model.parent_path().string()}, {"model_name", launch.model.filename().string()},
                    {"max_seq_len", launch.context}, {"cache_size", launch.context}}}};
     const fs::path file = launch.work / "config.yml";
-    std::ofstream  write(file, std::ios::binary | std::ios::trunc);
-    write << config.dump(2) << '\n';   // JSON is YAML
-    write.close();
-    if (!write) {
-        error = file.string() + " could not be written";
+    if (!write_file(file, config.dump(2) + "\n", error)) {   // JSON is YAML
         return false;
     }
     out.argv  = {launch.program.string(), (launch.folder / "app" / "main.py").string(), "--config", file.string()};
@@ -610,6 +735,9 @@ bool command_exllamav3(const Launch& launch, Command& out, std::string& error) {
 Packages packages_vllm(const Machine&) { return {"vllm", {}, "3.12", {}, false, {}}; }
 Packages packages_sglang(const Machine&) { return {"sglang", {}, "3.12", {}, false, {}}; }
 Packages packages_lmdeploy(const Machine&) { return {"lmdeploy", {}, "3.12", {}, false, {}}; }
+
+Packages packages_litert(const Machine&) { return {"litert-lm", {}, "3.12", {}, false, {}}; }
+Packages packages_openvino(const Machine&) { return {"openvino-genai", {}, "3.12", {}, false, {}}; }
 
 Packages packages_transformers(const Machine&) {
     // The last two are for models whose weights were rounded off with them.
@@ -753,6 +881,23 @@ std::vector<Runner> make_catalog() {
         r.reads = {Format::Exl3}, r.source = Source::Packages, r.needs = needs_exllamav3;
         r.packages = packages_exllamav3, r.command = command_exllamav3, r.card_only = true, r.uses = nvidia_alone;
         r.download = 3'300'000'000ULL;
+    }
+    {
+        Runner& r = add();
+        r.id = "litert", r.name = "LiteRT-LM", r.about = "Google's own, for Gemma and other small models";
+        r.page  = "https://github.com/google-ai-edge/LiteRT-LM", r.terms = "Apache-2.0";
+        r.reads = {Format::LiteRt}, r.source = Source::Packages, r.needs = needs_litert;
+        r.packages = packages_litert, r.command = command_litert, r.off_is_none = true, r.slow_first = true;
+        r.same_lots = true;
+        r.download = 80'000'000ULL;
+    }
+    {
+        Runner& r = add();
+        r.id = "openvino", r.name = "OpenVINO", r.about = "Intel's own, for its cards and processors";
+        r.page  = "https://github.com/openvinotoolkit/openvino.genai", r.terms = "Apache-2.0";
+        r.reads = {Format::OpenVino}, r.source = Source::Packages, r.needs = needs_openvino;
+        r.packages = packages_openvino, r.command = command_openvino, r.uses = intel_alone;
+        r.download = 120'000'000ULL;
     }
     return all;
 }

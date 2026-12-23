@@ -5046,6 +5046,24 @@ TEST(the_bench_tab_opens_on_the_board) {
                 " state.models = window.__modelsWas");
 }
 
+TEST(the_page_after_is_asked_for_in_the_format_searched) {
+    CHECK_EQ(page().eval("(function () {"
+                         "  const m = market(), was = [m.format, m.results, m.next, m.asked, m.error], callWas = call;"
+                         "  const asked = []; let refuse = null;"
+                         "  call = function (method, params) { asked.push(method + ' ' + JSON.stringify(params));"
+                         "    return { then: function () { return this; }, catch: function (f) { refuse = f; return this; },"
+                         "             finally: function () { return this; } }; };"
+                         "  m.format = 'litert'; m.results = []; m.next = 'after'; m.more = false; m.error = '';"
+                         "  actions['market-more']({});"
+                         // A search begun since is not told what went wrong with the last one's page.
+                         "  m.asked += 1; refuse({ message: 'too late' });"
+                         "  const said = asked.join() + ' [' + m.error + ']';"
+                         "  call = callWas; m.more = false;"
+                         "  [m.format, m.results, m.next, m.asked, m.error] = was;"
+                         "  return said; })()"),
+             std::string("market.search {\"next\":\"after\",\"format\":\"litert\",\"sort\":\"best\"} []"));
+}
+
 TEST(a_board_entry_downloads_through_the_models_tab) {
     CHECK_EQ(page().eval(kBoardState), "ok");
     // Download goes to the Models tab, searching for the repository and open

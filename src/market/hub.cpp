@@ -237,10 +237,86 @@ std::string without_quant(std::string_view name) {
     return base;
 }
 
+/// "Qwen3-0.6B" of "Qwen/Qwen3-0.6B".
+std::string_view name_in(std::string_view repo) { return repo.substr(repo.find('/') + 1); }
+
+/// The words of a name, in lower case: "gemma", "3", "1b", "it", "sm8750".
+std::vector<std::string> words_in(std::string_view name) {
+    std::vector<std::string> words(1);
+    for (const char c : lower(name)) {
+        if (c == '-' || c == '_' || c == '.' || c == ' ') {
+            words.emplace_back();
+        } else {
+            words.back() += c;
+        }
+    }
+    words.erase(std::remove(words.begin(), words.end(), std::string()), words.end());
+    return words;
+}
+
+/// Whether a LiteRT model is one to talk to on a computer, by its name. The
+/// others are for a browser, for one telephone's chip, for a processor's own
+/// for such work, or answer in something other than words.
+bool for_a_chat(std::string_view name) {
+    static constexpr std::array<std::string_view, 17> kOthers{
+        "web", "npu", "aot", "tensor", "qualcomm", "intel", "mediatek", "samsung", "exynos", "coreai", "uncompiled",
+        "whisper", "moonshine", "parakeet", "asr", "tts", "gguf"};
+    static const std::regex chip(R"((?:sm|mt|qcs)\d{4})");
+    const std::vector<std::string> words = words_in(name);
+    return std::none_of(words.begin(), words.end(), [](const std::string& word) {
+        return std::find(kOthers.begin(), kOthers.end(), word) != kOthers.end() || word.rfind("embedding", 0) == 0
+            || std::regex_match(word, chip);
+    });
+}
+
+/// Every file a repository's page lists, with its size and, for one kept in
+/// LFS, its digest.
+std::vector<File> files_of(const json& page) {
+    std::vector<File> files;
+    const auto siblings = page.find("siblings");
+    if (siblings == page.end() || !siblings->is_array()) {
+        return files;
+    }
+    for (const json& one : *siblings) {
+        if (!one.is_object()) {
+            continue;
+        }
+        File file;
+        file.path = text(one, "rfilename");
+        file.bytes = number(one, "size");
+        // A file kept in LFS has its real size in the LFS record too.
+        if (const auto lfs = one.find("lfs"); lfs != one.end() && lfs->is_object()) {
+            if (const std::uint64_t real = number(*lfs, "size"); real > 0) {
+                file.bytes = real;
+            }
+            const std::string digest = lower(text(*lfs, "sha256"));
+            if (digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos) {
+                file.sha256 = digest;
+            }
+        }
+        if (!file.path.empty()) {
+            files.push_back(std::move(file));
+        }
+    }
+    return files;
+}
+
 /// Whether what the hub gave for `format` is a model in it. MLX's and EXL3's
 /// are Safetensors files as well, a repository of GGUFs can have some left in
 /// it, and an adapter is no model without the one it goes on.
 bool is_in(const json& node, Format format) {
+    // Of these two a search says what files there are, and much of what it
+    // finds holds none to run.
+    const std::string id = text(node, "id");
+    if (format == Format::OpenVino) {
+        return !node.contains("siblings") || !openvino_option(id, files_of(node)).files.empty();
+    }
+    if (format == Format::LiteRt) {
+        const std::string does = lower(text(node, "pipeline_tag"));
+        return does != "feature-extraction" && does != "sentence-similarity" && does != "automatic-speech-recognition"
+            && does != "text-to-speech" && for_a_chat(name_in(id))
+            && (!node.contains("siblings") || !litert_options(id, files_of(node)).empty());
+    }
     if (format != Format::Safetensors && format != Format::Exl3) {
         return true;
     }
@@ -322,12 +398,15 @@ std::vector<std::string> pages(const std::vector<std::string>& urls) {
 
 /// What the hub is asked for. Safetensors is how nearly everything on it is
 /// kept, voices and pictures too, so for that one it is also asked for what
-/// it says vLLM serves: the models that answer in words.
+/// it says vLLM serves: the models that answer in words. OpenVINO's are those
+/// with a chat template among them.
 std::string_view filter_of(Format format) {
     switch (format) {
         case Format::Mlx:         return "filter=mlx";
         case Format::Safetensors: return "filter=safetensors&apps=vllm";
         case Format::Exl3:        return "filter=exl3";
+        case Format::LiteRt:      return "filter=litert-lm";
+        case Format::OpenVino:    return "filter=openvino,conversational";
         default:                  return "filter=gguf";
     }
 }
@@ -340,38 +419,6 @@ Format format_in(std::string_view url) {
         }
     }
     return Format::Gguf;
-}
-
-/// Every file a repository's page lists, with its size and, for one kept in
-/// LFS, its digest.
-std::vector<File> files_of(const json& page) {
-    std::vector<File> files;
-    const auto siblings = page.find("siblings");
-    if (siblings == page.end() || !siblings->is_array()) {
-        return files;
-    }
-    for (const json& one : *siblings) {
-        if (!one.is_object()) {
-            continue;
-        }
-        File file;
-        file.path = text(one, "rfilename");
-        file.bytes = number(one, "size");
-        // A file kept in LFS has its real size in the LFS record too.
-        if (const auto lfs = one.find("lfs"); lfs != one.end() && lfs->is_object()) {
-            if (const std::uint64_t real = number(*lfs, "size"); real > 0) {
-                file.bytes = real;
-            }
-            const std::string digest = lower(text(*lfs, "sha256"));
-            if (digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == std::string::npos) {
-                file.sha256 = digest;
-            }
-        }
-        if (!file.path.empty()) {
-            files.push_back(std::move(file));
-        }
-    }
-    return files;
 }
 
 /// A path inside a repository with nothing in it that leaves a folder.
@@ -390,7 +437,8 @@ bool safe_relative(std::string_view path) {
 }  // namespace
 
 const std::vector<Format>& formats() {
-    static const std::vector<Format> all{Format::Gguf, Format::Mlx, Format::Safetensors, Format::Exl3};
+    static const std::vector<Format> all{Format::Gguf, Format::Mlx,    Format::Safetensors,
+                                         Format::Exl3, Format::LiteRt, Format::OpenVino};
     return all;
 }
 
@@ -435,6 +483,9 @@ std::string search_url(std::string_view query, Format format, Sort sort, int lim
     for (const char* field : {"downloads", "likes", "trendingScore", "lastModified", "gguf", "safetensors",
                               "pipeline_tag", "tags", "gated", "cardData"}) {
         url += std::string("&expand%5B%5D=") + field;
+    }
+    if (format == Format::LiteRt || format == Format::OpenVino) {
+        url += "&expand%5B%5D=siblings";   // its files, by name: see is_in
     }
     return url;
 }
@@ -689,10 +740,107 @@ Option folder_option(std::string_view repo, const std::vector<File>& files) {
     return option;
 }
 
+Option openvino_option(std::string_view repo, const std::vector<File>& files) {
+    static constexpr std::array<std::string_view, 9> kWords{"int4", "int8", "fp16", "fp32", "nf4",
+                                                            "4bit", "8bit", "cw",   "asym"};
+    static constexpr std::array<std::string_view, 5> kBeside{".json", ".jinja", ".txt", ".model", ".tiktoken"};
+    Option option;
+    option.repo = std::string(repo);
+    for (const std::string& word : words_in(name_in(repo))) {
+        if (std::find(kWords.begin(), kWords.end(), word) != kWords.end()) {
+            option.name += (option.name.empty() ? "" : "-") + word;
+        }
+    }
+    option.name = option.name.empty() ? "default" : option.name;
+
+    bool model = false;
+    bool words = false;
+    for (const File& file : files) {
+        const std::string low = lower(file.path);
+        const std::string end = std::filesystem::path(low).extension().string();
+        const bool        own = low.rfind("openvino_", 0) == 0 && (end == ".xml" || end == ".bin");
+        if (file.path.find_first_of("/\\") != std::string::npos || !safe_relative(file.path)
+            || (!own && low.rfind("license", 0) != 0 && std::find(kBeside.begin(), kBeside.end(), end) == kBeside.end())) {
+            continue;
+        }
+        model = model || low == "openvino_model.xml" || low == "openvino_language_model.xml";
+        words = words || low == "openvino_tokenizer.xml";
+        option.files.push_back(file);
+        option.bytes += file.bytes;
+    }
+    if (!model || !words) {
+        option.files.clear();
+        option.bytes = 0;
+    }
+    return option;
+}
+
+namespace {
+
+/// How far into `name` its first words are `other`'s too, with the mark after
+/// them: "Qwen3-0.6B_int8" beside "qwen3-0.6b.web" goes its own way at "int8".
+std::size_t same_start(std::string_view name, std::string_view other) {
+    const auto between = [](std::string_view text, std::size_t at) {
+        return at >= text.size() || text[at] == '-' || text[at] == '_'
+            || (text[at] == '.' && (at + 1 >= text.size() || text[at + 1] < '0' || text[at + 1] > '9'));   // not in "3.5"
+    };
+    const std::string mine   = lower(name);
+    const std::string theirs = lower(other);
+    std::size_t       same   = 0;
+    for (std::size_t i = 0; i <= mine.size() && i <= theirs.size(); ++i) {
+        if (between(mine, i) && between(theirs, i)) {
+            same = std::min(i + 1, mine.size());
+        } else if (i >= mine.size() || i >= theirs.size() || mine[i] != theirs[i]) {
+            break;
+        }
+    }
+    return same;
+}
+
+}  // namespace
+
+std::vector<Option> litert_options(std::string_view repo, const std::vector<File>& files) {
+    std::vector<Option>      options;
+    std::vector<std::string> stems;
+    for (const File& file : files) {
+        const std::filesystem::path path(file.path);
+        if (lower(path.extension().string()) != ".litertlm" || !safe_relative(file.path) || !for_a_chat(path.stem().string())) {
+            continue;
+        }
+        Option option;
+        option.repo  = std::string(repo);
+        option.files = {file};
+        option.bytes = file.bytes;
+        options.push_back(std::move(option));
+        stems.push_back(path.stem().string());
+    }
+    // Each is called what sets it apart: what all their names begin with, and
+    // the repository's, is on the page already.
+    std::map<std::string, int> named;
+    for (std::size_t i = 0; i < options.size(); ++i) {
+        std::size_t shared = stems.size() > 1 ? stems[i].size() : 0;
+        for (std::size_t other = 0; other < stems.size(); ++other) {
+            shared = other == i ? shared : std::min(shared, same_start(stems[i], stems[other]));
+        }
+        shared          = std::max(shared, same_start(stems[i], name_in(repo)));
+        options[i].name = shared < stems[i].size() ? stems[i].substr(shared) : stems[i];
+        ++named[options[i].name];
+    }
+    for (Option& option : options) {
+        const std::string folder = std::filesystem::path(option.files.front().path).parent_path().string();
+        if (named[option.name] > 1 && !folder.empty()) {
+            option.name += " (" + folder + ")";
+        }
+    }
+    std::sort(options.begin(), options.end(), [](const Option& a, const Option& b) { return a.bytes < b.bytes; });
+    return options;
+}
+
 std::pair<std::string, std::string> split_quant(std::string_view name) {
-    static constexpr std::array<std::string_view, 24> kWords{
+    static constexpr std::array<std::string_view, 29> kWords{
         "awq", "gptq", "gptqmodel", "autoround", "bnb", "unsloth", "int4", "int8", "4bit", "8bit", "nf4", "fp4",
-        "fp8", "nvfp4", "mxfp4", "bf16", "fp16", "w4a16", "w8a16", "w8a8", "quantized", "dynamic", "compressed", "tensors"};
+        "fp8", "nvfp4", "mxfp4", "bf16", "fp16", "w4a16", "w8a16", "w8a8", "quantized", "dynamic", "compressed", "tensors",
+        "openvino", "ov", "cw", "sym", "asym"};
     std::size_t cut = name.size();
     while (cut > 0) {
         const std::size_t at = name.find_last_of("-_.", cut - 1);
@@ -745,8 +893,10 @@ Detail parse_model(std::string_view json_text, Format format) {
         // its card says.
         detail.listing.vision = detail.listing.vision
             || std::any_of(files.begin(), files.end(), [](const File& f) { return contains(lower(f.path), "mmproj"); });
-    } else if (format == Format::Mlx) {
-        Option option = mlx_option(detail.listing.id, files);
+    } else if (format == Format::LiteRt) {
+        detail.options = litert_options(detail.listing.id, files);
+    } else if (format == Format::Mlx || format == Format::OpenVino) {
+        Option option = format == Format::Mlx ? mlx_option(detail.listing.id, files) : openvino_option(detail.listing.id, files);
         if (!option.files.empty()) {
             detail.options.push_back(std::move(option));
         }
@@ -809,10 +959,10 @@ void add_branches(Detail& out) {
     }
 }
 
-/// An MLX or a Safetensors repository is a model in one quantization; its
-/// others are repositories of their own, by the same author, named alike but
-/// for the bits. Asked for so the choice is there the way a GGUF repository's
-/// quants are.
+/// An MLX, a Safetensors or an OpenVINO repository is a model in one
+/// quantization; its others are repositories of their own, by the same author,
+/// named alike but for the bits. Asked for so the choice is there the way a
+/// GGUF repository's quants are.
 void add_siblings(Detail& out, Format format) {
     const auto base_of = [format](const std::string& name) {
         return format == Format::Mlx ? without_quant(name) : split_quant(name).first;
@@ -853,7 +1003,7 @@ bool model(std::string_view id, Format format, Detail& out, std::string& error) 
         error = "Hugging Face did not describe " + std::string(id);
         return false;
     }
-    if (format == Format::Gguf) {
+    if (format == Format::Gguf || format == Format::LiteRt) {
         return true;
     }
     if (format == Format::Exl3) {
@@ -996,7 +1146,7 @@ std::filesystem::path destination(const std::filesystem::path& models_dir, std::
 }
 
 std::filesystem::path landing(const std::filesystem::path& folder, const File& file, Format format) {
-    if (format == Format::Gguf || !safe_relative(file.path)) {
+    if (format == Format::Gguf || format == Format::LiteRt || !safe_relative(file.path)) {
         return folder / std::filesystem::path(file.path).filename();
     }
     return folder / std::filesystem::path(file.path);

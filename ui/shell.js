@@ -71,7 +71,8 @@ function expertName(id) {
 }
 
 /// What a model's format is called, as Crucible names them.
-const FORMAT_NAMES = { gguf: 'GGUF', mlx: 'MLX', safetensors: 'Safetensors', exl3: 'EXL3', litert: 'LiteRT' };
+const FORMAT_NAMES = { gguf: 'GGUF', mlx: 'MLX', safetensors: 'Safetensors', exl3: 'EXL3', litert: 'LiteRT',
+                       openvino: 'OpenVINO' };
 const formatName = (format) => FORMAT_NAMES[format || 'gguf'] || String(format).toUpperCase();
 const isGguf = (m) => (m.format || 'gguf') === 'gguf';
 /// Why nothing here runs that model, or nothing when something does.

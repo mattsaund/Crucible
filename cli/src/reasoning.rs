@@ -165,7 +165,8 @@ fn seat<'a>(app: &'a App, id: &str) -> Option<&'a Value> {
 
 fn key_of(app: &App, id: &str) -> String {
     let live = app.state.expert(id);
-    let provider_id = seat(app, id).map(|x| s(x, "provider")).unwrap_or_default();
+    let set = |key: &str| seat(app, id).map(|x| s(x, key)).unwrap_or_default();
+    let provider_id = set("provider");
     let provider = list(&app.config, "providers").iter().find(|p| s(p, "id") == provider_id);
     let field = |key: &str| provider.map(|p| s(p, key)).unwrap_or_default();
     [
@@ -176,6 +177,9 @@ fn key_of(app: &App, id: &str) -> String {
         field("base_url"),
         field("api_key"),
         if provider.is_some_and(|p| b(p, "has_key")) { "key".into() } else { String::new() },
+        // A runtime that renders the model's template itself can switch less of it.
+        set("runtime"),
+        app.config["runtimes"].to_string(),
     ]
     .join("|")
 }

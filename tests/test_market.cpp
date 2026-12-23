@@ -110,12 +110,21 @@ TEST(each_format_is_searched_for_in_its_own_way) {
     // Nearly everything on the hub is Safetensors, so of those only the ones
     // it says a server of text can run.
     CHECK(asked(Format::Safetensors).find("?filter=safetensors&apps=vllm&") != std::string::npos);
+    // OpenVINO's are asked for by their chat template, and of these two a
+    // search also says what files there are.
+    CHECK(asked(Format::LiteRt).find("?filter=litert-lm&") != std::string::npos);
+    CHECK(asked(Format::OpenVino).find("?filter=openvino,conversational&") != std::string::npos);
+    CHECK(asked(Format::LiteRt).find("=siblings") != std::string::npos);
+    CHECK(asked(Format::OpenVino).find("=siblings") != std::string::npos);
+    CHECK(asked(Format::Gguf).find("=siblings") == std::string::npos);
     CHECK(format_from_id("exl3") == Format::Exl3);
     CHECK(format_from_id("safetensors") == Format::Safetensors);
+    CHECK(format_from_id("litert") == Format::LiteRt);
+    CHECK(format_from_id("openvino") == Format::OpenVino);
     // One there is no search for, and nothing at all.
     CHECK(format_from_id("onnx") == Format::Gguf);
     CHECK(format_from_id("") == Format::Gguf);
-    CHECK_EQ(formats().size(), std::size_t{4});
+    CHECK_EQ(formats().size(), std::size_t{6});
 }
 
 TEST(what_is_only_kept_in_safetensors_is_no_model_in_that_format) {
@@ -283,6 +292,72 @@ TEST(a_safetensors_repository_is_the_weights_at_the_top_of_it) {
                     Format::Exl3), std::string("none"));
 }
 
+std::string names_of(const std::vector<Option>& options) {
+    std::string out;
+    for (const Option& option : options) {
+        out += option.name + " ";
+    }
+    return out;
+}
+
+TEST(a_litert_repository_is_offered_as_the_files_a_computer_runs) {
+    // As they are: most of what is there is for a telephone's chip.
+    CHECK_EQ(names_of(litert_options("litert-community/gemma-4-E2B-it-litert-lm",
+                                     {{"README.md", 1, {}}, {"gemma-4-E2B-it-gpu.litertlm", 2387, {}},
+                                      {"gemma-4-E2B-it-web.litertlm", 2008, {}}, {"gemma-4-E2B-it.litertlm", 2482, {}},
+                                      {"gemma-4-E2B-it_Google_Tensor_G5.litertlm", 3210, {}},
+                                      {"gemma-4-E2B-it_NPU_Uncompiled.litertlm", 2610, {}},
+                                      {"gemma-4-E2B-it_Qualcomm_QCS8275.litertlm", 2720, {}},
+                                      {"gemma-4-E2B-it_coreai_4k.litertlm", 3190, {}},
+                                      {"gemma-4-E2B-it_intel_LNL.litertlm", 2960, {}}})),
+             std::string("gpu gemma-4-E2B-it "));
+    // Called by what sets each apart, in whatever capitals.
+    CHECK_EQ(names_of(litert_options("litert-community/Gemma3-1B-IT",
+                                     {{"Gemma3-1B-IT_q4_ekv1280_sm8750.litertlm", 690, {}},
+                                      {"Gemma3-1B-IT_q4_ekv1280_mt6991.litertlm", 1030, {}},
+                                      {"Gemma3-1B-IT_multi-prefill-seq_q4_ekv4096.litertlm", 584, {}},
+                                      {"gemma3-1b-it-int4.litertlm", 585, {}}})),
+             std::string("multi-prefill-seq_q4_ekv4096 int4 "));
+    CHECK_EQ(names_of(litert_options("a/some", {{"model.litertlm", 5, {}}})), std::string("model "));
+    // "3.5" and "3.6" are two models and not two kinds of "3".
+    CHECK_EQ(names_of(litert_options("a/some", {{"Qwen3.5-2B_int8.litertlm", 5, {}}, {"Qwen3.6-2B_int8.litertlm", 6, {}}})),
+             std::string("Qwen3.5-2B_int8 Qwen3.6-2B_int8 "));
+    CHECK_EQ(names_of(litert_options("a/some", {{"a/x-int8.litertlm", 5, {}}, {"b/x-int8.litertlm", 6, {}}, {"../y.litertlm", 7, {}}})),
+             std::string("x-int8 (a) x-int8 (b) "));
+
+    // Neither is a search's answer that holds no such file, or no model that
+    // answers in words.
+    const Page page = parse_search(R"([
+      {"id": "litert-community/Qwen3-0.6B", "tags": ["litert-lm"], "siblings": [{"rfilename": "Qwen3-0.6B.litertlm"}]},
+      {"id": "litert-community/SmolLM-135M-Instruct", "tags": ["litert-lm"], "siblings": [{"rfilename": "SmolLM.task"}]},
+      {"id": "litert-community/embeddinggemma-2-740m-litert-lm", "siblings": [{"rfilename": "embeddinggemma-2-740m.litertlm"}]},
+      {"id": "litert-community/whisper-tiny", "pipeline_tag": "automatic-speech-recognition", "siblings": [{"rfilename": "x.litertlm"}]},
+      {"id": "litert-community/Gemma3-1B-IT-Tensor-NPU", "siblings": [{"rfilename": "x.litertlm"}]},
+      {"id": "a/Tinman-merged-GGUF", "tags": ["gguf", "litert-lm"], "siblings": [{"rfilename": "x.gguf"}]}
+    ])", "", Format::LiteRt);
+    CHECK_EQ(page.listings.size(), std::size_t{1});
+    CHECK(!page.listings.empty() && page.listings.front().name == "Qwen3-0.6B");
+}
+
+TEST(an_openvino_repository_is_the_model_and_its_tokenizer) {
+    std::vector<File> files{{".gitattributes", 1, {}}, {"README.md", 5, {}}, {"chat_template.jinja", 1, {}},
+                            {"config.json", 1, {}}, {"openvino_detokenizer.bin", 1, {}}, {"openvino_detokenizer.xml", 1, {}},
+                            {"openvino_model.bin", 2000, {}}, {"openvino_model.xml", 2, {}}, {"openvino_tokenizer.bin", 3, {}},
+                            {"pytorch_model.bin", 4000, {}}, {"unet/openvino_model.bin", 900, {}}};
+    // Without its tokenizer OpenVINO does not run it.
+    CHECK(openvino_option("a/old-int8-ov", files).files.empty());
+    files.push_back({"openvino_tokenizer.xml", 1, {}});
+    const Option qwen = openvino_option("OpenVINO/Qwen3-8B-int4-cw-ov", files);
+    CHECK_EQ(qwen.name, std::string("int4-cw"));
+    CHECK_EQ(qwen.bytes, std::uint64_t{2010});
+    CHECK_EQ(qwen.files.size(), std::size_t{8});
+    CHECK_EQ(openvino_option("a/llama-3.1-8B-openvinoint4", files).name, std::string("default"));
+    CHECK_EQ(parse_search(R"([{"id": "a/old-int8-ov", "siblings": [{"rfilename": "openvino_model.xml"}]},
+                              {"id": "OpenVINO/x-int4-ov", "siblings": [{"rfilename": "openvino_language_model.xml"},
+                                                                       {"rfilename": "openvino_tokenizer.xml"}]}])",
+                          "", Format::OpenVino).listings.size(), std::size_t{1});
+}
+
 TEST(a_name_says_what_model_it_is_and_how_it_was_rounded_off) {
     const auto split = [](const char* name) {
         const auto [base, quant] = split_quant(name);
@@ -293,6 +368,8 @@ TEST(a_name_says_what_model_it_is_and_how_it_was_rounded_off) {
     CHECK_EQ(split("Qwen2.5-7B-Instruct-GPTQ-Int4"), std::string("Qwen2.5-7B-Instruct|GPTQ-Int4"));
     CHECK_EQ(split("Qwen3-8B-unsloth-bnb-4bit"), std::string("Qwen3-8B|unsloth-bnb-4bit"));
     CHECK_EQ(split("Qwen3-0.6B-quantized.w4a16"), std::string("Qwen3-0.6B|quantized.w4a16"));
+    CHECK_EQ(split("Qwen3-8B-int4-cw-ov"), std::string("Qwen3-8B|int4-cw-ov"));
+    CHECK_EQ(split("Phi-3-mini-4k-instruct-ov-int8"), std::string("Phi-3-mini-4k-instruct|ov-int8"));
     CHECK_EQ(split("fp8"), std::string("fp8|"));
     CHECK_EQ(split(""), std::string("|"));
 }
@@ -351,6 +428,7 @@ TEST(a_download_lands_where_the_catalog_looks) {
     const std::filesystem::path folder = models / "a" / "b";
     // A split set's parts sit together, out of the folder they came in.
     CHECK(landing(folder, {"BF16/x-00001-of-00002.gguf", 1, {}}, Format::Gguf) == folder / "x-00001-of-00002.gguf");
+    CHECK(landing(folder, {"old/x_int8.litertlm", 1, {}}, Format::LiteRt) == folder / "x_int8.litertlm");
     CHECK(landing(folder, {"sub/config.json", 1, {}}, Format::Mlx) == folder / "sub" / "config.json");
     CHECK(landing(folder, {"../../etc/passwd", 1, {}}, Format::Mlx) == folder / "passwd");
     CHECK_EQ(file_url("a/b", "dir/my file.gguf"),

@@ -94,8 +94,8 @@ struct File {
 };
 
 /// One thing to download: a GGUF quantization -- a file, or a split set, with
-/// the vision projector beside it when there is one -- or a whole repository,
-/// or one branch of it.
+/// the vision projector beside it when there is one -- or a LiteRT file, or a
+/// whole repository, or one branch of it.
 struct Option {
     std::string       name;        ///< "Q4_K_M", "4bit", "BF16", "4.0bpw"
     std::string       repo;        ///< where its files are
@@ -115,10 +115,10 @@ struct Detail {
 /// or `revision`'s.
 std::string model_url(std::string_view id, std::string_view revision = {});
 
-/// A repository's page, read. Its options are a GGUF repository's quants;
-/// for the others the repository itself is the one option, or none when it
-/// holds no model in that format, and its siblings or its branches are asked
-/// for separately.
+/// A repository's page, read. Its options are a GGUF repository's quants and a
+/// LiteRT one's files; for the others the repository itself is the one option,
+/// or none when it holds no model in that format, and its siblings or its
+/// branches are asked for separately.
 Detail parse_model(std::string_view json_text, Format format);
 
 /// A GGUF repository's files as options: one per quantization, a split set
@@ -138,6 +138,16 @@ Option mlx_option(std::string_view repo, const std::vector<File>& files);
 /// files when there are no weights.
 Option folder_option(std::string_view repo, const std::vector<File>& files);
 
+/// A repository of OpenVINO's, as the one option it is, called by how its name
+/// says it was rounded off: "int4". No files when there is no model, or none
+/// that comes with its tokenizer: OpenVINO runs no other.
+Option openvino_option(std::string_view repo, const std::vector<File>& files);
+
+/// A repository of LiteRT models as options: one for each file, by what sets
+/// its name apart, smallest first. The ones made for a telephone's chip, for a
+/// browser or for anything but a chat are left out.
+std::vector<Option> litert_options(std::string_view repo, const std::vector<File>& files);
+
 /// "Qwen3-8B-GPTQ-Int4" is "Qwen3-8B", and what it was rounded off to is
 /// "GPTQ-Int4": the two halves of a repository's name.
 std::pair<std::string, std::string> split_quant(std::string_view name);
@@ -147,10 +157,10 @@ std::pair<std::string, std::string> split_quant(std::string_view name);
 std::string              branches_url(std::string_view id);
 std::vector<std::string> parse_branches(std::string_view json_text);
 
-/// Ask for a repository's page, and for what else it comes in: an MLX or a
-/// Safetensors one's siblings in other quantizations, which are repositories
-/// by the same author, named alike but for the bits, and an EXL3 one's
-/// branches.
+/// Ask for a repository's page, and for what else it comes in: an MLX, a
+/// Safetensors or an OpenVINO one's siblings in other quantizations, which are
+/// repositories by the same author, named alike but for the bits, and an EXL3
+/// one's branches.
 bool model(std::string_view id, Format format, Detail& out, std::string& error);
 
 /// A repository's README, as its author wrote it.
@@ -193,8 +203,8 @@ std::filesystem::path destination(const std::filesystem::path& models_dir, std::
                                   std::string_view revision = {});
 
 /// Where one of an option's files lands. A GGUF's subfolders are dropped, so
-/// a split set's parts sit together where llama.cpp looks for them; the
-/// others keep the repository's own layout.
+/// a split set's parts sit together where llama.cpp looks for them, and a
+/// LiteRT file's; the others keep the repository's own layout.
 std::filesystem::path landing(const std::filesystem::path& folder, const File& file, Format format);
 
 /// The URL a file is fetched from.

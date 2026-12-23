@@ -127,6 +127,9 @@ struct Runner {
     /// Thinking is switched off by an effort of "none", not through the
     /// model's template.
     bool off_is_none = false;
+    /// It draws the same lots every time, and writes the same reply to the
+    /// same prompt, unless each request says where to start.
+    bool same_lots = false;
     /// It compiles for the card the first time it runs, a minute or two of
     /// it, and keeps what it made.
     bool slow_first = false;

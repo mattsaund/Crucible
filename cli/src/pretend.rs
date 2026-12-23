@@ -130,7 +130,7 @@ pub fn answer(method: &str, params: &Value) -> Result<Value, String> {
         "preview.candidates" => json!({"pages": ["index.html", "潮汐.html"]}),
         "app.name" => json!({"name": "潮汐", "can": true}),
         "app.package" => json!({"file": "/nowhere/潮汐", "launch": "/nowhere/潮汐"}),
-        "market.formats" => json!({"formats": [{"id": "gguf", "name": "GGUF", "lacks": "", "installable": false}, {"id": "mlx", "name": "MLX", "lacks": "Apple silicon only", "installable": false}, {"id": "safetensors", "name": "Safetensors", "lacks": "Needs a runtime", "installable": true}, {"id": "exl3", "name": "EXL3", "lacks": "Needs gcc or clang", "installable": false}]}),
+        "market.formats" => json!({"formats": [{"id": "gguf", "name": "GGUF", "lacks": "", "installable": false}, {"id": "mlx", "name": "MLX", "lacks": "Apple silicon only", "installable": false}, {"id": "safetensors", "name": "Safetensors", "lacks": "Needs a runtime", "installable": true}, {"id": "exl3", "name": "EXL3", "lacks": "Needs gcc or clang", "installable": false}, {"id": "litert", "name": "LiteRT", "lacks": "Needs LiteRT-LM", "installable": true}, {"id": "openvino", "name": "OpenVINO", "lacks": "Needs OpenVINO", "installable": true}]}),
         "market.search" => json!({"listings": [listing("someone/潮汐-7B-GGUF"), listing("someone/else-with-a-very-long-name-indeed-and-then-some-GGUF")], "next": "more"}),
         "market.model" => {
             let mut detail = listing(&s(params, "id"));

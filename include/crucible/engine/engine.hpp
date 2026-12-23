@@ -626,6 +626,7 @@ private:
     /// About what a model takes on one, and where it goes on the cards as
     /// they are now.
     static std::uint64_t runner_bytes(const runner::Runner& runner, const ModelParams& params);
+    static int           runner_context(const ModelParams& params);
     runner::Placement    runner_place(const runner::Runner& runner, const ModelParams& params) const;
 
     /// `error` as it was, or what the runtime `id`'s model is on said when it

@@ -1420,12 +1420,12 @@ void Engine::make_room_for(const ModelParams& expert, const std::function<void()
             if (runner_.running() && !leases_.held(runner_.served().string())) {
                 stop_runner();
             }
-            needed = !runner_place(*runner, expert).fits;
+            needed = runner_place(*runner, expert).crowded();
             if (needed && host_->expert_count() > 0) {
                 host_->release_experts(in_use());
                 state_.set_resident(resident_now());
                 show_loaded();
-                needed = !runner_place(*runner, expert).fits;
+                needed = runner_place(*runner, expert).crowded();
             }
         } else {
             // An MLX delegator is a process the host cannot see into, so it is
@@ -2106,11 +2106,15 @@ Engine::HeldModel Engine::hold_local(const ExpertId& id, const ModelParams& para
 }
 
 const runner::Runner* Engine::runner_of(const ModelParams& params) const {
-    const runner::Format format = runner::format_of(params.path);
-    const Config         now    = config();
-    const auto           chosen = now.runtimes.find(std::string(runner::format_id(format)));
-    return runner::choose(format, params.runtime, chosen != now.runtimes.end() ? chosen->second : std::string(),
-                          runner::quant_method(params.path));
+    return runner::choose_for(params.path, params.runtime, config().runtimes);
+}
+
+int Engine::runner_context(const ModelParams& params) {
+    // What the expert is set to, and no more than its model was made for:
+    // asked for more, one runtime does not start and another ends the chat
+    // where the model does.
+    const std::uint64_t most = runner::context_limit(params.path);
+    return most > 0 && most < static_cast<std::uint64_t>(std::max(params.n_ctx, 0)) ? static_cast<int>(most) : params.n_ctx;
 }
 
 std::uint64_t Engine::runner_bytes(const runner::Runner& runner, const ModelParams& params) {
@@ -2122,7 +2126,7 @@ std::uint64_t Engine::runner_bytes(const runner::Runner& runner, const ModelPara
     }
     const std::uint64_t held = runner::model_bytes(params.path)
                              + runner::detail::context_bytes_per_token(params.path)
-                                   * static_cast<std::uint64_t>(std::max(params.n_ctx, 0));
+                                   * static_cast<std::uint64_t>(std::max(runner_context(params), 0));
     return held + held / 10 + (std::uint64_t{runner.card_only ? 2000U : 1000U} << 20);
 }
 
@@ -2159,7 +2163,7 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
     runner::Server::Ask ask;
     ask.runner  = &runner;
     ask.model   = params.path;
-    ask.context = params.n_ctx;
+    ask.context = runner_context(params);
     if (runner_stale_ && !leases_.held(runner_.served().string())) {
         stop_runner();   // started before a setting it was started with changed
     }
@@ -2190,15 +2194,15 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
             // The GGUF experts stay while the cards have room for this one
             // beside them. Then the ones nobody is using go.
             runner::Placement place = runner_place(runner, params);
-            if (!place.fits && host_->expert_count() > 0) {
+            if (place.crowded() && host_->expert_count() > 0) {
                 host_->release_experts(in_use());
                 place = runner_place(runner, params);
             }
-            if (!place.fits && !place.cards.empty() && host_->expert_count() > 0) {
+            if (place.crowded() && host_->expert_count() > 0) {
                 crowded = true;
                 return nullptr;
             }
-            if (!place.fits && !place.cards.empty() && !runner.divides) {
+            if (place.crowded() && !runner.divides) {
                 const runner::Card& card = place.cards.front();
                 error = what + " needs " + name + " whole on one card, about "
                       + format::bytes(runner_bytes(runner, params)) + ". " + card.name + " has "
@@ -2254,10 +2258,11 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
     served.name           = what;
     served.model_name     = runner_.model_name();
     served.model          = params.path;
-    served.context_tokens = params.n_ctx;
+    served.context_tokens = ask.context;
     served.wants_limit    = runner.wants_limit;
     served.plain_sampling = runner.plain_sampling;
     served.off_is_none    = runner.off_is_none;
+    served.same_lots      = runner.same_lots;
     return hub_.local_server(served);
 }
 

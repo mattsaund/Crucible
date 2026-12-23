@@ -639,9 +639,9 @@ const PICK = {
 const EFFORT_NAMES = { minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' };
 const SCALE = Object.keys(EFFORT_NAMES);
 
-/// What each expert's model takes, by expert, model and provider: a
+/// What each expert's model takes, by expert, model, provider and runtime: a
 /// reasoning.profile answer. A change of model asks again, since it is a
-/// different model, and so does a change of provider. An answer that is not
+/// different model, and so does a change of the others. An answer that is not
 /// settled (a provider that did not answer, or has no key yet) is drawn
 /// while it is asked again a little later.
 const profiles = {};
@@ -660,8 +660,11 @@ function profileKey(id) {
   const config = state.config || {};
   const set = (config.experts || []).find((e) => e.id === id) || {};
   const provider = (config.providers || []).find((p) => p.id === set.provider) || {};
+  // And its runtime: one that renders the model's template itself can switch
+  // less of it.
   return [id, seat.provider || '', seat.model || '', provider.kind || '', provider.base_url || '',
-    provider.api_key || '', provider.has_key ? 'key' : ''].join('|');
+    provider.api_key || '', provider.has_key ? 'key' : '', set.runtime || '',
+    JSON.stringify(config.runtimes || {})].join('|');
 }
 
 /// Ask again what every expert's model takes: a provider changed, and a key

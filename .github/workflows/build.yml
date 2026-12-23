@@ -145,6 +145,10 @@ jobs:
       - name: Trainer tests
         run: python -m unittest discover -s scripts/trainer/tests -v
 
+      # The server around OpenVINO, with a stand-in for OpenVINO itself.
+      - name: OpenVINO server tests
+        run: python -m unittest discover -s scripts/openvino/tests -v
+
       # The MLX delegator's helper (scripts/mlx). Its tests need MLX and are
       # skipped without it, so on the Mac mlx-lm is installed first, which
       # also says what MLX can do on the runner. The runner is a virtual

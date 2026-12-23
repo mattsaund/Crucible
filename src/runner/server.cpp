@@ -331,6 +331,14 @@ const Runner* choose(Format format, std::string_view own, std::string_view stand
     return named != nullptr && named->takes(method) ? named : could != nullptr ? could : named != nullptr ? named : reads;
 }
 
+const Runner* choose_for(const std::filesystem::path& model, std::string_view own,
+                         const std::map<std::string, std::string>& standing) {
+    const Format format = format_of(model);
+    const auto   chosen = standing.find(std::string(format_id(format)));
+    return choose(format, own, chosen != standing.end() ? std::string_view(chosen->second) : std::string_view(),
+                  quant_method(model));
+}
+
 std::string refusal(const Runner& runner, std::string_view method) {
     return runner.takes(method) ? std::string() : std::string(runner.name) + " does not run " + quant_name(method) + " models";
 }
@@ -356,7 +364,7 @@ std::string lacking(Format format, std::string_view method) {
     if (would.empty()) {
         return "Nothing here runs " + (method.empty() ? std::string(format_name(format)) : quant_name(method)) + " models";
     }
-    if (any) {
+    if (any && would.size() > 1) {
         return "Needs a runtime";
     }
     std::string said = "Needs ";
