@@ -117,6 +117,7 @@ private:
 
     mutable std::mutex      tail_mutex_;
     std::deque<std::string> tail_;
+    bool                    up_ = false;   ///< it has answered: only its last few lines are kept from there on
 };
 
 namespace detail {

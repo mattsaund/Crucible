@@ -43,6 +43,13 @@ std::string linux_with_cuda(const Machine& machine) {
     return machine.linux() ? needs_cuda13(machine) : "Linux only";
 }
 
+/// vLLM and LMDeploy compile kernels here, as ExLlamaV3 does, and bring all
+/// they need for that but a C compiler.
+std::string linux_with_cuda_and_cc(const Machine& machine) {
+    const std::string first = linux_with_cuda(machine);
+    return !first.empty() ? first : machine.cc ? std::string() : "Needs gcc or clang";
+}
+
 /// SGLang compiles kernels for the card as it first runs them. It brings
 /// NVIDIA's compiler, which needs one for the rest of the code.
 std::string needs_sglang(const Machine& machine) {
@@ -591,7 +598,11 @@ std::string needs_exllamav3(const Machine& machine) {
     if (machine.macos() || !machine.x64()) {
         return "Linux and Windows only";
     }
-    return machine.nvidia.empty() ? "Needs an NVIDIA card" : std::string();
+    if (machine.nvidia.empty()) {
+        return "Needs an NVIDIA card";
+    }
+    // What it compiles with on Windows is in its download.
+    return machine.linux() && !machine.cc ? "Needs gcc or clang" : std::string();
 }
 
 std::string needs_mac(const Machine& machine) {
@@ -680,7 +691,7 @@ std::vector<Runner> make_catalog() {
         Runner& r = add();
         r.id = "vllm", r.name = "vLLM", r.about = "What most servers run, fast once it is up", r.terms = "Apache-2.0";
         r.page  = "https://github.com/vllm-project/vllm";
-        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda;
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda_and_cc;
         r.packages = packages_vllm, r.command = command_vllm, r.card_only = true, r.download = 4'160'000'000ULL;
         r.slow_first = true;
     }
@@ -696,7 +707,7 @@ std::vector<Runner> make_catalog() {
         Runner& r = add();
         r.id = "lmdeploy", r.name = "LMDeploy", r.about = "Like vLLM, up sooner", r.terms = "Apache-2.0";
         r.page  = "https://github.com/InternLM/lmdeploy";
-        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda;
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda_and_cc;
         r.packages = packages_lmdeploy, r.command = command_lmdeploy, r.card_only = true;
         r.download = 4'270'000'000ULL;
     }

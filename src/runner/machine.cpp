@@ -208,6 +208,7 @@ const Machine& machine_here() {
         read_makers(machine);
         if (machine.linux() && !machine.nvidia.empty()) {
             machine.gxx = find_gxx();
+            machine.cc  = util::on_path("gcc") || util::on_path("clang");
         }
         if (machine.macos()) {
             std::error_code ec;

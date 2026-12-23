@@ -36,6 +36,10 @@ struct Machine {
     /// runtime that compiles its kernels here compiles the rest with.
     std::string gxx;
 
+    /// A gcc or a clang, of whatever age, which PyTorch's compiler for the
+    /// card builds a small part of itself with.
+    bool cc = false;
+
     /// A Mac has Apple's command line tools, or Xcode.
     bool mac_tools = false;
 

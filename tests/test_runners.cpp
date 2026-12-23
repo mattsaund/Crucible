@@ -633,6 +633,33 @@ TEST(a_model_goes_to_the_runtime_that_was_chosen_and_then_to_one_that_is_here) {
     CHECK_EQ(runner::choose(Format::Mlx, "smallm", "nothing")->id, std::string_view("mlx"));
 }
 
+TEST(what_a_runtime_needs_is_said_before_it_is_fetched) {
+    const auto needs = [](const char* id, const Machine& machine) { return runner::find(id)->needs(machine); };
+    Machine    good = linux_with(135, {120});
+    good.cc = true, good.gxx = "/usr/bin/g++";
+    for (const char* id : {"smallm", "llama-server", "koboldcpp", "llamafile", "ollama", "mistralrs", "transformers", "vllm",
+                           "sglang", "lmdeploy", "exllamav3"}) {
+        CHECK_EQ(needs(id, good), std::string());
+    }
+    // A desktop has no compiler until somebody installs one.
+    const Machine bare = linux_with(135, {120});
+    CHECK_EQ(needs("lmdeploy", bare), std::string("Needs gcc or clang"));
+    CHECK_EQ(needs("vllm", bare), std::string("Needs gcc or clang"));
+    CHECK_EQ(needs("sglang", bare), std::string("Needs g++ 15 or older"));
+    CHECK_EQ(needs("exllamav3", bare), std::string("Needs gcc or clang"));
+    CHECK_EQ(needs("transformers", bare), std::string());
+    CHECK_EQ(needs("koboldcpp", bare), std::string());
+    // An older driver, no card, and the other systems.
+    CHECK_EQ(needs("vllm", linux_with(128, {120})), std::string("Needs a newer NVIDIA driver, 580 or later"));
+    CHECK_EQ(needs("lmdeploy", some("linux", "x64")), std::string("Needs an NVIDIA card"));
+    CHECK_EQ(needs("exllamav3", some("windows", "x64")), std::string("Needs an NVIDIA card"));
+    CHECK_EQ(needs("exllamav3", some("macos", "arm64")), std::string("Linux and Windows only"));
+    CHECK_EQ(needs("vllm", some("windows", "x64")), std::string("Linux only"));
+    CHECK_EQ(needs("koboldcpp", some("macos", "arm64")), std::string());
+    CHECK(!needs("koboldcpp", some("macos", "x64")).empty());
+    CHECK_EQ(needs("llamafile", some("macos", "arm64")), std::string("Needs Apple's command line tools"));
+}
+
 TEST(one_that_is_installed_and_runs_no_more_says_what_it_lacks) {
     // The card was taken out, or g++ was updated past what it can use: the
     // models of its format go to another one, and its row says why.
@@ -931,6 +958,19 @@ TEST(what_went_wrong_is_the_line_that_says_so) {
     CHECK_EQ(told({"ggml_vulkan: Device memory allocation of size 1 failed.", "vk::OutOfDeviceMemoryError: out of memory",
                    "shutting down"}),
              std::string("vk::OutOfDeviceMemoryError: out of memory"));
+    CHECK_EQ(told({"(EngineCore pid=7) ERROR 12-23 06:18:14 [core.py:1808]     raise RuntimeError(",
+                   "(EngineCore pid=7) ERROR 12-23 06:18:14 [core.py:1808] torch._inductor.exc.InductorError: RuntimeError: Failed to find C compiler.",
+                   "Traceback (most recent call last):", "  File \"/a/utils.py\", line 1494, in wait_for_engine_startup",
+                   "    raise RuntimeError(", "RuntimeError: Engine core initialization failed. See root cause above."}),
+             std::string("RuntimeError: Failed to find C compiler."));
+    // With nothing else to go by, the pointer is more than a line of source.
+    CHECK_EQ(told({"  File \"/a/utils.py\", line 1494, in wait", "    raise RuntimeError(",
+                   "RuntimeError: Engine core initialization failed. See root cause above."}),
+             std::string("RuntimeError: Engine core initialization failed. See root cause above."));
+    CHECK_EQ(told({"ValueError: ratio: 5"}), std::string("ValueError: ratio: 5"));
+    CHECK_EQ(told({"2026-12-23 06:16:07,373 - lmdeploy - ERROR - base.py:54 - RuntimeError: Failed to find C compiler.",
+                   "zmq_rpc.RPCServerDeadError: PyTorch ZMQ engine process is not alive."}),
+             std::string("RuntimeError: Failed to find C compiler."));
     // As it would look on a screen, and never a byte the page cannot be told.
     CHECK_EQ(told({"\x1b[1m\x1b[31mError\x1b[0m: the file ends early\x1b[0m"}), std::string("Error: the file ends early"));
     CHECK_EQ(told({"Loading:   0%|          | 0/1\rLoading: 100%|####| 1/1\r"}), std::string("Loading: 100%|####| 1/1"));

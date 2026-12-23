@@ -47,6 +47,9 @@ constexpr int kFirstAnswerSeconds = 900;
 
 /// The lines kept for saying what went wrong.
 constexpr std::size_t kTail = 60;
+/// While it starts. vLLM says why it does not start two hundred lines before
+/// it ends: each of its processes prints how the news of it came to it.
+constexpr std::size_t kStartTail = 1000;
 
 #if defined(_WIN32)
 using Socket = SOCKET;
@@ -200,8 +203,8 @@ std::string telling_line(const std::deque<std::string>& lines) {
         int               rank  = 0;
         if (holds("out of memory") || holds("outofmemory")) {
             rank = 4;
-        } else if (holds("see root cause above") || holds("see stack trace")) {
-            rank = 0;   // points at another line, which says more
+        } else if (holds("see root cause above") || holds("see stack trace") || holds("process is not alive")) {
+            rank = 1;   // points at another line, which says more
         } else if (holds("error: ") || holds("exception: ") || holds("error loading") || holds("unsupported")
                    || holds("not supported") || holds("unknown model")) {
             rank = 3;
@@ -212,7 +215,7 @@ std::string telling_line(const std::deque<std::string>& lines) {
         }
         // A line of source under a traceback says nothing to anybody.
         if (low.rfind("  ", 0) == 0 && rank < 4) {
-            rank = std::min(rank, 1);
+            rank = rank == 3 ? 1 : 0;
         }
         if (rank > 0 && rank >= best) {
             best  = rank;
@@ -221,18 +224,30 @@ std::string telling_line(const std::deque<std::string>& lines) {
     }
     // "(EngineCore pid=42) ERROR 12-23 04:51:57 [core.py:842] ValueError: why"
     // is "ValueError: why".
+    const auto of_a_name = [&found](std::size_t i) {
+        const char c = found[i];
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '.'
+            || (c == ':' && (found[i + 1] == ':' || (i > 0 && found[i - 1] == ':')));   // "vk::"
+    };
     for (const char* mark : {"Error: ", "Exception: "}) {
         if (const std::size_t at = found.find(mark); at != std::string::npos) {
             std::size_t start = at;
-            const auto of_a_name = [&found](std::size_t i) {
-                const char c = found[i];
-                return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_' || c == '.'
-                    || (c == ':' && (found[i + 1] == ':' || (i > 0 && found[i - 1] == ':')));   // "vk::"
-            };
             while (start > 0 && of_a_name(start - 1)) {
                 --start;
             }
             found = found.substr(start);
+            // "InductorError: RuntimeError: why": the inner one is what happened.
+            for (std::size_t inner = found.find(": ") + 2, end = inner;; inner = found.find(": ") + 2, end = inner) {
+                while (end < found.size() && of_a_name(end)) {
+                    ++end;
+                }
+                const std::string name = found.substr(inner, end - inner);
+                if (found.compare(end, 2, ": ") != 0
+                    || (name.find("Error") == std::string::npos && name.find("Exception") == std::string::npos)) {
+                    break;
+                }
+                found = found.substr(inner);
+            }
             break;
         }
     }
@@ -427,6 +442,7 @@ bool Server::start(const Ask& ask, const Installed& version, const std::function
     {
         const std::lock_guard<std::mutex> lock(tail_mutex_);
         tail_.clear();
+        up_ = false;
     }
 #if !defined(_WIN32)
     // A server outlives a program that is killed or crashes, and keeps its
@@ -466,7 +482,7 @@ bool Server::start(const Ask& ask, const Installed& version, const std::function
             }
             const std::lock_guard<std::mutex> lock(tail_mutex_);
             tail_.push_back(line);
-            if (tail_.size() > kTail) {
+            while (tail_.size() > (up_ ? kTail : kStartTail)) {
                 tail_.pop_front();
             }
         }
@@ -534,6 +550,10 @@ bool Server::start(const Ask& ask, const Installed& version, const std::function
     }
     if (!said.ok()) {
         return failed(std::string(runner.name) + " loaded " + what + " and would not answer: " + said.reason());
+    }
+    {
+        const std::lock_guard<std::mutex> lock(tail_mutex_);
+        up_ = true;
     }
     log::note("runtimes: " + what + " is up on " + std::string(runner.name) + " " + version.version + " after "
               + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count())

@@ -277,10 +277,10 @@ Every model, local or not, gets the same tools in a trusted folder:
 | [Ollama](https://github.com/ollama/ollama) | GGUF | any graphics card, or the processor |
 | [mistral.rs](https://github.com/EricLBuehler/mistral.rs) | GGUF, Safetensors | NVIDIA, Apple silicon, or the processor |
 | [Transformers](https://github.com/huggingface/transformers) | Safetensors | NVIDIA, Apple silicon, or the processor |
-| [vLLM](https://github.com/vllm-project/vllm) | Safetensors | NVIDIA on Linux |
+| [vLLM](https://github.com/vllm-project/vllm) | Safetensors | NVIDIA on Linux, with gcc |
 | [SGLang](https://github.com/sgl-project/sglang) | Safetensors | NVIDIA on Linux, with g++ 15 or older |
-| [LMDeploy](https://github.com/InternLM/lmdeploy) | Safetensors | NVIDIA on Linux |
-| [ExLlamaV3](https://github.com/theroyallab/tabbyAPI) | EXL3 | NVIDIA on Linux and Windows |
+| [LMDeploy](https://github.com/InternLM/lmdeploy) | Safetensors | NVIDIA on Linux, with gcc |
+| [ExLlamaV3](https://github.com/theroyallab/tabbyAPI) | EXL3 | NVIDIA on Windows, or on Linux with gcc |
 
 - **Each updates on its own**, without a new Crucible. Install, update and
   delete them one by one, or turn on Auto-update and Crucible keeps the ones you
