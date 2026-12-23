@@ -7,9 +7,10 @@
 // nothing is ever taken out of. What a call waits on holds what it was
 // answered with, so a page kept every answer it had been given for as long as
 // its window was open: each list, each file it showed, each line of a
-// terminal, and something for every word of a reply. A window open all day
-// held hundreds of megabytes that nobody could read again, and stopped a
-// little longer each time the rest was gone through for garbage.
+// terminal, and something for every push of a reply. A few minutes of prompts
+// and of going to Settings and back took what the page held from 29,000
+// objects to 95,000, all of it gone through again each time it was searched
+// for garbage. Let go of, the same use ends at 32,000.
 //
 // So the two functions that keep that table are replaced, before the page's
 // own scripts run, by ones that take a call out of theirs as it is answered.
