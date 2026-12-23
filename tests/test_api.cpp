@@ -254,7 +254,7 @@ TEST(which_runtime_runs_what_is_chosen_through_the_api) {
     std::ofstream(temp.path() / "models" / "folder" / "config.json") << "{}";
     std::ofstream(temp.path() / "models" / "folder" / "model.safetensors", std::ios::binary)
         << std::string("\x02\0\0\0\0\0\0\0{}", 10);
-    host.config_.experts["writing"].path = temp.path() / "models" / "a.gguf";
+    host.config_.experts["writing"].path = (temp.path() / "models" / "a.gguf").string();
 
     api::Surface surface(host);
     const auto   call = [&surface](const char* method, json params) {
@@ -316,7 +316,7 @@ TEST(which_runtime_runs_what_is_chosen_through_the_api) {
              std::string("vLLM does not run GGUF models"));
     CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "nothing"}}),
              std::string("there is no runtime called \"nothing\""));
-    host.config_.experts["writing"].path = temp.path() / "models" / "folder";
+    host.config_.experts["writing"].path = (temp.path() / "models" / "folder").string();
     CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "smallm"}}),
              std::string("SmaLLM does not run Safetensors models"));
 
