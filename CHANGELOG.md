@@ -8,9 +8,9 @@ now installs it and keeps your config, models and history.
 
 ## Unreleased
 
-Models that load in half the time, a window that starts at once and never
-holds still, experts that no longer go round in circles, and the terminal
-brought up to the app.
+Models that load in half the time, a window that starts at once and does not
+freeze, experts that no longer go round in circles, and the terminal brought up
+to the app.
 
 - **A model split over several cards loads to all of them at once.** They were
   filled one after another. gpt-oss 20B over two cards comes off a cold disk in
