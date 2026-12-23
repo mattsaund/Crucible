@@ -64,6 +64,11 @@ struct CallInText {
 /// follows a sentence, much as the line is one without them.
 std::optional<CallInText> call_in_text(std::string_view answer);
 
+/// Whether `answer` has the start of a call in it, in any of those formats.
+/// Where call_in_text finds none it is one that could not be read, and it is
+/// never what an expert has to say.
+bool starts_a_call(std::string_view answer);
+
 /// The value of `key` in a call's arguments as far as the model has written
 /// them: a JSON object cut off anywhere, and a string's text decoded as far
 /// as it goes. Nothing while the key has not been written. For watching a

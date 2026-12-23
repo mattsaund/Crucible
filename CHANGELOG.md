@@ -85,7 +85,8 @@ choose from, and the terminal brought up to the app.
   path, like `/home/you/site/blog/index.html`, was taken for the file of that
   name at the top of the project, and written over it. A path that starts at the
   top of a disk that has no such place, like `/project/notes.txt`, is taken as
-  one in the project.
+  one in the project. Git goes by what is written, so a clone to such a path is
+  refused.
 - **A provider that cannot be asked passes the prompt on** to the next best
   expert, and the reply says why. A prompt you sent to one expert by name stays
   with it.

@@ -801,6 +801,84 @@ std::optional<ToolCall> call_in_functions(std::string_view text, std::size_t at)
     return call;
 }
 
+/// Whether nothing but space is before `at` on its line.
+bool starts_a_line(std::string_view text, std::size_t at) {
+    const std::size_t said = text.substr(0, at).find_last_not_of(" \t");
+    return said == std::string_view::npos || text[said] == '\n';
+}
+
+/// The tool whose name the tag at `at` has, or empty. Not the ones named by a
+/// single word: a page may have a <click> in it, and a <git>.
+std::string_view tool_tag(std::string_view text, std::size_t at) {
+    static constexpr std::string_view kNames[] = {
+        "list_files",    "read_file",    "find_in_files", "write_file", "edit_file",  "render_page",
+        "run_command",   "run_python",   "start_process", "process_logs", "stop_process", "fetch_url",
+        "web_search",    "move_mouse",   "type_text",     "press_key",  "use_tool",   "hand_off"};
+    if (text.substr(at, 1) != "<") {
+        return {};
+    }
+    const std::string_view rest = text.substr(at + 1);
+    for (const std::string_view name : kNames) {
+        const std::string_view after = rest.substr(0, name.size()) == name ? rest.substr(name.size()) : std::string_view("?");
+        if (after.empty() || std::string_view(" \t\r\n/>").find(after.front()) != std::string_view::npos) {
+            return name;
+        }
+    }
+    return {};
+}
+
+/// Where the first tag of a tool's name starts a line, outside a fence, from
+/// `from` on.
+std::size_t tool_tag_from(std::string_view text, const std::vector<FenceLine>& fences, std::size_t from) {
+    for (std::size_t at = text.find('<', from); at != std::string_view::npos; at = text.find('<', at + 1)) {
+        if (!tool_tag(text, at).empty() && starts_a_line(text, at) && !in_a_fence(fences, 0, at)) {
+            return at;
+        }
+    }
+    return std::string_view::npos;
+}
+
+/// The call the tag at `at` is, to the end of the reply:
+/// `<write_file path="a.txt" content="Hello">`, with a slash at its end, a tag
+/// that closes it, or neither. Only one that can be taken in one way. A quote,
+/// a backslash or an entity in a value may stand for itself or for another
+/// character, and what is written would be wrong half the time.
+std::optional<ToolCall> call_in_a_tag(std::string_view text, std::size_t at) {
+    const std::string_view name   = tool_tag(text, at);
+    const std::string      closes = "</" + std::string(name) + ">";
+    std::string_view       rest   = trimmed(text.substr(at + 1 + name.size()));
+    if (rest.size() > closes.size() && rest.substr(rest.size() - closes.size()) == closes) {
+        rest = trimmed(rest.substr(0, rest.size() - closes.size()));
+    }
+    if (rest.empty() || rest.back() != '>') {
+        return std::nullopt;
+    }
+    rest.remove_suffix(1);
+    if (!rest.empty() && rest.back() == '/') {
+        rest.remove_suffix(1);
+    }
+    json arguments = json::object();
+    for (rest = trimmed(rest); !rest.empty(); rest = trimmed(rest)) {
+        const std::size_t      equals = rest.find('=');
+        const std::string_view key    = trimmed(rest.substr(0, equals));
+        const std::string_view given  = equals == std::string_view::npos ? std::string_view() : trimmed(rest.substr(equals + 1));
+        const std::size_t      end    = !given.empty() && (given.front() == '"' || given.front() == '\'')
+                                            ? given.find(given.front(), 1)
+                                            : std::string_view::npos;
+        if (end == std::string_view::npos || key.empty() || key.find_first_of(" \t\r\n\"'<>/") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view value = given.substr(1, end - 1);
+        rest                         = given.substr(end + 1);
+        if (value.find_first_of("\\&") != std::string_view::npos || (!rest.empty() && trimmed(rest.substr(0, 1)).size() == 1)
+            || !arguments.emplace(std::string(key), std::string(value)).second) {
+            return std::nullopt;
+        }
+    }
+    std::string why;
+    return call_from_native(name, arguments.dump(), why);
+}
+
 /// Whether nothing is said after the last tag in `block`.
 bool ends_with_its_tags(std::string_view block) {
     const std::string_view text = trimmed(block);
@@ -871,11 +949,18 @@ std::optional<CallInText> call_in_text(std::string_view answer) {
     // then nothing or the closing tag alone. Its coders leave it off now and
     // then, and whatever looks for the tag passes the call on as words.
     for (std::size_t at = text.find(kFunctionOpen); at < block; at = text.find(kFunctionOpen, at + 1)) {
-        const std::size_t said = text.substr(0, at).find_last_not_of(" \t");
-        if ((said == std::string_view::npos || text[said] == '\n') && !in_a_fence(fences, 0, at)) {
+        if (starts_a_line(text, at) && !in_a_fence(fences, 0, at)) {
             if (std::optional<ToolCall> call = call_in_functions(text, at)) {
                 return CallInText{std::move(*call), std::string(trimmed(text.substr(0, at)))};
             }
+        }
+    }
+
+    // And a tag of the tool's own name, which is nobody's format and what the
+    // smallest models make of theirs now and then.
+    if (const std::size_t at = tool_tag_from(text, fences, 0); at < block) {
+        if (std::optional<ToolCall> call = call_in_a_tag(text, at)) {
+            return CallInText{std::move(*call), std::string(trimmed(text.substr(0, at)))};
         }
     }
 
@@ -919,6 +1004,16 @@ std::optional<CallInText> call_in_text(std::string_view answer) {
         }
     }
     return std::nullopt;
+}
+
+bool starts_a_call(std::string_view answer) {
+    for (const std::string_view mark : {kBlockOpen, std::string_view("<|tool_call_start|>"), kFunctionOpen,
+                                        std::string_view("to=functions.")}) {
+        if (answer.find(mark) != std::string_view::npos) {
+            return true;
+        }
+    }
+    return tool_tag_from(answer, fence_lines(answer), 0) != std::string_view::npos;
 }
 
 namespace {

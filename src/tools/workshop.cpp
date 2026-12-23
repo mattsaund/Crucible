@@ -710,7 +710,8 @@ ToolResult failure(std::string message) {
 /// the disk and writes /index.html, /src/app.js or /budget/app.js for it, or
 /// makes up a place for it, /project/app.js or /home/user/app.js, every time,
 /// however often it is told. Empty when it is the project itself. `made_up`
-/// says whether the disk has no such place.
+/// says whether the disk has no such place, and no system has it there: on
+/// Windows /etc/hosts is still not a file of the project.
 std::filesystem::path below_project(const std::filesystem::path& base, const std::filesystem::path& written,
                                     bool& made_up) {
     std::vector<std::filesystem::path> parts;
@@ -726,6 +727,9 @@ std::filesystem::path below_project(const std::filesystem::path& base, const std
     std::size_t       at   = 0;
     const std::size_t home = parts.size() > 2 && is_one_of(parts[0], {"home", "Users", "mnt", "path"}) ? 2 : 0;
     made_up                = !parts.empty()
+           && !is_one_of(parts[0], {"etc", "usr", "var", "tmp", "bin", "sbin", "lib", "lib64", "opt", "dev", "proc", "sys",
+                                    "run", "srv", "root", "boot", "private", "System", "Library", "Applications",
+                                    "Volumes", "Windows"})
            && !std::filesystem::exists(home > 0 ? written.root_path() / parts[0] / parts[1] : written.root_path() / parts[0], ec);
     while (at < parts.size() && !std::filesystem::is_directory(base / parts[at], ec)) {
         if (at == 0 && home > 0) {

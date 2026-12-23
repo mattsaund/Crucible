@@ -293,12 +293,7 @@ json Engine::parse_reply(const json& params) {
         }
         // A call in the model's own format that could not be read. The bare
         // tag must never be left standing as what the expert answered.
-        bool in_its_format = false;
-        for (const std::string_view mark : {std::string_view("<tool_call>"), std::string_view("<|tool_call_start|>"),
-                                            std::string_view("<function="), std::string_view("to=functions.")}) {
-            in_its_format = in_its_format || answer.find(mark) != std::string::npos;
-        }
-        if (attempted == tools::ToolKind::None && in_its_format) {
+        if (attempted == tools::ToolKind::None && tools::starts_a_call(answer)) {
             return json{{"call", nullptr}, {"attempted", "call"}, {"inline", false}, {"search", search}};
         }
         return json{{"call", nullptr},

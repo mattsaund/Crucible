@@ -942,8 +942,11 @@ TEST(a_path_written_from_the_top_of_the_project_is_in_the_project) {
     CHECK(at("/src/no-such.js") == root / "src" / "no-such.js");
     CHECK(at("/budget/no-such.html") == root / "no-such.html");
     CHECK(at("/home/nobody-here/project/README.md") == root / "README.md");
-    // What is really on the disk outside it stays outside.
-    CHECK(!at("/etc/hosts").has_value());
+    // What is really on the disk outside it stays outside, and what is a
+    // system's is not the project's, whichever system this is.
+    for (const char* const theirs : {"/etc/hosts", "/tmp/a.txt", "/Library/a.txt", "/Volumes/usb/a.txt", "/Windows/a.txt"}) {
+        CHECK(!at(theirs).has_value());
+    }
 #if !defined(_WIN32)
     CHECK(!at("/usr").has_value());   // a folder here, and no such thing on Windows
 #endif
@@ -1051,6 +1054,50 @@ TEST(a_call_a_model_spelled_out_in_its_own_format_is_still_the_call) {
     CHECK(!call_in_text("```\n" + bare + "\n```").has_value());
     CHECK(!call_in_text("<function=read_file>\n<parameter=path>\na.js\n</parameter>").has_value());
     CHECK(!call_in_text("<function=delete_everything>\n</function>").has_value());
+}
+
+TEST(a_call_written_as_a_tag_of_the_tools_name_is_the_call_or_is_said_to_be_none) {
+    // Qwen3 0.6B on LMDeploy and on Transformers, with Qwen's own format in
+    // front of it. The tag stood as its answer, and no file was made.
+    using tools::ToolKind;
+    using tools::call_in_text;
+    using tools::starts_a_call;
+    for (const char* const close : {">", "/>", " />", "></write_file>", ">\n</write_file>\n"}) {
+        const auto found = call_in_text(std::string("Writing it.\n<write_file path=\"facts.txt\" content=\"1. The Earth's <b>oceans</b>\n2. Fish\"") + close);
+        CHECK(found.has_value());
+        if (found) {
+            CHECK(found->call.kind == ToolKind::Write);
+            CHECK_EQ(found->call.argument, std::string("facts.txt"));
+            CHECK_EQ(found->call.content, std::string("1. The Earth's <b>oceans</b>\n2. Fish"));
+            CHECK_EQ(found->prose, std::string("Writing it."));
+        }
+    }
+    const auto python = call_in_text(R"(<run_python code='print("hi")'/>)");
+    CHECK(python.has_value() && python->call.kind == ToolKind::Python && python->call.content == R"(print("hi"))");
+    CHECK(call_in_text("<list_files>").has_value());
+    CHECK(call_in_text("<read_file\n  path=\"a.js\"\n  start_line=\"3\"\n/>").value().call.argument == "a.js 3-402");
+
+    // One that may be meant in two ways, or has no end, is none, and the model
+    // is told so.
+    for (const char* const text :
+         {R"(<write_file path="a.html" content="<meta name="viewport" content="width=device-width">">)",
+          R"(<write_file path="a.py" content="s = 'a\nb'">)", R"(<write_file path="a.html" content="a &lt; b">)",
+          R"(<write_file path="a.txt" path="b.txt" content="x">)", R"(<write_file path="a.txt" content="never clo)",
+          "<write_file path=\"a.txt\" content=\"x\">\nI made the file.", "<write_file>\n<path>a.txt</path>\n</write_file>",
+          "<write_file path=a.txt>", "<write_file", "<write_file path=\"a.txt\">", "<read_file path=\"\">"}) {
+        CHECK(!call_in_text(text).has_value());
+        CHECK(starts_a_call(text));
+    }
+    // And these are words, or a page.
+    for (const char* const text : {"", "Just an answer.", "A tag like <write_file path=\"a.txt\"> is what it writes.",
+                                   "```\n<write_file path=\"a.txt\" content=\"x\">\n```", "<write_files path=\"a.txt\">",
+                                   "<git status=\"x\">", "<click>", "<note>Buy milk</note>", "a < b"}) {
+        CHECK(!call_in_text(text).has_value());
+        CHECK(!starts_a_call(text));
+    }
+    for (const char* const text : {"<tool_call>", "<|tool_call_start|>[", "x <function=", "to=functions.read_file"}) {
+        CHECK(starts_a_call(text));
+    }
 }
 
 TEST(the_second_of_two_calls_a_model_spelled_out_keeps_its_arguments_to_itself) {

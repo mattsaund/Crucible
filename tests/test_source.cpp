@@ -93,6 +93,13 @@ TEST(arguments_that_would_move_git_out_of_the_project_are_refused) {
     CHECK(tools::git::escaping_argument({"clone", "https://x/y.git", "../outside"}, dir.path()) == "../outside");
     CHECK(tools::git::escaping_argument({"clone", "https://x/y.git", "vendor/y"}, dir.path()).empty());
     CHECK(tools::git::escaping_argument({"init", "/tmp/elsewhere"}, dir.path()) == "/tmp/elsewhere");
+    // Git goes by what is written, and a place no disk has is one it makes.
+    for (const char* const made : {"/elsewhere", "/no-such-place/elsewhere", "/project/elsewhere"}) {
+        CHECK(tools::git::escaping_argument({"clone", "https://x/y.git", made}, dir.path()) == made);
+        CHECK(tools::git::escaping_argument({"init", made}, dir.path()) == made);
+        CHECK(tools::git::escaping_argument({"worktree", "add", made}, dir.path()) == made);
+    }
+    CHECK(tools::git::escaping_argument({"init", (dir.path() / "vendor").string()}, dir.path()).empty());
 }
 
 TEST(a_repository_can_be_started_committed_to_and_read_back) {
