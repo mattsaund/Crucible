@@ -53,6 +53,11 @@ public:
     /// One question: what LoadedModel::chat takes, owned, and where the
     /// answer goes. `sink` and `done` are called on the thread that decodes,
     /// `done` once, whether the answer finished, was stopped or failed.
+    ///
+    /// A reply comes on `sink.on_text` as the model writes it, for whoever
+    /// asked to sort. One that only the model's own template can read
+    /// (LoadedModel::by_its_template) comes on `sink.on_reasoning` instead,
+    /// markers and all, and its answer alone on `on_text` once it is over.
     struct Ask {
         std::vector<ChatMessage>        messages;
         ModelParams                     params;

@@ -1113,6 +1113,24 @@ class Tools(unittest.TestCase):
         ])
         self.assertIn(("thinking", "read notes.txt"), core.moods)
 
+    def test_what_it_supposes_it_will_see_is_not_kept_beside_what_it_saw(self):
+        core = run(ScriptedCore([said("Let me look.\nREAD: notes.txt\n1 | Bye.\n2 | See you.\n\nIt says bye."),
+                                 said("It says hello.")]))
+        self.assertEqual(core.reply, "Let me look.\n\nIt says hello.")
+        self.assertEqual(core.sent[1], [
+            {"role": "assistant", "content": "Let me look.\nREAD: notes.txt"},
+            {"role": "user", "content": "ran read notes.txt"},
+        ])
+        # A second call stays, to be told of. What a write or a command has
+        # under its line is its own.
+        cut = chat.up_to_the_call
+        self.assertEqual(cut("FIND: Total\napp.js:3: Total\nREAD: app.js\n1 | let a",
+                             {"kind": "find", "argument": "Total", "unrun": "READ: app.js"}),
+                         "FIND: Total\nREAD: app.js")
+        for reply, kind in (("WRITE: a.txt\n```\nhi\n```", "write"), ("RUN: cat <<X\nhi\nX", "run"),
+                            ("I will read it.", "read")):
+            self.assertEqual(cut(reply, {"kind": kind}), reply)
+
     def test_the_same_call_with_nothing_changed_is_not_run_again_and_twice_ends_the_tools(self):
         core = run(ScriptedCore([said("READ: a.txt"), said("READ: a.txt"), said("Done."), said("Never.")]))
         self.assertEqual(core.ran, [("read", "a.txt")])
@@ -1132,6 +1150,14 @@ class Tools(unittest.TestCase):
         self.assertEqual(twice.sent[3][-1], {"role": "user", "content": chat.ALREADY_DONE})
         self.assertEqual(twice.systems[3], "You are helpful." + chat.MARKDOWN)
         self.assertEqual(twice.reply, "From what I have.")
+
+        # The change it made last is told that it is in the file.
+        edit = "EDIT: a.txt\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE"
+        edited = run(saying_what_changed(ScriptedCore([said("READ: a.txt"), said(edit), said(edit), said("Fixed."),
+                                                       said("DONE")], auto_edits=True)), prompt="Fix a.txt.")
+        self.assertEqual(edited.ran.count(("edit", "a.txt")), 1)
+        self.assertEqual(edited.sent[3][-1]["content"], chat.steps.WENT_IN.format("a.txt"))
+        self.assertEqual(edited.reply, "Fixed.")
 
         # A file changed since is a different file to read.
         changed = ScriptedCore([said("READ: a.txt"), said("WRITE: a.txt\n```\nx\n```"),

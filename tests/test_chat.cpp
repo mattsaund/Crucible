@@ -656,6 +656,32 @@ TEST(a_turn_reads_a_file_and_answers_from_what_it_read) {
                                     "read notes.txt", "Programming is answering", ""}));
 }
 
+TEST(a_reply_that_writes_out_the_file_it_asked_for_is_stopped_and_given_it) {
+    // Phi 4 Mini wrote the file out after its READ, and then again, until its
+    // time ran out. A short one: what it made up is off the turn as well.
+    std::string made_up = "Let me look.\nREAD: notes.txt\n1\tThe code word is MAUVE.\n";
+    for (int line = 2; line < 400; ++line) {
+        made_up += std::to_string(line) + "\tAnd line " + std::to_string(line) + " says something else.\n";
+    }
+    Rig rig(script({reply(made_up), reply("It is PERIWINKLE.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
+    const Turn turn = rig.ask("What is the code word?");
+    CHECK_EQ(turn.reply, std::string("Let me look.\n\nIt is PERIWINKLE."));
+    CHECK(!turn.canceled);
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+
+    const std::vector<json> requests = rig.requests();
+    CHECK_EQ(requests.size(), std::size_t{2});
+    const json& second = requests.at(1)["messages"];
+    CHECK_EQ(text_of(second[2]), std::string("Let me look.\nREAD: notes.txt"));
+    CHECK(has(text_of(second[3]), "The code word is PERIWINKLE."));
+}
+
 TEST(a_file_the_prompt_names_is_read_before_the_expert_is_asked) {
     Rig rig(script({reply("It is PERIWINKLE.")}));
     if (!rig.ready()) {

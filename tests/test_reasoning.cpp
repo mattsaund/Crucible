@@ -128,6 +128,25 @@ constexpr const char* kOpens = R"({%- for message in messages -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|Assistant|><think>\n' -}}{%- endif -%})";
 
+/// Gemma 4's way of writing a turn, which is not one llama.cpp's own list of
+/// formats knows. `<say>` is this one's own, so that a script can tell a
+/// prompt written with it from any other.
+constexpr const char* kUnlisted = R"({%- for message in messages -%}
+{{- '<|turn>' + message.role + '\n' + message.content + '<turn|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|turn>model\n<say>' -}}{%- endif -%})";
+
+/// Seed OSS's, which is on that list, and whose thinking stands between
+/// markers of its own.
+constexpr const char* kSeed = R"({%- for message in messages -%}
+{{- '<seed:bos>' + message.role + '\n' -}}
+{%- if message.role == 'assistant' and message.reasoning_content -%}
+{{- '<seed:think>' + message.reasoning_content + '</seed:think>' -}}
+{%- endif -%}
+{{- message.content + '<seed:eos>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<seed:bos>assistant\n' -}}{%- endif -%})";
+
 /// A request's body for `model` at `endpoint`, as `request` and what is
 /// known of the model shape it.
 json body_for(std::string_view endpoint, std::string_view model, std::string_view effort, std::string_view thinking,
@@ -545,6 +564,93 @@ TEST(a_model_here_told_not_to_think_is_asked_through_its_own_template) {
     CHECK(told_prompt(refusing).empty());
 }
 
+TEST(a_model_is_asked_through_its_own_template_where_the_list_of_formats_will_not_do) {
+    using crucible::detail::goes_by_its_template;
+    // On llama.cpp's list, with no thinking or with the markers every filter
+    // knows: asked as they always have been.
+    CHECK(!goes_by_its_template(kPlain));
+    CHECK(!goes_by_its_template(kQwen));
+    CHECK(!goes_by_its_template(kHarmony));
+    // Not on it: Gemma 4 was asked "user: Hello", and so were Muse, Inkling
+    // and MiniMax.
+    CHECK(goes_by_its_template(kUnlisted));
+    CHECK(goes_by_its_template(kOpens));
+    // On it, with thinking that was shown as part of the answer.
+    CHECK(goes_by_its_template(kSeed));
+    // One nothing here can read is left to the last resort.
+    CHECK(!goes_by_its_template("{% for message in messages %}{{ message.content }}"));
+    CHECK(!goes_by_its_template(""));
+}
+
+MODEL_TEST(a_model_whose_format_is_not_on_the_list_is_asked_in_it) {
+    ScriptedModel script;
+    script.says          = {"Lost", "</s>", "<say>", "Found"};
+    script.marks         = {"<say>"};
+    script.chat_template = kUnlisted;
+    const Scripted scripted(script, 2);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    CHECK(scripted.model->by_its_template());
+    const std::vector<crucible::ChatMessage> messages{{"system", "Be brief."}, {"user", "Hello"}};
+    // As it is measured, and as a delegator is scored on it.
+    CHECK_EQ(scripted.model->format_chat(messages, true),
+             std::string("<|turn>system\nBe brief.<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\n<say>"));
+    std::string        said;
+    crucible::ChatSink sink;
+    sink.on_text = [&said](std::string_view text) { said += text; };
+    CHECK_EQ(scripted.model->chat(crucible::ChatRequest{messages, scripted.params, {}}, sink).error, std::string());
+    CHECK_EQ(said, std::string("Found"));
+
+    // And in a batch, whose replies its own reader sorts once they are over.
+    said.clear();
+    BatchChat                batch(*scripted.model, 2);
+    const crucible::ChatResult result = batch.chat(messages, scripted.params, sink);
+    CHECK_EQ(result.error, std::string());
+    CHECK_EQ(said, std::string("Found"));
+}
+
+MODEL_TEST(thinking_between_a_models_own_markers_is_told_from_its_answer) {
+    // Special tokens, as Seed's and Cohere's are, which a reply is written
+    // without: the thought ran straight on into the answer.
+    ScriptedModel script;
+    script.says          = {"<seed:think>", "Hm", "</seed:think>", "Paris"};
+    script.special       = {"<seed:think>", "</seed:think>"};
+    script.chat_template = kSeed;
+    const Scripted scripted(script, 2);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    const std::vector<crucible::ChatMessage> messages{{"user", "The capital of France?"}};
+    std::string        said;
+    std::string        thought;
+    crucible::ChatSink sink;
+    sink.on_text      = [&said](std::string_view text) { said += text; };
+    sink.on_reasoning = [&thought](std::string_view text) { thought += text; };
+    CHECK_EQ(scripted.model->chat(crucible::ChatRequest{messages, scripted.params, {}}, sink).error, std::string());
+    CHECK_EQ(said, std::string("Paris"));
+    CHECK_EQ(thought, std::string("Hm"));
+
+    said.clear();
+    thought.clear();
+    {
+        BatchChat batch(*scripted.model, 2);
+        CHECK_EQ(batch.chat(messages, scripted.params, sink).error, std::string());
+    }
+    CHECK_EQ(said, std::string("Paris"));
+    CHECK_EQ(thought, std::string("<seed:think>Hm</seed:think>Paris"));
+
+    // Cut off while it thinks, it has not answered.
+    said.clear();
+    crucible::ModelParams two = scripted.params;
+    two.max_tokens            = 2;
+    {
+        BatchChat batch(*scripted.model, 2);
+        CHECK(batch.chat(messages, two, sink).stats.hit_limit);
+    }
+    CHECK_EQ(said, std::string());
+}
+
 MODEL_TEST(an_effort_reaches_a_model_here_through_its_own_template) {
     const Scripted scripted(says_its_level(), 2);
     if (scripted.model == nullptr) {
@@ -613,6 +719,15 @@ MODEL_TEST(a_reply_that_begins_inside_a_thinking_block_is_still_told_from_its_th
     source.replace(source.find(ends), ends.size(),
                    "{%- if reasoning_effort is defined and reasoning_effort == 'high' -%}{{- 'Think at length.' -}}{%- endif -%}"
                    "{{- '<|Assistant|><think>' -}}");
+    // In DeepSeek's own markers, which llama.cpp's list of formats has.
+    for (const auto& [plain, own] : {std::pair<std::string, std::string>{"<|User|>", "<｜User｜>"},
+                                     {"<|Assistant|>", "<｜Assistant｜>"},
+                                     {"<|end|>", "<｜end▁of▁sentence｜>"}}) {
+        for (std::size_t at = source.find(plain); at != std::string::npos; at = source.find(plain, at + own.size())) {
+            source.replace(at, plain.size(), own);
+        }
+    }
+    CHECK(!crucible::detail::goes_by_its_template(source));
     ScriptedModel script;
     script.says          = {"Unasked", "</s>", "<think>", "Hm", "</think>", "Paris"};
     script.marks         = {"<think>", "</think>"};

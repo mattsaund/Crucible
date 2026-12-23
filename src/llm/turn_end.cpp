@@ -288,7 +288,9 @@ TurnEnd turn_end_of(const llama_model* model, const ConversationWriter& written)
     const detail::TemplateEnds own = detail::ends_of(source != nullptr ? source : "chatml",
                                                      spelled(llama_vocab_bos(vocab)), spelled(llama_vocab_eos(vocab)));
     std::vector<std::vector<std::string>> runs = own.runs;
-    runs.push_back(detail::ends_written_by(written, own.within));
+    if (written) {
+        runs.push_back(detail::ends_written_by(written, own.within));
+    }
 
     const auto tokens_of = [vocab](const std::string& text) -> std::vector<llama_token> {
         try {

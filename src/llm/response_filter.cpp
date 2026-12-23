@@ -396,6 +396,10 @@ void ResponseFilter::drain(Piece& piece, bool final_chunk) {
     buffer_.erase(0, at);
 }
 
+bool ResponseFilter::knows(std::string_view marker) {
+    return std::find(kMarkers.begin(), kMarkers.end(), marker) != kMarkers.end();
+}
+
 ResponseFilter::Piece ResponseFilter::feed(std::string_view chunk) {
     Piece piece;
     buffer_ += chunk;

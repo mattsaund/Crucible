@@ -63,6 +63,12 @@ public:
     /// model is still working, which is worth saying on screen.
     bool answering() const { return sink_ == Sink::Answer; }
 
+    /// Whether `marker`, what a model opens its thinking with, is one this
+    /// tells apart. Seed's <seed:think> and Mistral's [THINK] are not: those
+    /// models are read by their own templates' readers instead. See
+    /// LoadedModel::by_its_template.
+    static bool knows(std::string_view marker);
+
 private:
     /// Where text is currently going.
     enum class Sink {

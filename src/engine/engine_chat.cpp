@@ -750,6 +750,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         // again and again. Stopped there rather than run to the end of the
         // context: gpt-oss once wrote 7177 dots.
         bool              looped       = false;
+        // Where the answer started writing out what it had just asked to see,
+        // as if it had been given it. Stopped there, and it is given it.
+        std::size_t       made_up      = std::string::npos;
         bool              first_answer = true;
         bool              first_thought = true;
         std::string       answer;
@@ -841,6 +844,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     }
                 }
                 answer += said;
+                if (made_up == std::string::npos) {
+                    made_up = tools::makes_up_what_it_asked_for(answer, answer.size() - said.size());
+                }
                 if (!quiet) {
                     state_.append_reply(turn, said);
                     // A file written in the lines every model can be told to
@@ -887,7 +893,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         };
 
         ChatSink sink;
-        sink.cancel = [&cancel, &looped, &overthought] { return looped || overthought || cancel(); };
+        sink.cancel = [&cancel, &looped, &overthought, &made_up] {
+            return looped || overthought || made_up != std::string::npos || cancel();
+        };
         // How far through a long prompt the model is, as it reads it: a 32K
         // context on a model split over cards is many seconds before a word.
         sink.on_reading = [this, quiet](float done) {
@@ -1014,6 +1022,16 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             reasoning += last.reasoning;
             answer += last.answer;
         }
+        const bool cut_short = looped || overthought || made_up != std::string::npos;
+        if (made_up != std::string::npos) {
+            const std::size_t beyond = answer.size() - made_up;
+            answer.resize(made_up);
+            const Snapshot said = state_.snapshot();
+            if (!quiet && turn < said.turns.size() && said.turns[turn].reply.size() >= beyond) {
+                const std::string& reply = said.turns[turn].reply;
+                state_.set_reply(turn, reply.substr(0, reply.size() - beyond));
+            }
+        }
 
         if (outcome.error.empty()) {
             GenerationStats& stats = chat->stats;
@@ -1025,7 +1043,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             // Not by a round nobody sees. Stopped while its work was checked, a
             // turn has been answered all the same, and one stopped while its
             // next step was chosen is stopped again by the round after.
-            stats.canceled       = pass.canceled && !looped && !overthought && !quiet;
+            stats.canceled       = pass.canceled && !cut_short && !quiet;
             stats.hit_limit      = pass.hit_limit;
         }
         const Snapshot now = state_.snapshot();
@@ -1040,7 +1058,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     {"error", outcome.error},
                     {"discard", outcome.discard_partial},
                     {"notes", outcome.notes},
-                    {"canceled", pass.canceled && !looped && !overthought},
+                    {"canceled", pass.canceled && !cut_short},
                     {"looped", looped},
                     {"overthought", overthought},
                     {"hit_limit", pass.hit_limit},

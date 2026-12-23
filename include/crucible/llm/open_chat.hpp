@@ -167,6 +167,11 @@ std::string why_unreadable(const std::string& source);
 /// and none of the tags in `closes` after it.
 bool inside_thinking(const std::string& opening, const std::string& open, const std::vector<std::string>& closes);
 
+/// Whether a model with the chat template `source` is asked for everything
+/// through it: see LoadedModel::by_its_template. False for a template that
+/// cannot be read.
+bool goes_by_its_template(const std::string& source);
+
 /// `messages` as the chat template `source` writes them when it is told how
 /// hard to think, by an effort and by thinking switched on or off as
 /// ChatRequest has them. `opened`, when given, is the start tag of a thinking

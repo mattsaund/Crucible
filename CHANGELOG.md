@@ -61,7 +61,16 @@ out, and the terminal brought up to the app.
   with its `<<<<<<< SEARCH` markers. That is an edit now. So is one under
   git's own markers or with only the file's name over it. The line numbers an
   expert is shown stay out of what it writes back, and "EDIT: Added a note" is
-  its answer rather than a call that fails.
+  its answer rather than a call that fails. A page to draw is drawn whichever
+  way its size and its picture are named, or with neither.
+- **An edit that changes nothing is told so.** Small experts write the line they
+  mean to change into both halves of an edit. They were told that the file had
+  it already, took that for done, and said the bug was fixed. They are shown
+  what the file still says now, and Gemma 4 then put it right in five of six
+  test jobs.
+- **An expert is not left to make up what it asked to see.** A small one can
+  write out a file it has only just asked for, again and again until its time
+  is up. It is stopped at the question and given the file.
 - **A prompt is not over while a file it asked for is missing.** The expert is
   told which one, or that nothing was changed at all, before it may finish. One
   that keeps the work is reminded of the next step it named itself.
@@ -93,6 +102,17 @@ out, and the terminal brought up to the app.
 - **gpt-oss's thinking stays out of its answer.** So does what it tells itself
   on the way, like "Just trust. Provide final answer.", which stood at the top
   of the answer. An answer that comes after it has lost its way is not lost.
+- **Every model is asked in its own chat format.** With no project open, in the
+  Bench and as the delegator, a model was asked in a format from a list inside
+  llama.cpp. That list has none for Gemma 4, Muse Glimmer, Inkling 2, MiniMax,
+  ERNIE 4.5 and many other new models, so they read a bare "user: Hello" and
+  made the best of it. Their own templates write it now. In our test Gemma 4 E2B
+  got 46 of 50 grade school math problems right where it had got 10, and
+  Inkling 2 no longer goes on to write your next question. Bench results of
+  these models from before are worth running again.
+- **Thinking stays out of the answer for Seed, Command, Ministral, Kimi K3 and
+  others** that mark it in a way of their own. With no project open it was shown
+  as part of the answer, and in the Bench it was scored as one.
 - **Effort and thinking reach every model on this machine** the way its own
   chat template asks for them, in a plain chat as well as with the tools.
 - **The newest Claude models are known** by the levels of effort they take, the
@@ -111,10 +131,15 @@ out, and the terminal brought up to the app.
   so, and the next prompt works. It used to end Crucible.
 - **A model sees pictures through its own projector**, and never through one
   that belongs to another model in the same folder.
+- **"Ask again" goes to the expert you have picked.** With none picked, a prompt
+  that you sent to one expert by name goes back to that expert, and not to the
+  delegator.
 - **Picking an expert leaves the API server's embeddings model loaded.**
 - **Drop-downs, sliders and the Bench chart look like the rest of the app.** The
   drop-downs were the desktop's gray boxes, the training sliders were blue, and
   the chart's labels ran past the edge.
+- **Create says a model's size the way people do**, 135M and 1.2B, where it had
+  numbers like 0.134515008B.
 - **The log says where the time went.** Each part of the start, each load with
   how much went to which card and how fast, and anything that held the window
   for more than 80 ms. The log of the run before is kept beside it.

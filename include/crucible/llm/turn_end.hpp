@@ -85,8 +85,9 @@ using ConversationWriter = std::function<std::string(const std::vector<ChatMessa
 /// how it reads that its earlier turns ended. They are the same for most
 /// models. llama.cpp has its own version of a few dozen formats and takes the
 /// nearest, though, and TinyLlama, whose turns end with </s>, is shown a
-/// conversation whose turns end where the next one opens. See turn_end.cpp
-/// for what is left alone.
+/// conversation whose turns end where the next one opens. No `written` where
+/// the chat goes by the template itself. See turn_end.cpp for what is left
+/// alone.
 TurnEnd turn_end_of(const llama_model* model, const ConversationWriter& written);
 
 namespace detail {

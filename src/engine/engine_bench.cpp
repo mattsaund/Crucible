@@ -18,14 +18,17 @@
 #include "crucible/engine/engine.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 
 #include "crucible/util/gguf.hpp"
@@ -278,6 +281,17 @@ struct Reply {
         } else {
             answer += chunk;
         }
+        watch();
+    }
+
+    /// What comes apart from the answer: its thinking, or all of a reply that
+    /// is sorted once it is over (BatchChat::Ask).
+    void think(std::string_view chunk) {
+        reasoning += chunk;
+        watch();
+    }
+
+    void watch() {
         if (answer.size() + reasoning.size() >= watched + 512) {
             watched = answer.size() + reasoning.size();
             looped  = detail::ends_in_loop(reasoning) || detail::ends_in_loop(answer);
@@ -625,8 +639,9 @@ json Engine::serve_bench(const std::string& method, const json& params) {
             ask.messages       = std::move(messages);
             ask.params         = asked;
             ask.effort         = effort;
-            ask.sink.on_text   = [reply](std::string_view chunk) { reply->take(chunk); };
-            ask.sink.cancel    = [reply, stopped] { return reply->looped || stopped(); };
+            ask.sink.on_text      = [reply](std::string_view chunk) { reply->take(chunk); };
+            ask.sink.on_reasoning = [reply](std::string_view chunk) { reply->think(chunk); };
+            ask.sink.cancel       = [reply, stopped] { return reply->looped || stopped(); };
             // The bench model outlives its batch, which tells every question
             // it has ended before it goes.
             ask.done = [reply, stopped, model = bench.get()](ChatResult result) {

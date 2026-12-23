@@ -163,16 +163,21 @@ ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
     const reasoning::Profile profile = reasoning();
     const std::string        level   = reasoning::nearest(profile.levels, request.effort);
     const bool               off     = request.thinking == "off" || request.effort == "none";
-    if (!level.empty() || (off && profile.can_switch())) {
+    if (!level.empty() || (off && profile.can_switch()) || by_its_template()) {
         if (std::optional<ChatResult> answered = chat_as_told(request, sink)) {
             return *std::move(answered);
         }
         // Its template will not write this conversation, so nothing can be
         // switched. The effort is left where gpt-oss looks for it.
-        const std::vector<ChatMessage> messages =
-            level.empty() ? request.messages : detail::with_effort(request.messages, level);
-        return chat(ChatRequest{messages, request.params, {}, {}, request.passing}, sink);
+        if (!level.empty()) {
+            const std::vector<ChatMessage> messages = detail::with_effort(request.messages, level);
+            return chat_as_listed(ChatRequest{messages, request.params, {}, {}, request.passing}, sink);
+        }
     }
+    return chat_as_listed(request, sink);
+}
+
+ChatResult LoadedModel::chat_as_listed(const ChatRequest& request, const ChatSink& sink) {
     if (sees_images()
         && std::any_of(request.messages.begin(), request.messages.end(),
                        [](const ChatMessage& m) { return !m.images.empty(); })) {
@@ -219,13 +224,19 @@ reasoning::Profile LoadedModel::reasoning() const {
 const TurnEnd& LoadedModel::turn_end() const {
     const std::lock_guard<std::recursive_mutex> lock(use_);
     if (!turn_end_) {
-        turn_end_ = turn_end_of(model_, [this](const std::vector<ChatMessage>& messages, bool opening) {
-            return format_chat(messages, opening);
-        });
+        const char* source = llama_model_chat_template(model_, nullptr);
+        // One that is not on the list is written by its template, which is
+        // asked there anyway.
+        ConversationWriter written;
+        if (source == nullptr || detail::listed_format(source)) {
+            written = [this](const std::vector<ChatMessage>& messages, bool opening) {
+                return format_chat(messages, opening);
+            };
+        }
+        turn_end_ = turn_end_of(model_, written);
         // Its messages are told apart by their markers, so by a vocabulary
         // that has them.
-        const llama_vocab* vocab  = llama_model_get_vocab(model_);
-        const char*        source = llama_model_chat_template(model_, nullptr);
+        const llama_vocab* vocab = llama_model_get_vocab(model_);
         turn_end_->harmony = source != nullptr && detail::is_harmony(source)
                           && tokenize(vocab, "<|channel|>", /*add_special=*/false).size() == 1
                           && tokenize(vocab, "<|message|>", /*add_special=*/false).size() == 1;
@@ -273,6 +284,10 @@ std::string LoadedModel::format_chat(const std::vector<ChatMessage>& messages,
                                             static_cast<int32_t>(buffer.size()));
     }
     if (written < 0) {
+        // Not on that list, so the template itself has to write it.
+        if (std::string own = in_its_template(messages, add_assistant_prefix); !own.empty()) {
+            return own;
+        }
         // Last resort: a plain transcript. Worse quality than the real
         // template, but it still produces an answer.
         std::string plain;
@@ -290,6 +305,11 @@ std::string LoadedModel::format_chat(const std::vector<ChatMessage>& messages,
 }
 
 namespace detail {
+
+bool listed_format(const char* chat_template) {
+    const llama_chat_message one{"user", "Hello"};
+    return llama_chat_apply_template(chat_template, &one, 1, /*add_ass=*/true, nullptr, 0) >= 0;
+}
 
 bool is_harmony(std::string_view chat_template) {
     return chat_template.find("<|start|>") != std::string_view::npos

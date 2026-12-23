@@ -401,6 +401,19 @@ std::string only_a_name(const std::string& line) {
                : std::string();
 }
 
+/// Whether `line` starts with READ's number: digits and a tab.
+bool read_numbered(std::string_view line) {
+    std::size_t at = 0;
+    while (at < line.size() && line[at] == ' ') {
+        ++at;
+    }
+    const std::size_t digits = at;
+    while (at < line.size() && std::isdigit(static_cast<unsigned char>(line[at])) != 0) {
+        ++at;
+    }
+    return at > digits && at - digits <= 6 && at < line.size() && line[at] == '\t';
+}
+
 /// The next line with anything on it, from `at`. Past the end when there is none.
 std::size_t next_said(const std::vector<std::string>& lines, std::size_t at) {
     while (at < lines.size() && trim(lines[at]).empty()) {
@@ -1110,6 +1123,9 @@ std::optional<std::string> read_file(const std::filesystem::path& file) {
     return buffer.str();
 }
 
+std::vector<std::string> without_line_numbers(const std::vector<std::string>& lines);
+std::string nearest_lines(const std::vector<std::string>& lines, const std::vector<std::string>& wanted);
+
 /// EDIT
 ToolResult do_edit(const ToolCall& call, const WorkshopSettings& settings) {
     std::string error;
@@ -1125,7 +1141,19 @@ ToolResult do_edit(const ToolCall& call, const WorkshopSettings& settings) {
     const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
     const std::optional<std::string> before = read_file(*file);
     if (before && *before == *after) {
-        return already_so(relative_to_root(settings.root, *file));
+        ToolResult same = already_so(relative_to_root(settings.root, *file));
+        // Told that the file has it already, an expert that had written the
+        // line it meant to change into both halves took it for put right.
+        std::string why;
+        if (const std::vector<EditBlock> blocks = parse_edit_blocks(call.content, why); !blocks.empty()) {
+            const std::string there =
+                nearest_lines(split_lines(*before), without_line_numbers(split_lines(blocks.front().search)));
+            same.output = "Nothing was changed, because the lines this edit puts in are the ones it takes out. "
+                        + relative_to_root(settings.root, *file) + " still says:\n" + there
+                        + "If that is not what was asked for, send the edit again with the new lines as the "
+                          "replacement. If it is, go on to what is left of the request, or answer.";
+        }
+        return same;
     }
     std::error_code ec;
     std::filesystem::create_directories(file->parent_path(), ec);
@@ -1284,33 +1312,68 @@ ToolResult do_find(const ToolCall& call, const WorkshopSettings& settings) {
     return result;
 }
 
+}  // namespace
+
+Drawing read_render(std::string_view words) {
+    Drawing     drawing;
+    std::string spec = trim(std::string(words));
+
+    // The size, which ends the line: "at 1280x800", "(1280x800)", ",1280x800".
+    const std::size_t last  = spec.find_last_not_of(" ).");
+    const std::size_t start = last == std::string::npos ? last : spec.find_last_of(" ,(", last);
+    if (start != std::string::npos) {
+        const std::string size = spec.substr(start + 1, last - start);
+        const std::size_t x    = size.find_first_of("xX");
+        const auto        whole = [](const std::string& number) {
+            return !number.empty() && number.size() < 6
+                && std::all_of(number.begin(), number.end(), [](char c) { return c >= '0' && c <= '9'; });
+        };
+        if (x != std::string::npos && whole(size.substr(0, x)) && whole(size.substr(x + 1))) {
+            drawing.width  = std::clamp(std::stoi(size.substr(0, x)), 64, 7680);
+            drawing.height = std::clamp(std::stoi(size.substr(x + 1)), 64, 7680);
+            spec.erase(start);
+            spec.erase(spec.find_last_not_of(" ,(-") + 1);
+            if (spec.size() > 3 && spec.compare(spec.size() - 3, 3, " at") == 0) {
+                spec = trim(spec.substr(0, spec.size() - 3));
+            }
+        }
+    }
+    // What a command's options look like: "index.html --pdf -o page.pdf".
+    for (std::size_t at = spec.find(" --"); at != std::string::npos; at = spec.find(" --", at)) {
+        spec.erase(at, std::min(spec.find(' ', at + 1), spec.size()) - at);
+    }
+
+    for (const char* joint : {" -> ", " → ", " to ", " as ", " into ", " -o "}) {
+        if (const std::size_t at = spec.find(joint); at != std::string::npos) {
+            drawing.page = trim(spec.substr(0, at));
+            drawing.file = trim(spec.substr(at + std::string_view(joint).size()));
+            return drawing;
+        }
+    }
+    const std::string ext = format::to_lower(std::filesystem::path(spec).extension().string());
+    if (ext == ".pdf" || ext == ".png") {
+        drawing.file = spec;
+    } else if (!spec.empty()) {
+        // Beside the page, under a name nothing else has: logo.svg may well
+        // have a logo.png by it already.
+        const bool web = spec.rfind("http://", 0) == 0 || spec.rfind("https://", 0) == 0;
+        drawing.page   = spec;
+        drawing.file   = web ? "page.png" : spec + ".png";
+    }
+    return drawing;
+}
+
+namespace {
+
 /// RENDER
 ToolResult do_render(const ToolCall& call, const WorkshopSettings& settings) {
-    // RENDER: report.html to report.pdf [at 1280x800] -- also "->" and "as".
-    std::string spec = trim(call.argument);
-    int width = 1280;
-    int height = 800;
-    if (const std::size_t at = spec.rfind(" at "); at != std::string::npos) {
-        const std::string size = trim(spec.substr(at + 4));
-        const std::size_t x = size.find_first_of("xX");
-        if (x != std::string::npos) {
-            width  = std::clamp(std::atoi(size.substr(0, x).c_str()), 64, 7680);
-            height = std::clamp(std::atoi(size.substr(x + 1).c_str()), 64, 7680);
-            spec   = trim(spec.substr(0, at));
-        }
-    }
-    std::string from;
-    std::string to;
-    for (const char* joint : {" -> ", " to ", " as ", " into "}) {
-        if (const std::size_t at = spec.find(joint); at != std::string::npos) {
-            from = trim(spec.substr(0, at));
-            to   = trim(spec.substr(at + std::string_view(joint).size()));
-            break;
-        }
-    }
-    if (from.empty() || to.empty()) {
-        return failure("RENDER takes a page and where to put it: RENDER: report.html to report.pdf, "
-                       "or RENDER: index.html to screenshot.png at 1280x800");
+    // In the call's own words where it can be, and with no file that does not
+    // exist: LFM2 was shown "RENDER: report.html to report.pdf" for a line of
+    // its own that named no picture, and went and made a report.html.
+    const auto [from, to, width, height] = read_render(call.argument);
+    if (from.empty()) {
+        return failure(to.empty() ? "RENDER takes a page and the .pdf or .png to draw it into: RENDER: <page> to <file>"
+                                  : "RENDER takes the page as well as the file it is drawn into: RENDER: <page> to " + to);
     }
     const std::string ext = format::to_lower(std::filesystem::path(to).extension().string());
     if (ext != ".pdf" && ext != ".png") {
@@ -2352,6 +2415,60 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
     return std::nullopt;
 }
 
+std::size_t makes_up_what_it_asked_for(std::string_view answer, std::size_t from) {
+    constexpr std::size_t kNone = std::string_view::npos;
+    // Whether the line from `start` to `end` is one of the three, and not in a
+    // fence of its own, whose end is then what comes after it.
+    const auto asks = [&answer](std::size_t start, std::size_t end, bool fenced) {
+        std::string argument;
+        std::string shell;
+        const ToolKind kind = verb_of(answer.substr(start, end - start), argument, shell);
+        if (kind != ToolKind::Read && (!fenced || (kind != ToolKind::List && kind != ToolKind::Find))) {
+            return false;
+        }
+        bool inside = false;
+        if (fenced) {
+            for (const std::string& line : split_lines(answer.substr(0, start))) {
+                inside = inside != is_fence(line);
+            }
+        }
+        return !inside;
+    };
+    // The line the piece begins in, and each after it.
+    std::size_t start = from == 0 ? kNone : answer.rfind('\n', from - 1);
+    for (start = start == kNone ? 0 : start + 1; start < answer.size();) {
+        const std::size_t line_end = answer.find('\n', start);
+        const std::size_t said     = answer.find_first_not_of(" \t\r", start);
+        // Something on this line, and it is no fence, nor the start of one,
+        // which says nothing yet.
+        const std::string_view word = said < line_end && said != kNone ? answer.substr(said, 3) : std::string_view();
+        if (start > 0 && word.find_first_not_of('`') != kNone && word.find_first_not_of('~') != kNone) {
+            const bool  numbered = read_numbered(answer.substr(start));
+            bool        fenced   = false;
+            std::size_t end      = start - 1;
+            while (end != kNone) {
+                const std::size_t before = end == 0 ? kNone : answer.rfind('\n', end - 1);
+                const std::size_t first  = before == kNone ? 0 : before + 1;
+                const std::string above  = trim(answer.substr(first, end - first));
+                if (is_fence(above) && !fenced) {
+                    fenced = true;
+                } else if (!above.empty()) {
+                    if ((numbered || fenced) && asks(first, end, fenced)) {
+                        return end;
+                    }
+                    break;
+                }
+                end = before;
+            }
+        }
+        if (line_end == kNone) {
+            break;
+        }
+        start = line_end + 1;
+    }
+    return kNone;
+}
+
 ToolKind attempted_tool_call(std::string_view answer, std::string_view reasoning) {
     const auto scan = [](std::string_view text) {
         for (const std::string& line : split_lines(text)) {
@@ -2540,19 +2657,6 @@ std::string joined(const std::vector<std::string>& lines, bool ends) {
         }
     }
     return out;
-}
-
-/// Whether `line` starts with READ's number: digits and a tab.
-bool read_numbered(const std::string& line) {
-    std::size_t at = 0;
-    while (at < line.size() && line[at] == ' ') {
-        ++at;
-    }
-    const std::size_t digits = at;
-    while (at < line.size() && std::isdigit(static_cast<unsigned char>(line[at])) != 0) {
-        ++at;
-    }
-    return at > digits && at - digits <= 6 && at < line.size() && line[at] == '\t';
 }
 
 /// REPLACE lines with READ's numbers taken off. A model that copied them

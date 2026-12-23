@@ -18,6 +18,7 @@
 #include "crucible/config/config.hpp"
 #include "crucible/llm/chat_model.hpp"
 #include "crucible/llm/open_chat.hpp"
+#include "crucible/llm/response_filter.hpp"
 #include "crucible/llm/turn_end.hpp"
 
 // llama.cpp's token type, spelled out so this header does not drag llama.h in.
@@ -67,6 +68,11 @@ bool chunked_window(const llama_model* model);
 /// recognizes it by.
 bool is_harmony(std::string_view chat_template);
 
+/// Whether llama.cpp's own list of chat formats, a few dozen it writes with no
+/// Jinja, has the one a chat template writes. Gemma 4's is not on it, nor are
+/// Muse's, Inkling's, MiniMax's and many other new ones.
+bool listed_format(const char* chat_template);
+
 /// A conversation in the Harmony format, as gpt-oss's own template writes one
 /// for a reply: an earlier answer on the final channel, ended with <|end|>.
 /// See LoadedModel::format_chat.
@@ -109,8 +115,9 @@ public:
     ///
     /// An effort, or thinking switched off, is asked for through open_chat,
     /// since only the template itself can be told either and only its parser
-    /// knows how the reply it asks for is laid out. The thinking then comes
-    /// on `on_reasoning`, already apart from the answer.
+    /// knows how the reply it asks for is laid out. So is anything of a model
+    /// that goes by_its_template. The thinking then comes on `on_reasoning`,
+    /// already apart from the answer.
     ChatResult chat(const ChatRequest& request, const ChatSink& sink) override;
 
     /// Measured through this model's tokenizer and its chat template, which is
@@ -145,10 +152,24 @@ public:
     /// on_card in llm/decode.hpp.
     std::string failed() const;
 
-    /// Render `messages` through the model's own chat template, falling back to
-    /// ChatML for GGUFs that ship without one.
+    /// `messages` in the model's own chat format, or ChatML for GGUFs that
+    /// ship without a template. Written by llama.cpp's list of formats where
+    /// that has this one (detail::listed_format), and by the template itself
+    /// where it does not, with a reply opened so that the next word is the
+    /// answer's and not the start of a thought.
     std::string format_chat(const std::vector<ChatMessage>& messages,
                             bool add_assistant_prefix) const;
+
+    /// Whether everything asked of this model is asked through its own chat
+    /// template and read back by the template's own reader, as a chat with
+    /// tools is and the API server's. Any model could be. Most are asked for
+    /// a reply that is only words the way llama.cpp's list of formats writes
+    /// it, and a ResponseFilter tells their thinking from their answer, as
+    /// they always were. These are the ones that way does not serve: a format
+    /// that is not on the list, which was asked as "user: Hello", and
+    /// thinking between markers no filter knows, which was shown as part of
+    /// the answer.
+    bool by_its_template() const;
 
     /// Generate from `prompt`, streaming complete UTF-8 chunks to `on_token`.
     /// The prompt is text and no turn of anybody's, so what ends the reply is
@@ -258,11 +279,32 @@ private:
     /// said then, and the chat's own way of asking is left.
     std::optional<ChatResult> chat_as_told(const ChatRequest& request, const ChatSink& sink);
 
-    /// The prompt for `messages` at `effort`, for BatchChat, which reads many
-    /// replies at once and so none of them through open_chat. `opened` is the
-    /// start tag of a thinking block the prompt leaves the reply inside of,
-    /// and empty when there is none.
-    std::string chat_prompt(const std::vector<ChatMessage>& messages, const std::string& effort, std::string& opened);
+    /// That way: the conversation as format_chat writes it, with nothing said
+    /// of an effort, and the reply handed on as it comes for a ResponseFilter
+    /// to sort.
+    ChatResult chat_as_listed(const ChatRequest& request, const ChatSink& sink);
+
+    /// A question as BatchChat puts it, which reads many replies at once and
+    /// so none of them through open_chat.
+    struct Question {
+        std::string prompt;
+
+        /// The start tag of a thinking block the prompt leaves the reply
+        /// inside of, and empty when there is none.
+        std::string opened;
+
+        /// Of a model that goes by_its_template: its reader, given the whole
+        /// of the reply, and the special tokens that reader goes by, written
+        /// out in the reply where any other model's are left out. The rest
+        /// have none, and what they write is for whoever asked to sort.
+        std::function<ResponseFilter::Piece(const std::string& reply)> read;
+        std::vector<llama_token>                                       shown;
+    };
+    Question question(const std::vector<ChatMessage>& messages, const std::string& effort);
+
+    /// `messages` as this model's own template writes them with no thinking
+    /// asked for, a reply opened at the end or not. Empty when it cannot.
+    std::string in_its_template(const std::vector<ChatMessage>& messages, bool opening) const;
 
     /// chat_with_pictures' first half, which open_chat shares: the pictures'
     /// bytes, `blobs`, decoded and read through the projector into a context
@@ -352,7 +394,7 @@ private:
 
     /// The model's chat templates, Jinja, parsed once and kept: see
     /// open_chat. Null, with why, when the model's will not parse.
-    const common_chat_templates* chat_templates(std::string& error);
+    const common_chat_templates* chat_templates(std::string& error) const;
 
     /// Reuse whatever of `tokens` the context already holds, and return how
     /// many tokens that turned out to be. Leaves the cache holding exactly that
@@ -454,9 +496,19 @@ private:
     /// is asked: the template's Jinja and the parser worked out from it. A
     /// shared_ptr for the deleter it carries, which only open_chat.cpp,
     /// where the type is whole, can name.
-    std::shared_ptr<common_chat_templates> templates_;
-    std::string                            templates_error_;
-    bool                                   templates_tried_ = false;
+    mutable std::shared_ptr<common_chat_templates> templates_;
+    mutable std::string                            templates_error_;
+    mutable bool                                   templates_tried_ = false;
+
+    /// The same read from the template's text alone, which only writes: what
+    /// in_its_template goes by. A model's own hand every special token of its
+    /// vocabulary round with each conversation they write, a third of a
+    /// second of it for a vocabulary with 150,000 of them.
+    mutable std::shared_ptr<common_chat_templates> writer_;
+    mutable bool                                   writer_tried_ = false;
+
+    /// What by_its_template() found, once it has been asked. Under use_.
+    mutable std::optional<bool> by_its_template_;
 
     /// What reasoning() found, once it has been asked. Under use_.
     mutable std::optional<reasoning::Profile> reasoning_;

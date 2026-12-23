@@ -106,12 +106,15 @@ TEST(a_file_written_as_it_already_is_was_not_changed) {
     CHECK_EQ(result.summary, std::string("a.txt  unchanged"));
     CHECK(result.output.find("nothing was changed") != std::string::npos);
 
-    // Nor by an edit that puts back what it takes out.
+    // Nor by an edit that puts back what it takes out, which is told so with
+    // what the file still says. "It has that already" was read as put right.
     call.kind    = tools::ToolKind::Edit;
     call.content = "<<<<<<< SEARCH\ntwo\n=======\ntwo\n>>>>>>> REPLACE\n";
     result = tools::run_tool(call, settings, {}, {});
     CHECK(result.ok);
     CHECK(result.changed.empty());
+    CHECK_EQ(result.summary, std::string("a.txt  unchanged"));
+    CHECK(result.output.find("a.txt still says:\n2\ttwo\nIf that is not what was asked for") != std::string::npos);
     CHECK(std::filesystem::last_write_time(dir.path() / "a.txt") == written);
 
     // One letter off is a change, and so is a file that was not there.
@@ -219,6 +222,79 @@ TEST(line_numbers_read_shows_do_not_go_into_the_file) {
     for (const char* name : {"README.md", "data.tsv"}) {
         CHECK_EQ(meant(name, "1\tpear\n2\tplum\n"), std::string("1\tpear\n2\tplum\n"));
     }
+}
+
+TEST(a_render_is_read_the_way_small_models_write_one) {
+    const auto reads = [](std::string_view words, std::string_view page, std::string_view file, int width = 1280,
+                          int height = 800) {
+        const tools::Drawing drawing = tools::read_render(words);
+        CHECK_EQ(drawing.page, std::string(page));
+        CHECK_EQ(drawing.file, std::string(file));
+        CHECK_EQ(drawing.width, width);
+        CHECK_EQ(drawing.height, height);
+    };
+    reads("index.html to page.png", "index.html", "page.png");
+    reads("index.html to page.png at 640x480", "index.html", "page.png", 640, 480);
+    reads("docs/a b.html -> out/a b.pdf", "docs/a b.html", "out/a b.pdf");
+    // All of these are lines LFM2 and Granite wrote.
+    reads("index.html \xE2\x86\x92 budget.pdf", "index.html", "budget.pdf");
+    reads("preview.html to preview.html.png (1280x720)", "preview.html", "preview.html.png", 1280, 720);
+    reads("index.html --pdf -o net_total.pdf", "index.html", "net_total.pdf");
+    reads("index.html -- 1024x768", "index.html", "index.html.png", 1024, 768);
+    reads("p1,1024x768", "p1", "p1.png", 1024, 768);
+    reads("poem.html 1280x800", "poem.html", "poem.html.png");
+    reads("src/index.html", "src/index.html", "src/index.html.png");
+    reads("https://example.com/a", "https://example.com/a", "page.png");
+    // Only the file, so which page is still to be said.
+    reads("report.pdf", "", "report.pdf");
+    reads("", "", "");
+    const TempDir           dir;
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    tools::ToolCall call;
+    call.kind     = tools::ToolKind::Render;
+    call.argument = "report.pdf";
+    const tools::ToolResult told = tools::run_tool(call, settings, {}, {});
+    CHECK(!told.ok);
+    CHECK(told.summary.find("<page> to report.pdf") != std::string::npos);
+    call.argument = "summary.html";
+    CHECK_EQ(tools::run_tool(call, settings, {}, {}).summary, std::string("summary.html is not a file in the project"));
+}
+
+TEST(what_a_reply_writes_out_after_asking_for_it_is_made_up) {
+    // Where the reply ends: at the call, whatever is between the two.
+    const auto call = [](std::string_view answer) {
+        const std::size_t at = tools::makes_up_what_it_asked_for(answer);
+        return at == std::string_view::npos ? std::string("no") : std::string(answer.substr(0, at));
+    };
+    // With READ's own numbers, as it was shown a file before.
+    CHECK_EQ(call("READ: app.js\n1\t"), std::string("READ: app.js"));
+    CHECK_EQ(call("Let me look.\nREAD: app.js 20-40\n\n20\tfunction"), std::string("Let me look.\nREAD: app.js 20-40"));
+    // In a fence, which is how Phi 4 Mini follows every call it makes.
+    CHECK_EQ(call("READ: app.js\n```\nlet gross = 1000;\n```"), std::string("READ: app.js"));
+    CHECK_EQ(call("READ: app.js\n```js\n   1\tconst a = 1;"), std::string("READ: app.js"));
+    CHECK_EQ(call("FIND: Total in app.js\n\n```\ngross: 7650\n"), std::string("FIND: Total in app.js"));
+    CHECK_EQ(call("LIST: .\n```\napp.js"), std::string("LIST: ."));
+    CHECK_EQ(call("READ: notes.md\n```\n`net` is"), std::string("READ: notes.md"));
+    // Not before there is any of it, nor past the line after the call.
+    for (const char* not_yet : {"READ: app.js", "READ: app.js\n", "READ: app.js\n1", "READ: app.js\n```", "READ: app.js\n```js\n",
+                                "READ: app.js\nIt has:\n1\tpear", "READ: app.js\n\nThen the fix:\n```js\nlet a;"}) {
+        CHECK_EQ(call(not_yet), std::string("no"));
+    }
+    // A call in a fence of its own, whose end is what follows it.
+    CHECK_EQ(call("```\nREAD: app.js\n```\nThat shows where it is."), std::string("no"));
+    CHECK_EQ(call("```\nREAD: app.js\nREAD: b.js\n```"), std::string("no"));
+    // A listing that is the answer, a file's own contents, a command's lines.
+    for (const char* other : {"1\tpear", "The rows are:\n1\tpear", "WRITE: rows.tsv\n```\n1\tpear", "WRITE: a.js\n```\nlet a;",
+                              "PYTHON:\n```python\nprint(1)", "RUN: node a.js\n```\n3\n```"}) {
+        CHECK_EQ(call(other), std::string("no"));
+    }
+    // The whole of it in one piece, and only what a piece added.
+    const std::string whole = "READ: app.js\n1\tconst a = 1;\n2\tconst b = 2;\n";
+    CHECK_EQ(call(whole), std::string("READ: app.js"));
+    CHECK(tools::makes_up_what_it_asked_for(whole, whole.size() - 4) == std::string_view::npos);
+    CHECK(tools::makes_up_what_it_asked_for(whole, std::string_view("READ: app.js\n1").size()) != std::string_view::npos);
 }
 
 TEST(a_sentence_after_a_verb_with_nothing_to_act_on_is_an_answer) {

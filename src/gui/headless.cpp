@@ -420,7 +420,9 @@ int App::run() {
     try {
         persist_at_close();
     } catch (const std::exception& e) {
+        // Nobody is left to tell, so the log is told as well.
         std::fprintf(stderr, "saving failed: %s\n", e.what());
+        log::note(std::string("saving at the end failed: ") + e.what());
     }
     engine_->stop();
     // No shell outlives the program it was opened in.

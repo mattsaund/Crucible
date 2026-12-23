@@ -94,6 +94,11 @@ def nudge_for(parsed):
 REPEAT_NUDGE = ("You already did exactly that, and its result is above: nothing has changed "
                 "since. Use it, and take a different step. Another repeat ends this {}.")
 
+# The same of the change it made last. Told only that nothing had changed since,
+# Gemma 4 sent its edit a third time, and then answered that the bug was still there.
+WENT_IN = ("That change is in {} already: you made it just now, and it was written. Do not send it "
+           "again. If more of the request is left, do that now. If not, answer, and say what you changed.")
+
 # Commands that only look. A RUN made of nothing else changes nothing, so what
 # was seen before it still stands; after any other command, it is seen afresh.
 LOOKING = frozenset(("cat", "nl", "head", "tail", "sed", "grep", "egrep", "fgrep", "rg", "ag",
@@ -324,6 +329,7 @@ class Repeats:
         self.root = root
         self.made = {}
         self.strikes = 0
+        self.went_in = (None, "")   # the last call that changed a file, and the file
 
     def clear(self):
         """A new piece of work, with a window of its own: nothing in it is seen yet."""
@@ -341,14 +347,20 @@ class Repeats:
         self.strikes += 1
         return True
 
+    def nudge(self, call):
+        """What `call` is told when it was made already."""
+        made, changed = self.went_in
+        return WENT_IN.format(changed) if made == signature(call, self.root) else REPEAT_NUDGE.format("request")
+
     def ran(self, call, result, at):
         """`call` was run, and its result is exchange `at`."""
+        key = signature(call, self.root)
         if result.get("changed"):
             self.made = {}
             self.strikes = 0
+            self.went_in = (key, result["changed"][0])
         elif not only_looks(call) and not not_installed(call, result):
             self.made = {}
-        key = signature(call, self.root)
         if key is not None:
             self.made[key] = at
 

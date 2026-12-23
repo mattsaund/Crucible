@@ -340,6 +340,26 @@ HTML_BREAKS = re.compile(r"(?:\s*<br\s*/?>)+\s*", re.IGNORECASE)
 NAMED_BLOCKS = re.compile(r"^[^\n]*\n(?:[ \t]*\n|[ \t]*```[^\n]*\n)*[ \t]*<{5,9} ?\w", re.M)
 
 
+def up_to_the_call(answer, call):
+    """A reply that asks to see something, without what it says after asking.
+
+    That is what the expert supposes it will see. A small one writes it out, a
+    file it has not been given or a search's matches, and left in the
+    conversation it is read there again, before the real one and looking the
+    same. The core stops the shapes it knows as they are written. A second call
+    stays, since what comes back says that it was not run.
+    """
+    verb = call.get("kind", "").upper()
+    if verb not in ("READ", "LIST", "FIND"):
+        return answer
+    lines = answer.split("\n")
+    for at, line in enumerate(lines):
+        if re.match(r"\s*%s\b" % verb, line):
+            unrun = call.get("unrun") or ""
+            return "\n".join(lines[:at + 1] + ([unrun] if unrun else []))
+    return answer
+
+
 def prose_before_tool_call(answer, kind):
     """What the expert said before it reached for a tool.
 
@@ -1126,7 +1146,7 @@ class Turn:
                 return
             answer = said.get("answer", "")
             reasoning = said.get("reasoning", "")
-            trace(kind="round", expert=self.expert, answer=answer, reasoning=len(reasoning),
+            trace(kind="round", expert=self.expert, answer=answer, calls=said.get("calls"), reasoning=len(reasoning),
                   tokens=said.get("output_tokens"), hit_limit=said.get("hit_limit"),
                   looped=said.get("looped"), overthought=said.get("overthought"), rushed=rushing,
                   error=said.get("error"), prompt=said.get("prompt_tokens"), reused=said.get("prompt_reused"),
@@ -1233,6 +1253,8 @@ class Turn:
             self.before_call = parsed.get("prose")
             call = (parsed.get("call") or {}) if workshop else {}
             kind = call.get("kind", "")
+            if not raw:
+                answer = up_to_the_call(answer, call)
 
             if kind == "handoff" and NOTHING_LEFT.match(call.get("argument") or ""):
                 # Handing on "it is all done" is finishing.
@@ -1410,7 +1432,7 @@ class Turn:
                     self.answered(log, raw, ALREADY_DONE)
                     final = True
                 else:
-                    self.answered(log, raw, steps.REPEAT_NUDGE.format("request"))
+                    self.answered(log, raw, repeats.nudge(call))
                 continue
 
             # --- a file it has not looked at ---------------------------------------

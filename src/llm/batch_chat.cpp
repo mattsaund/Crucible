@@ -38,12 +38,12 @@ std::vector<llama_token> tokenize(const llama_vocab* vocab, const std::string& t
     return tokens;
 }
 
-std::string piece_for(const llama_vocab* vocab, llama_token token) {
+std::string piece_for(const llama_vocab* vocab, llama_token token, bool special) {
     std::string piece(64, '\0');
-    int written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
+    int written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, special);
     if (written < 0) {
         piece.resize(static_cast<std::size_t>(-written));
-        written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
+        written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, special);
     }
     piece.resize(written > 0 ? static_cast<std::size_t>(written) : 0);
     return piece;
@@ -104,8 +104,28 @@ struct BatchChat::Slot {
     ReplyText      text;
     llama_sampler* chain = nullptr;
 
+    /// Of a reply its own template's reader sorts, that reader, the tokens it
+    /// goes by, and the reply as far as it has come. See Ask::sink.
+    std::function<ResponseFilter::Piece(const std::string& reply)> read_back;
+    std::vector<llama_token>                                       shown;
+    std::string                                                    whole;
+
     Clock::time_point began;
     Clock::time_point wrote;
+
+    /// `more`, the next of its reply, handed to whoever asked.
+    void say(const std::string& more) {
+        const TokenCallback& to = read_back ? ask.sink.on_reasoning : ask.sink.on_text;
+        if (more.empty()) {
+            return;
+        }
+        if (read_back) {
+            whole += more;
+        }
+        if (to) {
+            to(more);
+        }
+    }
 };
 
 BatchChat::BatchChat(LoadedModel& model, int slots)
@@ -223,11 +243,12 @@ void BatchChat::run() {
         slot.ask    = std::move(ask);
         slot.result = ChatResult{};
         slot.began  = Clock::now();
-        std::string opened;
-        slot.prompt = tokenize(vocab, model_.chat_prompt(slot.ask.messages, slot.ask.effort, opened));
-        if (!opened.empty() && slot.ask.sink.on_text) {
-            slot.ask.sink.on_text(opened);
-        }
+        LoadedModel::Question question = model_.question(slot.ask.messages, slot.ask.effort);
+        slot.prompt    = tokenize(vocab, question.prompt);
+        slot.read_back = std::move(question.read);
+        slot.shown     = std::move(question.shown);
+        slot.whole.clear();
+        slot.say(question.opened);
         if (slot.prompt.size() >= room) {
             // The tail, as LoadedModel::generate keeps it: the end of a
             // conversation matters more than its start.
@@ -420,9 +441,8 @@ bool BatchChat::pass(Batch& batch, std::size_t room) {
             finish(slot);
             continue;
         }
-        if (const std::string ready = slot.text.feed(piece_for(vocab, token)); !ready.empty() && slot.ask.sink.on_text) {
-            slot.ask.sink.on_text(ready);
-        }
+        const bool shown = std::find(slot.shown.begin(), slot.shown.end(), token) != slot.shown.end();
+        slot.say(slot.text.feed(piece_for(vocab, token, shown)));
         ++slot.produced;
         ++slot.result.stats.output_tokens;
         if (slot.text.over()) {
@@ -447,8 +467,11 @@ bool BatchChat::pass(Batch& batch, std::size_t room) {
 
 void BatchChat::finish(Slot& slot) {
     // Whatever is left, even half a character: nothing more is coming.
-    if (const std::string left = slot.text.flush(); !left.empty() && slot.ask.sink.on_text) {
-        slot.ask.sink.on_text(left);
+    slot.say(slot.text.flush());
+    if (!slot.whole.empty()) {
+        if (const std::string answer = slot.read_back(slot.whole).answer; !answer.empty() && slot.ask.sink.on_text) {
+            slot.ask.sink.on_text(answer);
+        }
     }
     if (slot.writing) {
         slot.result.stats.output_ms = ms_since(slot.wrote);
