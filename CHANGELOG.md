@@ -19,6 +19,9 @@ brought up to the app.
   its lane needs.
 - **The expert in the box loads while you type.** Its first word came 0.2
   seconds after Enter in our test, with a model that fits one card.
+- **The first prompt is routed as fast as the next.** The delegator reads who
+  the experts are when it has loaded, rather than when a prompt is waiting. On
+  a processor that wait was 2.9 seconds, and is 0.3 to 0.6 now.
 - **Crucible starts in about half a second.** Asking every card what it has free
   held the first window for two seconds. The window is drawn first now, and the
   cards answer behind it. Looking for a missing part to download happens behind
@@ -67,6 +70,7 @@ brought up to the app.
   with it.
 - **Qwen 3.8, LFM2 and other models that cannot go back in what they have read
   keep their place.** After every step they read the whole conversation again.
+  Llama 4 did so as well, past its first 8,192 tokens.
 - **A reply ends where its model ends it.** A fine-tune with one family's chat
   template over another's vocabulary writes its end of turn out in letters.
   Nothing stopped there, and it went on to ask itself the next question.

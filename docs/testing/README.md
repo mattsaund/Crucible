@@ -32,7 +32,9 @@ copy of somebody else's) and leaves Crucible's own timings in crucible.log:
 each load's planning, weights, context and projector. `--cold` drops the file
 from the page cache first, on Linux. crucible-soak is Linux only and prints a
 line per turn with the memory, threads and files the process holds after it,
-so a leak is a column that climbs and a hang a turn that never ends.
+so a leak is a column that climbs and a hang a turn that never ends. When
+`heap_mib` climbs and `in_use_mib` does not, nothing is leaked: the memory was
+freed, and the C library keeps it.
 
 The window writes its own times to `crucible.log` too. It says how long each
 part of the start took, how each model loaded (how much went to which card, and
