@@ -1367,7 +1367,7 @@ class Turn:
                     since_switch = 0
                     cycles.clear()
                     stuck.handed_over()
-                elif work and os.environ.get("CRUCIBLE_TRY_NEXT"):
+                elif work:
                     log[-1]["content"] += NEXT_UP.format(steps.line(work, 200))
 
         # --- the end of the turn ------------------------------------------------

@@ -1170,6 +1170,7 @@ class Loop(unittest.TestCase):
             chat.TAKES_OVER.format("Programming", "document what the files do")))
         self.assertNotIn("HANDOFF", core.reply)
         self.assertEqual(core.reply, "Documented.")
+        self.assertNotIn("You said the next step", core.sent[-1][-1]["content"])
 
     def test_the_checkpoint_keeps_the_expert_the_delegator_keeps(self):
         decisions = [chat.routing.Decision("programming", 0.9, chat.routing.MODEL)] * 2
@@ -1187,6 +1188,8 @@ class Loop(unittest.TestCase):
         self.assertEqual(core.routes, ["programming"])
         self.assertEqual(core.loads, 1)
         self.assertEqual(core.reply, "Read them all.")
+        # And is told what it had said the next step was.
+        self.assertTrue(core.sent[-1][-1]["content"].endswith(chat.NEXT_UP.format("keep reading")))
 
     def routed(self, decisions, rounds, **extra):
         """A turn with the delegator's decisions scripted, and writes that
@@ -1242,6 +1245,7 @@ class Loop(unittest.TestCase):
                            [said("WRITE: a.py\n```\nx\n```"), said("HANDOFF: DONE."), said("Made it.")])
         self.assertEqual(core.routes, ["programming"])
         self.assertEqual(core.reply, "Made it.")
+        self.assertNotIn("You said the next step", core.sent[-1][-1]["content"])
 
     def test_a_step_that_says_there_is_none_is_read_as_that(self):
         for step in ("DONE", "Done.", "All done", "Task completed: a and b", "Nothing left", "No further steps",

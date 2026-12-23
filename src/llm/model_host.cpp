@@ -1765,13 +1765,20 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     t_errors.clear();
     llama_model* model = llama_model_load_from_file(params.path.c_str(), model_params);
     prefetch.reset();
-    const std::string sent = own ? own->said() : std::string();
+    std::string sent = own ? own->said() : std::string();
     if (model == nullptr && own && own->used()) {
-        if (!own->error().empty()) {
-            error = own->error();
-            return nullptr;
-        }
         bridge.canceled = bridge.canceled || (cancel && cancel());
+        if (!bridge.canceled && !own->error().empty()) {
+            // What went wrong here need not go wrong in llama.cpp's own way of
+            // it, and when it does that is what is said.
+            note(std::filesystem::path(params.path).filename().string() + ": " + own->error()
+                 + ", so llama.cpp loads it its own way");
+            own.reset();
+            sent.clear();
+            model_params.load_mode = llama_model_default_params().load_mode;
+            t_errors.clear();
+            model = llama_model_load_from_file(params.path.c_str(), model_params);
+        }
     }
     own.reset();
     if (model == nullptr) {

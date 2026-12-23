@@ -15,6 +15,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <system_error>
 #include <thread>
 
 #include "crucible/runtime/devices.hpp"
@@ -476,14 +477,22 @@ bool Loader::load(const std::vector<Weight>& weights) {
         changed.notify_all();
     };
 
-    std::vector<std::thread> readers;
     for (const auto& lane : lanes) {
         lane->reading.store(lane->readers);
         running += lane->readers;
     }
+    std::vector<std::thread> readers;
+    readers.reserve(static_cast<std::size_t>(running));
     for (const auto& lane : lanes) {
         for (int n = 0; n < lane->readers; ++n) {
-            readers.emplace_back([&read, &lane] { read(*lane); });
+            try {
+                readers.emplace_back([&read, &lane] { read(*lane); });
+            } catch (const std::system_error& e) {
+                // No thread to be had. The ones there are stop.
+                fail(e.what());
+                const std::lock_guard<std::mutex> lock(mutex);
+                --running;
+            }
         }
     }
 
