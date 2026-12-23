@@ -9,8 +9,8 @@ now installs it and keeps your config, models and history.
 ## Unreleased
 
 Models that load in half the time, a window that starts at once and does not
-freeze, experts that no longer go round in circles, and the terminal brought up
-to the app.
+freeze, experts that no longer go round in circles, a new llama.cpp as it comes
+out, and the terminal brought up to the app.
 
 - **A model split over several cards loads to all of them at once.** They were
   filled one after another. gpt-oss 20B over two cards comes off a cold disk in
@@ -81,12 +81,36 @@ to the app.
 - **A reply ends where its model ends it.** A fine-tune with one family's chat
   template over another's vocabulary writes its end of turn out in letters.
   Nothing stopped there, and it went on to ask itself the next question.
-- **gpt-oss's thinking stays out of its answer** when it loses its way in the
-  format it writes in, and an answer that comes after is not lost.
+- **A finished job ends with its answer.** An expert looks its work over once
+  before a prompt ends, and that look could take the answer off the screen and
+  leave "(stopped without answering)" in its place. gpt-oss did so in one of four
+  test jobs. The answer stays where it is now, also when you stop that look or
+  something goes wrong in it.
+- **gpt-oss no longer gets lost in a call.** One slip in the first words of one
+  left it nothing to write but junk, for minutes, until it was stopped. It is
+  held to the format it writes from the first word on, and cannot write a call
+  that breaks off.
+- **gpt-oss's thinking stays out of its answer.** So does what it tells itself
+  on the way, like "Just trust. Provide final answer.", which stood at the top
+  of the answer. An answer that comes after it has lost its way is not lost.
 - **Effort and thinking reach every model on this machine** the way its own
   chat template asks for them, in a plain chat as well as with the tools.
+- **The newest Claude models are known** by the levels of effort they take, the
+  one they use when none is chosen, whether they can stop thinking, and how
+  much they can read.
 - **A model that will not load says why**, however llama.cpp puts it, and the
   next expert takes the prompt. It used to leave its seat loading for good.
+- **What fits a card is asked of llama.cpp.** Where a model's file leaves open
+  how much room it needs, llama.cpp plans the load without loading anything,
+  which takes about 20 ms. Crucible used to guess, and could fill a card to the
+  brim.
+- **Every model takes less of its card.** Room was kept for output nobody asks
+  for, and for cards the model was not on. gpt-oss 20B takes 325 MB less at 8K
+  and 830 MB less at 128K, and the small ones 80 to 500 MB less.
+- **A card that runs out in the middle of an answer ends that answer**, says
+  so, and the next prompt works. It used to end Crucible.
+- **A model sees pictures through its own projector**, and never through one
+  that belongs to another model in the same folder.
 - **Picking an expert leaves the API server's embeddings model loaded.**
 - **Drop-downs, sliders and the Bench chart look like the rest of the app.** The
   drop-downs were the desktop's gray boxes, the training sliders were blue, and
@@ -94,6 +118,25 @@ to the app.
 - **The log says where the time went.** Each part of the start, each load with
   how much went to which card and how fast, and anything that held the window
   for more than 80 ms. The log of the run before is kept beside it.
+- **A new llama.cpp comes to you as it comes out.** Its newest stable release
+  is built for the latest Crucible every night, held to Crucible's own tests on
+  Linux, macOS and Windows, and offered in Settings, Runtimes. Auto-update
+  fetches it.
+- **A new runtime is on trial until a model has answered on it.** If it takes
+  Crucible down, the next start goes back to the one before and says so. Ones
+  no longer used are deleted.
+- **`cruciblecli` does what the app does.** Every page of Settings, Create with
+  its recipes, Bench with its board and charts, files, git and a preview.
+  `/shelf` lists what the experts made in a chat, to read there or to download.
+- **The terminal says who has your prompt and what they are doing**, above the
+  reply and from the moment it is sent. A command shows its last lines while it
+  runs. The turn says when it was interrupted.
+- **`/expert` loads the one you pick right away**, and it goes on loading while
+  you type. `/effort` offers the levels its model takes.
+- **The terminal reads well on any background**, and on a slow line. A reply is
+  sent as what it adds, where every new word used to send all of it again.
+- **The terminal's download carries the license notices** of what it is built
+  from.
 
 ## 1.7.1 (2026-11-29)
 

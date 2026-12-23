@@ -10,6 +10,14 @@ the commands, and all of them must pass. CI runs them on Linux, macOS and
 Windows for every push. A failed C++ test shows on the commit as an annotation
 (case, file, line).
 
+Some tests need a model to answer them, and are skipped without one. Any small
+chat model will do, on a machine with a runtime in place, and `--models` runs
+just those:
+
+```sh
+CRUCIBLE_TEST_MODEL=/path/to/LFM2.5-350M-Q4_K_M.gguf build/bin/crucible_tests --models
+```
+
 Optional, with a vision model and its `mmproj` file in the same folder:
 
 ```sh
@@ -24,6 +32,7 @@ Four tools build beside the app, for timing it without a window:
 build/bin/crucible-loadbench load delegator --cold         # one model in: where it went, how long
 build/bin/crucible-loadbench chat "a question" "@seat more" # prompts through the whole engine
 build/bin/crucible-smoke --bench model.gguf quick          # a Bench run, timed
+build/bin/crucible-smoke --speed model.gguf                # its load, how fast it reads and writes
 build/bin/crucible-soak --model a.gguf --minutes 30        # many turns, and what each leaves held
 ```
 
@@ -42,6 +51,13 @@ how fast), and what held the window up: anything on its thread for more than
 80 ms is a line that starts with `slow:`. `CRUCIBLE_SLOW_MS=16` sets another
 limit. `CRUCIBLE_PLAIN_LOADS=1` loads models the way llama.cpp does by itself,
 to compare the two.
+
+`crucible-smoke --weigh model.gguf 8192 65536` loads nothing. It says what the
+model would take of the cards at each context by llama.cpp's own dry run, and
+what the file's header makes of it, which is asked first and has to be right
+wherever it is sure. A line that ends in `WRONG` is one where it is not. Run it
+over a folder of models after a change to `model_shape.cpp` or
+`model_host.cpp`, and for a new llama.cpp.
 
 Time a model on the cards it would really use, and the before and after in
 the same conditions: the same card, the same temperature, nothing else on
@@ -168,9 +184,13 @@ on a data folder the way the last release left it:
 
 ```sh
 build/bin/crucible-smoke - model.gguf "a question"
+build/bin/crucible-smoke --tasks config.json tasks.json    # prompts in projects of their own, one after another
 ```
 
-Exits non-zero when the turn failed.
+Exits non-zero when the turn failed. `tasks.json` is a list of objects with an
+`id`, the `project` folder, the `prompt` and how many `minutes` it may take, and
+each is answered with a line of JSON. Read the replies as well as the files: a
+job can leave the right files and end without a word.
 
 ## Releasing
 

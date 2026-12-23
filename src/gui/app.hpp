@@ -97,7 +97,7 @@ private:
 
     std::string open_session(const std::string& id) override;
     std::string delete_session(const std::string& id, const std::filesystem::path& root) override;
-    bool        retry_turn(std::size_t index) override;
+    bool        retry_turn(std::size_t index, std::optional<ExpertId> expert) override;
     bool        delete_turn(std::size_t index) override;
 
     std::string test_begin(const std::string& recipe_id) override;

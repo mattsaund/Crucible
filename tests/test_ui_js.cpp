@@ -2166,6 +2166,14 @@ TEST(the_box_has_who_answers_how_hard_it_thinks_auto_and_an_arrow) {
     CHECK_EQ(page().eval("(state.route = 'physics', routeTarget())"), "physics");
     CHECK_EQ(page().eval("(state.route = 'nobody', routeTarget())"), "");
     page().eval("(state.route = '')");
+    // And where one asked again goes.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var ask = call, asked = [];
+      call = function (name, params) { asked.push(name + ' ' + JSON.stringify(params)); return Promise.resolve({}); };
+      ['physics', ''].forEach(function (id) { state.route = id; actions['turn-retry']({ dataset: { index: '2' } }); });
+      call = ask; state.route = '';
+      return asked.join(' '); })())JS"),
+             R"(turn.retry {"index":2,"expert":"physics","route":"physics"} turn.retry {"index":2,"expert":"","route":""})");
     CHECK(page().eval("(state.snapshot.auto_edits = true, views.chat())").find(">Auto on<") != std::string::npos);
     page().eval("(state.snapshot.auto_edits = false)");
 }
@@ -2312,6 +2320,17 @@ TEST(every_dialog_draws) {
             std::printf("      for %s\n", modal);
         }
     }
+    // SmolLM2's 134,515,008 weights are a size people say, and not
+    // "0.134515008B", in the list, on its page, in a search and in the field.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var small = aRecipe('draft', { parameters_b: 0.134515008 });
+      var hub = { query: 'q', items: [{ id: 'a/b', downloads: 1, parameters_b: 0.134515008 }], searching: false, asked: true, error: '' };
+      var pages = [specLine(small), createDetail(small), modalView({ kind: 'wizard', step: 1, recipe: small, hub: hub, dataHub: hub, toolHub: hub })];
+      return pages.map(function (page) {
+        var one = page.replace(/data-params="[^"]*"/g, '');   // what Use hands on, which nobody reads
+        return (/0\.1345/.test(one) ? 'raw' : 'ok') + (/135M|"0\.135"/.test(one) ? '' : ' without it');
+      }).join(' '); })())JS"),
+             "ok ok ok");
     // The wizard, at each of its six steps, on a recipe with something chosen
     // and on an empty one.
     for (int step = 0; step < 6; ++step) {
@@ -4835,8 +4854,8 @@ TEST(the_bench_tab_opens_on_the_board) {
     CHECK(home.find("<span class=\"order-n\">1</span>") != std::string::npos);
     CHECK(home.find("<span class=\"bench-overall\">74.0</span>") != std::string::npos);
     // Sizes as people say them: 999,885,952 weights make a 1B model.
-    CHECK_EQ(page().eval("[paramsLabel(0.999885952), paramsLabel(0.6), paramsLabel(1.17034)].join(' ')"),
-             std::string("1B 600M 1.2B"));
+    CHECK_EQ(page().eval("[paramsLabel(0.999885952), paramsLabel(0.6), paramsLabel(1.17034), paramsLabel(0.00026)].join(' ')"),
+             std::string("1B 600M 1.2B 260K"));
     // One not here is a click from its download; one here says so.
     CHECK(home.find("data-act=\"bench-get\" data-id=\"3\"") != std::string::npos);
     CHECK(home.find("data-act=\"bench-get\" data-id=\"1\"") == std::string::npos);

@@ -40,6 +40,7 @@ function shortCount(n) {
 /// "27B", "600M", "2.4T".
 function paramsLabel(b) {
   if (!b || b <= 0) return '';
+  if (b < 0.0005) return `${Math.round(b * 1e6)}K`;
   // Under a billion by more than rounding: 999,885,952 weights are "1B".
   if (b < 0.9995) return `${Math.round(b * 1000)}M`;
   if (b >= 1000) return `${Number((b / 1000).toFixed(1))}T`;

@@ -40,7 +40,7 @@ function specLine(r) {
     if (size) parts.push(bytes(size));
     return apart(...parts.map(escape));
   }
-  if (r.parameters_b > 0) parts.push(`${r.parameters_b}B`);
+  if (r.parameters_b > 0) parts.push(paramsLabel(r.parameters_b));
   parts.push(r.method === 'lora' ? 'LoRA' : 'QLoRA');
   parts.push(`${r.format === 'mlx' ? 'MLX' : 'GGUF'} ${r.quantization}`);
   return apart(...parts.map(escape));
@@ -254,7 +254,7 @@ function createDetail(r) {
     <h2>SPECS</h2>
     <div class="runtime-detail" style="border:0;padding:0">
       ${spec('Base model', r.base.id ? escape(r.base.label || r.base.id) : 'not chosen', r.base.id ? '' : 'ok')}
-      ${r.parameters_b ? spec('Size', `${r.parameters_b} billion parameters`) : ''}
+      ${r.parameters_b ? spec('Size', `${paramsLabel(r.parameters_b)} parameters`) : ''}
       ${spec('Method', `${method[1]} <span class="status">${method[2]}</span>`)}
       ${spec('Data', r.data.length ? r.data.map((d) => escape(d.label || d.id)).join(', ') : 'none',
              r.data.length ? '' : 'ok')}
@@ -355,7 +355,7 @@ function hubPicker(m, slot, kind) {
     : hub.items.map((item) => `<div class="order-row">
         <span class="order-name">${escape(item.id)}
           <span class="status">${apart(`${compact(item.downloads)} downloads`,
-            item.parameters_b ? `${item.parameters_b}B` : '', item.gated ? 'gated' : '')}</span></span>
+            paramsLabel(item.parameters_b), item.gated ? 'gated' : '')}</span></span>
         <button class="action" data-act="wz-use" data-slot="${slot}" data-id="${escape(item.id)}"
                 data-params="${item.parameters_b || 0}">${kind === 'model' ? 'Use' : 'Add'}</button>
       </div>`).join('');
@@ -406,7 +406,7 @@ function wizardStep(m) {
             <span class="status">${r.base.source === 'local' ? 'this machine' : 'Huggingface'}</span></span></div>
           <div class="field" style="margin-top:.7rem"><label for="wz-params">Parameters, in billions</label>
             <input id="wz-params" type="number" step="any" min="0" data-change="wz-params"
-                   value="${r.parameters_b || ''}" placeholder="1.2">
+                   value="${Number((r.parameters_b || 0).toFixed(3)) || ''}" placeholder="1.2">
             <div class="hint">${!r.parameters_b ? 'Unknown.'
               : fit && fit.methods[r.method].known
                 ? `${r.method === 'lora' ? 'LoRA' : 'QLoRA'} needs ${bytes(fit.methods[r.method].needed)} of ${bytes(fit.methods[r.method].have)}.`

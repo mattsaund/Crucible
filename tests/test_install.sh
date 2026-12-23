@@ -1598,11 +1598,13 @@ check     "on a draft, before anything is published" \
           awk '/^  runtimes-attach:/ { on = 1 } /^  release:/ { on = 0 } on && /draft: true/ { found = 1 }
                END { exit !found }' "$REL"
 check     "the release waits for the checks, the installers and the runtimes" \
-          grep -q 'needs: \[checked, checks, runtimes-attach, llama-floor\]' "$REL"
+          grep -q 'needs: \[checked, checks, runtimes-attach\]' "$REL"
 # A llama.cpp published as a runtime of its own is what people on the last
-# release may run: a release bundling an older one would take them back.
-check     "and never bundles an older llama.cpp than a runtime of its own" \
-          grep -q "needs.llama-floor.result == 'success'" "$REL"
+# release may run: a release bundling an older one takes them back until there
+# is one for this release too, so it is asked for as the release goes out.
+check     "and asks for the newer llama.cpp that is out already" \
+          awk '/^  newer-llama:/ { on = 1 } on && /needs: release/ { after = 1 } on && /gh workflow run llama.yml/ { asked = 1 }
+               END { exit !(after && asked) }' "$REL"
 check     "and publishes all three installers or nothing" \
           grep -q 'test -s artifacts/Crucible-Windows/Crucible-Setup.exe' "$REL"
 for _asset in Crucible-CLI-Linux/cruciblecli-linux-x86_64.tar.gz Crucible-CLI-macOS/cruciblecli-macos-arm64.tar.gz \
@@ -1668,11 +1670,28 @@ check     "a model answers on it before it goes out" \
 check     "as a pre-release that is never Latest" \
           grep -q -- '--prerelease --latest=false' "$LL"
 check     "and its backends are built for that llama.cpp" \
-          grep -q 'llama_tag: ${{ inputs.llama_tag }}' "$LL"
+          grep -q 'llama_tag: ${{ needs.which.outputs.llama_tag }}' "$LL"
+check     "every night looks for one, and by hand asks for any" \
+          awk '/^  schedule:/ { night = 1 } /cron: / { at = 1 } /^  workflow_dispatch:/ { hand = 1 }
+               END { exit !(night && at && hand) }' "$LL"
+check     "what decides is a script that can be run here" \
+          test -f "$ROOT/.github/scripts/llama-which.sh"
+# Nobody looks at what a night built before the app takes it.
+check     "it passes Crucible's own tests before it goes out" \
+          grep -q 'ctest --test-dir build' "$LL"
+check     "and the ones that ask a model" \
+          grep -q 'crucible_tests --models' "$LL"
+check     "with the changes this llama.cpp needs in the release's source" \
+          grep -q 'packaging/runtime/patch.sh' "$LL"
 check     "the backends' recipe takes the tag it is given" \
           grep -q 'tag="${LLAMA_TAG:-}"' "$ROOT/.github/scripts/runtime-recipe.sh"
 check     "every installer's run packs one and loads it" \
           test "$(grep -c 'bash packaging/runtime/core.sh build dist-runtime' "$ROOT/.github/workflows/build.yml")" = 3
+# What is in a download and is not Crucible's says whose it is.
+check     "a runtime and the terminal's download say whose libgomp is" \
+          test "$(grep -l '^ *\(if ! \)\?carry_libgomp ' "$ROOT/packaging/runtime/core.sh" "$ROOT/packaging/cli/package.sh" | wc -l)" = 2
+check     "and the terminal's carries its crates' notices on every system" \
+          test "$(grep -l 'cli[/\\]NOTICES.txt' "$ROOT/packaging/cli/package.sh" "$ROOT/.github/workflows/build.yml" | wc -l)" = 2
 check     "the update check passes over a runtime's release" \
           grep -q "name\[0\] != 'v'" "$ROOT/src/app/update.cpp"
 

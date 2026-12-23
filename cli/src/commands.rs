@@ -593,9 +593,15 @@ fn last_index(app: &App) -> Option<usize> {
 
 fn retry(app: &mut App, _: &str) {
     match last_index(app) {
-        Some(index) => app.act("turn.retry", json!({"index": index})),
+        Some(index) => ask_again(app, index),
         None => app.fail("Nothing to retry"),
     }
+}
+
+/// The expert in the box answers it this time, if one is picked.
+fn ask_again(app: &mut App, index: usize) {
+    let route = app.route_target().unwrap_or_default();
+    app.act("turn.retry", json!({"index": index, "expert": route, "route": route}));
 }
 
 fn undo(app: &mut App, _: &str) {
@@ -642,7 +648,7 @@ fn turns(app: &mut App) {
             items.push(Item::new("Delete", "delete"));
         }
         app.pick(&item.label, items, move |app, item| match item.value.as_str() {
-            "retry" => app.act("turn.retry", json!({"index": index})),
+            "retry" => ask_again(app, index),
             "delete" => app.act("turn.delete", json!({"index": index})),
             "thinking" => app.feed.toggle_thinking(index),
             "reply" => copy_text(app, turn.reply.trim(), "the answer"),

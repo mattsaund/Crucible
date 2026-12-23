@@ -800,7 +800,7 @@ void App::answer_trust(bool trusted) {
 // Actions
 // ---------------------------------------------------------------------------
 
-bool App::retry_turn(std::size_t index) {
+bool App::retry_turn(std::size_t index, std::optional<ExpertId> expert) {
     if (engine_->is_busy()) {
         return false;   // the buttons are not offered then; this is the belt to that brace
     }
@@ -820,7 +820,7 @@ bool App::retry_turn(std::size_t index) {
     }
     state_.truncate_turns(index);
     rebuild_history();
-    engine_->submit(prompt, std::nullopt, std::move(attachments));
+    engine_->submit(prompt, std::move(expert), std::move(attachments));
     return true;
 }
 

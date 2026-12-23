@@ -34,6 +34,7 @@
 #include <mutex>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -204,11 +205,12 @@ public:
         return "conversations cannot be deleted from here";
     }
 
-    /// Ask a turn again, or take it off the transcript.
+    /// Ask a turn again, of this expert or of whoever the delegator picks,
+    /// or take it off the transcript.
     ///
     /// Both rewrite what the expert can see as well as what is on screen, and
     /// both refuse while the engine is busy. False when this host cannot.
-    virtual bool retry_turn(std::size_t) { return false; }
+    virtual bool retry_turn(std::size_t, std::optional<ExpertId>) { return false; }
     virtual bool delete_turn(std::size_t) { return false; }
 
     // --- trying a fine-tune before keeping it ------------------------------

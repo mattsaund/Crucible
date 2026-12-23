@@ -637,6 +637,8 @@ jobs:
           cmake --install build --component cli --prefix "$PWD\cli-stage\cruciblecli"
           if ($LASTEXITCODE -ne 0) { throw "the install failed with $LASTEXITCODE" }
           Copy-Item cli\target\release\cruciblecli.exe cli-stage\cruciblecli\bin\
+          # The licenses of the crates it is built from, which go wherever it does.
+          Copy-Item cli\NOTICES.txt cli-stage\cruciblecli\
           $built = ((& .\cli-stage\cruciblecli\bin\crucible-engine.exe --version) | Select-Object -First 1).Split(' ')[-1]
           $said = (& .\cli-stage\cruciblecli\bin\cruciblecli.exe --version).Split(' ')[-1]
           if ($built -ne $said) { throw "the engine is $built and cruciblecli is $said (cli/Cargo.toml)" }
@@ -657,6 +659,7 @@ jobs:
           $root = Join-Path $env:LOCALAPPDATA 'Programs\CrucibleCLI'
           & "$root\bin\cruciblecli.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'cruciblecli did not run' }
+          if (-not (Test-Path "$root\NOTICES.txt")) { throw 'the download has no license notices in it' }
           $info = [Diagnostics.ProcessStartInfo]::new("$root\bin\crucible-engine.exe")
           $info.UseShellExecute = $false
           $info.RedirectStandardInput = $true

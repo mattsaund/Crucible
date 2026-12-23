@@ -54,12 +54,14 @@ no longer name the same ones.
 | [unicode-segmentation](https://github.com/unicode-rs/unicode-segmentation) and [unicode-width](https://github.com/unicode-rs/unicode-width) | MIT or Apache-2.0 | where a character ends, and how many columns it takes |
 | [libc](https://github.com/rust-lang/libc) | MIT or Apache-2.0 | process groups and signals, on Linux and macOS |
 
-On Linux the download has one more file in it that is not Crucible's:
-`libgomp.so.1`, the OpenMP runtime of [GCC](https://gcc.gnu.org), copied as it
-is from the machine the download is built on. llama.cpp needs it and a minimal
-server does not have it. It is GPL-3.0 with the
+On Linux the download has one more file in it that is not Crucible's, and so
+has a runtime fetched from Settings, Runtimes: `libgomp.so.1`, the OpenMP
+runtime of [GCC](https://gcc.gnu.org), copied as it is from the machine the
+download is built on. llama.cpp needs it and a minimal server does not have it.
+It is GPL-3.0 with the
 [GCC Runtime Library Exception](https://www.gnu.org/licenses/gcc-exception-3.1.html),
-which lets it go along with a program under another license.
+which lets it go along with a program under another license. `libgomp.txt`
+beside it says so, with both texts.
 
 ## The window itself
 

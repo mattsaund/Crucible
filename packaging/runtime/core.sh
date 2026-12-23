@@ -33,11 +33,11 @@ case "$(uname -s)" in
         esac
         cp -a "$STAGE/lib/crucible/." "$CORE/"
         # OpenMP's runtime, which a minimal server does not have, as the
-        # terminal download carries it (packaging/cli/package.sh).
-        gomp="$(ldd "$CORE/libcrucible-engine-program.so" | awk '/libgomp/ {print $3}')"
-        if [ -n "$gomp" ]; then
-            cp -L "$gomp" "$CORE/"
-        fi
+        # terminal download carries it.
+        # shellcheck source=packaging/linux/libgomp.sh
+        . "$(dirname "$0")/../linux/libgomp.sh"
+        carry_libgomp "$CORE/libcrucible-engine-program.so" "$CORE" ||
+            echo "this program links no OpenMP, so none goes along"
         ;;
     Darwin)
         case "$(uname -m)" in

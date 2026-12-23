@@ -708,9 +708,64 @@ class StateHost : public api::Host {
 public:
     AppState* state() override { return &state_; }
     AppState  state_;
+
+    /// And who a turn was asked again of.
+    bool retry_turn(std::size_t, std::optional<ExpertId> expert) override {
+        asked_ = expert.value_or("the delegator");
+        return true;
+    }
+    std::string asked_;
 };
 
 }  // namespace
+
+TEST(a_prompt_asked_again_goes_to_the_expert_it_was_for) {
+    // Asking again always went to the delegator, so an answer from an expert
+    // chosen by name came back from another.
+    StateHost   host;
+    Config      config;
+    std::string error;
+    config.roster = Roster::bare();
+    for (const char* const name : {"Physics", "Writing", "Empty"}) {
+        Expert seat;
+        seat.name  = name;
+        seat.blurb = "what it is for";
+        CHECK(config.roster.add(seat, error));
+    }
+    config.experts["physics"].model = "physics.gguf";
+    config.experts["writing"].model = "writing.gguf";
+    host.state_.configure_seats(config);
+    // Sent by name, chosen by the delegator, not routed at all, and by name
+    // to a seat that has no model now and to one that is gone.
+    const auto sent = [&](const char* expert, RouteSource source) {
+        const std::size_t at = host.state_.begin_turn("is 7 prime?", {});
+        host.state_.set_route(at, RouteDecision{expert, 1.0F, source, ""});
+    };
+    sent("physics", RouteSource::Forced);
+    sent("physics", RouteSource::Model);
+    host.state_.begin_turn("is 9 prime?", {});
+    sent("empty", RouteSource::Forced);
+    sent("mathematics", RouteSource::Forced);
+    api::Surface surface(host);
+    const auto   again = [&](int turn, const std::string& expert) {
+        host.asked_ = "";
+        const json reply = ask(surface, json{{"method", "turn.retry"}, {"params", {{"index", turn}, {"expert", expert}}}}.dump());
+        CHECK(reply["ok"] == true);
+        return host.asked_;
+    };
+    CHECK_EQ(again(0, ""), "physics");
+    CHECK_EQ(again(1, ""), "the delegator");
+    CHECK_EQ(again(2, ""), "the delegator");
+    CHECK_EQ(again(3, ""), "the delegator");
+    CHECK_EQ(again(4, ""), "the delegator");
+    // The one in the box now answers it, whoever did before.
+    CHECK_EQ(again(0, "writing"), "writing");
+    CHECK_EQ(again(1, "writing"), "writing");
+    // As an older page asks, without a word about who.
+    CHECK(ask(surface, R"({"method":"turn.retry","params":{"index":0}})")["ok"] == true);
+    CHECK_EQ(host.asked_, "physics");
+    CHECK(ask(surface, R"({"method":"turn.retry","params":{"index":9}})")["ok"] == false);
+}
 
 TEST(the_window_keeps_numbers_of_the_turns_it_sent_and_not_the_turns) {
     // The turn still arriving, held by the window from one push to the next,

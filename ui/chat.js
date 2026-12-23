@@ -1128,7 +1128,8 @@ actions.stop = () => {
   state.snapshot.status = 'stopping';
   guard(() => call('cancel'));
 };
-actions['turn-retry']  = (e) => guard(() => call('turn.retry',  { index: Number(e.dataset.index) }));
+actions['turn-retry']  = (e) => guard(() =>
+  call('turn.retry', { index: Number(e.dataset.index), expert: routeTarget(), route: routeTarget() }));
 actions['turn-delete'] = (e) => guard(() => call('turn.delete', { index: Number(e.dataset.index) }));
 actions['edit-allow']  = () => guard(() => call('edit.approve', { approved: true }));
 actions['edit-deny']   = () => guard(() => call('edit.approve', { approved: false }));
