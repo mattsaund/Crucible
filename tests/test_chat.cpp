@@ -3178,6 +3178,105 @@ TEST(a_model_whose_calls_have_no_mark_is_told_of_the_tools_and_its_server_is_not
     CHECK_EQ(stand_in_asked(plain).size(), std::size_t{1});
 }
 
+TEST(a_model_whose_template_leaves_its_calls_out_finds_them_in_its_own_words) {
+    // LiquidAI's own files of LFM2.5 1.2B and 350M: the template tells the
+    // model of the tools and never of a call it made. They were told the lines
+    // for that, and got 64 and 3 of 120 small jobs with files right, against
+    // 114 and 77 this way.
+    CHECK(detail::leaves_calls_out(kCallsLeftOutTemplate));
+    CHECK(detail::speaks_tools(kCallsLeftOutTemplate));
+    // Not LFM2's, with a mark at either end of the list, nor one that writes
+    // the calls itself.
+    std::string       marked = kCallsLeftOutTemplate;
+    const std::string list   = "List of tools: [";
+    marked.replace(marked.find(list), list.size(), "List of tools: <|tool_list_start|>[");
+    for (const std::string& other : {marked, std::string(kToolTemplate), kCallsLeftOutTemplate + std::string("{# tool_calls #}"), std::string()}) {
+        CHECK(!detail::leaves_calls_out(other));
+    }
+    CHECK(!detail::speaks_tools(marked));
+
+    const auto call = [](const char* name, const char* arguments) {
+        return json{{"type", "function"}, {"function", {{"name", name}, {"arguments", arguments}}}};
+    };
+    const json written = detail::with_calls_in_words(json::array(
+        {json{{"role", "user"}, {"content", "Do it."}},
+         json{{"role", "assistant"}, {"content", nullptr},
+              {"tool_calls", {call("write_file", R"({"path":"it's.txt","content":"one\n\"two\" \\ é","at":3})")}}},
+         json{{"role", "assistant"}, {"content", "And "},
+              {"tool_calls", {call("a", R"({"on":true,"off":false,"none":null,"list":["x",1]})"), call("b", ""), call("c", "{")}}},
+         json{{"role", "assistant"}, {"content", {{{"type", "text"}, {"text", "Parts."}}}}, {"tool_calls", {call("d", "{}")}}},
+         json{{"role", "assistant"}, {"content", "Done."}, {"tool_calls", json::array()}}}));
+    CHECK_EQ(written.size(), std::size_t{5});
+    CHECK_EQ(written[1], json({{"role", "assistant"},
+                               {"content", R"(<|tool_call_start|>[write_file(path='it\'s.txt', content='one\n"two" \\ é', at=3)]<|tool_call_end|>)"}}));
+    CHECK_EQ(written[2], json({{"role", "assistant"},
+                               {"content", R"(And <|tool_call_start|>[a(on=True, off=False, none=None, list=["x",1]), b(), c()]<|tool_call_end|>)"}}));
+    CHECK_EQ(written[3]["content"][1], json({{"type", "text"}, {"text", "<|tool_call_start|>[d()]<|tool_call_end|>"}}));
+    CHECK_EQ(written[4]["content"], json("Done."));
+
+    // And so on another runtime, which reads the calls as it reads any.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(
+        models.path() / "lfm.gguf",
+        {{"calls", {json{{"name", "write_file"}, {"arguments", {{"content", "hello"}, {"path", "a.txt"}}}}}}, {"says", "Made it."}},
+        kCallsLeftOutTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", model);
+        config.runtimes["gguf"] = "smallm";
+        config.tools.auto_edits = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("Make a file.", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Made it."));
+    CHECK_EQ(read_file(rig.project() / "a.txt"), std::string("hello\n"));
+    const std::vector<json> asked = stand_in_asked(model);
+    CHECK(asked.size() >= 2);
+    if (asked.size() >= 2) {
+        CHECK(asked[0].contains("tools") && asked[1].contains("tools"));
+        const json& messages = asked[1]["messages"];
+        const json& back     = messages[messages.size() - 2];
+        CHECK_EQ(back["role"], json("assistant"));
+        CHECK_EQ(text_of(back), std::string("<|tool_call_start|>[write_file(content='hello', path='a.txt')]<|tool_call_end|>"));
+        CHECK(!back.contains("tool_calls"));
+        CHECK_EQ(messages.back()["role"], json("tool"));
+    }
+}
+
+MODEL_TEST(a_model_here_whose_template_leaves_its_calls_out_reads_them_too) {
+    ScriptedModel script;
+    script.says          = {"Done", "."};
+    script.chat_template = kCallsLeftOutTemplate;
+    const Scripted scripted(script, /*sequences=*/4);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    CHECK(scripted.model->speaks_tools());
+    // How long the prompt is, a token for each letter, with a call in it that
+    // says `written` and with those words in its place.
+    const auto read = [&](const json& message) {
+        OpenChat asked;
+        asked.messages = json::array({json{{"role", "user"}, {"content", "Hi"}}, message,
+                                      json{{"role", "tool"}, {"tool_call_id", "call1"}, {"content", "It is there."}}});
+        asked.tools    = json::parse(R"([{"type": "function", "function": {"name": "read_file", "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}])");
+        asked.params   = scripted.params;
+        const OpenChatResult result = scripted.model->open_chat(asked, {});
+        CHECK_EQ(result.error, std::string());
+        return result.stats.prompt_tokens;
+    };
+    const int called = read(json{{"role", "assistant"}, {"content", nullptr},
+                                 {"tool_calls", {json{{"id", "call1"}, {"type", "function"},
+                                                      {"function", {{"name", "read_file"}, {"arguments", R"({"path":"a.py"})"}}}}}}});
+    const int spelled = read(json{{"role", "assistant"}, {"content", "<|tool_call_start|>[read_file(path='a.py')]<|tool_call_end|>"}});
+    CHECK_EQ(called, spelled);
+    CHECK(spelled > read(json{{"role", "assistant"}, {"content", ""}}));
+}
+
 TEST(a_chat_that_outgrew_the_context_lets_go_of_what_was_said_first) {
     // The tools a model is given in its own format are in none of the
     // messages, and are counted with them all the same. What is said of them is

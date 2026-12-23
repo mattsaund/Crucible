@@ -243,8 +243,9 @@ std::string native_instructions(const WorkshopSettings& settings) {
           "\nWhen you are asked to make or change something, do it with the tools, one step at a time, until all "
           "of what was asked is done. A file changes only through write_file or edit_file: showing its contents "
           "in your reply writes nothing. Read a file before you edit it. Check your work when you can.\n"
-          "\nWhen it is all done, or when you were only asked a question, answer the person in plain words. If "
-          "you need something from them, just ask.\n";
+          "\nWhen it is all done, or when you were only asked a question, answer the person in plain words. What "
+          "is not about the project, a fact or a greeting, you answer from what you know, with no tool. If you "
+          "need something from them, just ask.\n";
     std::error_code ec;
     if (std::filesystem::is_directory(settings.root, ec)
         && std::filesystem::directory_iterator(settings.root, ec) == std::filesystem::directory_iterator() && !ec) {

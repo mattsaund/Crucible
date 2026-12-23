@@ -550,6 +550,7 @@ JUST_DONE = re.compile(r"\W*(?:done|none|nothing|n/?a)?\W*", re.I)
 # A whole reply that is the check's word. In capitals: "Done." is an answer,
 # if a short one, and "Nothing." may be all that was asked.
 ONLY_DONE = re.compile(r"\W*DONE\W*")
+WROTE_DONE = re.compile(r"\W*done\W*", re.I)
 # The word the last check asks for, left at the end of a sentence by a model
 # that went on to answer properly. Only in capitals and after a full stop, so
 # that "set its status to DONE" is left as it is.
@@ -1344,6 +1345,12 @@ class Turn:
 
             if kind == "handoff" and NOTHING_LEFT.match(call.get("argument") or ""):
                 # Handing on "it is all done" is finishing.
+                call = dict(call, kind="done")
+                kind = "done"
+            if (reviews and kind in ("write", "edit") and WROTE_DONE.fullmatch(steps.puts_in(call))
+                    and not re.search(r"\bdone\b", params.get("prompt", ""), re.I)):
+                # The word it was asked to say, written into the file it was
+                # asked about: LFM2.5 1.2B did that to one in ten it had made.
                 call = dict(call, kind="done")
                 kind = "done"
             acting = kind in PROJECT_VERBS

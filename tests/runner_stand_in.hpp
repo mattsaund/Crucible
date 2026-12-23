@@ -88,6 +88,19 @@ inline constexpr const char* kBareToolTemplate = R"({%- if not tools_in_user_mes
 {%- else %}{{- message.content }}{%- endif %}{{- '<|eot_id|>' }}{%- endfor %}
 {%- if add_generation_prompt %}{{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{%- endif %})";
 
+/// One in the manner of the older of LFM2.5's: it lists the tools, and says
+/// nothing of the calls that were made to them.
+inline constexpr const char* kCallsLeftOutTemplate = R"({%- set ns = namespace(system='') %}
+{%- if messages[0].role == 'system' %}{%- set ns.system = messages[0].content %}{%- set messages = messages[1:] %}{%- endif %}
+{%- if tools %}{%- set ns.system = ns.system + '\nList of tools: [' %}
+{%- for tool in tools %}{%- set ns.system = ns.system + (tool | tojson) %}{%- if not loop.last %}{%- set ns.system = ns.system + ', ' %}{%- endif %}{%- endfor %}
+{%- set ns.system = ns.system + ']' %}{%- endif %}
+{%- if ns.system %}{{- '<|im_start|>system\n' + ns.system + '<|im_end|>\n' }}{%- endif %}
+{%- for message in messages %}{{- '<|im_start|>' + message.role + '\n' }}
+{%- set content = message.content %}{%- if content is not string %}{%- set content = content | tojson %}{%- endif %}
+{{- content + '<|im_end|>\n' }}{%- endfor %}
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %})";
+
 /// What it kept beside a model: a line for every start and every question.
 inline std::vector<nlohmann::json> stand_in_log(const std::filesystem::path& model) {
     std::vector<nlohmann::json> out;

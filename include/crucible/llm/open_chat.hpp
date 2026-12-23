@@ -191,6 +191,18 @@ bool speaks_tools(const std::string& source);
 /// mark, as Llama 3's have none: see bare_calls.hpp.
 bool calls_are_bare(std::string_view source);
 
+/// Whether the chat template `source` tells the model of its tools and leaves
+/// the calls it made out of the conversation, so that all it sees of them is
+/// the answers. The one in LiquidAI's own files of LFM2.5 1.2B and 350M does,
+/// and the one they put beside the weights since does not. Not said of LFM2's,
+/// which has its list of tools between marks: offered them that way LFM2 8B
+/// said it had made a file and called nothing, where told the lines it did.
+bool leaves_calls_out(std::string_view source);
+
+/// `messages` for such a template: the calls in each written into its words,
+/// as that model writes them and as the newer template does.
+nlohmann::json with_calls_in_words(nlohmann::json messages);
+
 /// A tool call's id as OpenAI writes them: "call_" and 24 letters.
 std::string new_call_id();
 

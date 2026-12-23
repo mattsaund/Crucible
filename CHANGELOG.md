@@ -113,6 +113,14 @@ choose from, and the terminal brought up to the app.
   for a tool only when it needs one now, where its own chat template told it to
   answer every question with a call. Llama 3.2 3B got 46 of 48 small jobs right
   in our test where it had got 33.
+- **LFM2.5 uses its tools the way it was trained to.** LiquidAI's own files of
+  the 1.2B and the 350M leave the calls a model made out of its chat, so it was
+  told another way to work, one it was bad at. Of 120 small jobs with files the
+  1.2B got 114 right in our test where it had got 64, and the 350M 77 where it
+  had got 3.
+- **An edit that would leave a file empty is not made.** Asked to look over the
+  file it had just written, a small expert could edit its only line away, or
+  put the word DONE there.
 - **A call that a model writes a little wrong is still run.** Quotes it forgot to
   escape are read where there is one way to read them, and so is a call it
   spells out as plain text at the end of a reply. When a call cannot be run the
@@ -135,6 +143,8 @@ choose from, and the terminal brought up to the app.
   much they can read.
 - **A model that will not load says why**, however llama.cpp puts it, and the
   next expert takes the prompt. It used to leave its seat loading for good.
+- **Crucible says why its own Python does not start**, in Python's words. Every
+  prompt failed with a line about JSON instead.
 - **An answer that breaks off says so.** When a provider's connection dropped in
   the middle, half an answer passed for a whole one. The reply keeps what came
   and says why there is no more.

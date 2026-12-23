@@ -673,7 +673,8 @@ bool detail::speaks_tools(const std::string& source) {
         if (templates == nullptr) {
             return false;
         }
-        if (template_can(templates.get(), "supports_tools") && template_can(templates.get(), "supports_tool_calls")) {
+        if (template_can(templates.get(), "supports_tools")
+            && (template_can(templates.get(), "supports_tool_calls") || leaves_calls_out(source))) {
             return true;
         }
         // llama.cpp finds that out with messages that are strings. A template
@@ -684,6 +685,68 @@ bool detail::speaks_tools(const std::string& source) {
     } catch (const std::exception&) {
         return false;
     }
+}
+
+bool detail::leaves_calls_out(std::string_view source) {
+    return source.find("List of tools: [") != std::string_view::npos && source.find("tool_calls") == std::string_view::npos;
+}
+
+namespace {
+
+/// A value of a call's arguments as Python writes it, which is how LFM does.
+std::string in_python(const nlohmann::ordered_json& value) {
+    if (value.is_boolean()) {
+        return value.get<bool>() ? "True" : "False";
+    }
+    if (value.is_null()) {
+        return "None";
+    }
+    if (!value.is_string()) {
+        return value.dump();
+    }
+    std::string out = "'";
+    for (const char c : value.get_ref<const std::string&>()) {
+        if (c == '\n' || c == '\r') {
+            out += c == '\n' ? "\\n" : "\\r";
+        } else {
+            out += c == '\\' || c == '\'' ? "\\" : "";
+            out += c;
+        }
+    }
+    return out + "'";
+}
+
+}  // namespace
+
+nlohmann::json detail::with_calls_in_words(nlohmann::json messages) {
+    for (nlohmann::json& message : messages) {
+        const auto calls = message.find("tool_calls");
+        if (calls == message.end() || !calls->is_array() || calls->empty()) {
+            continue;
+        }
+        std::string written;
+        for (const nlohmann::json& call : *calls) {
+            const nlohmann::json function  = call.value("function", nlohmann::json::object());
+            const std::string    arguments = function.value("arguments", std::string());
+            const auto           given     = nlohmann::ordered_json::parse(arguments, nullptr, /*allow_exceptions=*/false);
+            written += (written.empty() ? "" : ", ") + function.value("name", std::string()) + "(";
+            if (given.is_object()) {
+                for (auto at = given.begin(); at != given.end(); ++at) {
+                    written += (at == given.begin() ? "" : ", ") + at.key() + "=" + in_python(at.value());
+                }
+            }
+            written += ")";
+        }
+        written = "<|tool_call_start|>[" + written + "]<|tool_call_end|>";
+        nlohmann::json& content = message["content"];
+        if (content.is_array()) {
+            content.push_back({{"type", "text"}, {"text", written}});
+        } else {
+            content = (content.is_string() ? content.get<std::string>() : std::string()) + written;
+        }
+        message.erase("tool_calls");
+    }
+    return messages;
 }
 
 std::string detail::new_call_id() {
@@ -710,7 +773,9 @@ bool LoadedModel::speaks_tools() {
     if (templates == nullptr) {
         return false;
     }
-    return template_can(templates, "supports_tools") && template_can(templates, "supports_tool_calls");
+    const char* source = llama_model_chat_template(model_, nullptr);
+    return template_can(templates, "supports_tools")
+        && (template_can(templates, "supports_tool_calls") || (source != nullptr && detail::leaves_calls_out(source)));
 }
 
 OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSink& sink) {
@@ -752,10 +817,12 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     inputs.json_schema      = request.schema;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     const bool no_think     = tell(inputs, reasoning(), request.effort, request.thinking);
-    if (const char* source = llama_model_chat_template(model_, nullptr);
-        source != nullptr && std::strstr(source, detail::kToolsInQuestion) != nullptr) {
+    const char*            own    = llama_model_chat_template(model_, nullptr);
+    const std::string_view source = own != nullptr ? own : "";
+    if (source.find(detail::kToolsInQuestion) != std::string_view::npos) {
         inputs.chat_template_kwargs[detail::kToolsInQuestion] = "false";
     }
+    const bool in_words = detail::leaves_calls_out(source);
 
     // The pictures' bytes, and which message each came with: a picture's
     // place is its part of the message, in the order the parts come.
@@ -803,7 +870,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     // nothing to close.
     std::string closing;
     const auto render = [&](std::size_t first) -> std::string {
-        nlohmann::json messages = request.messages;
+        nlohmann::json messages = in_words ? detail::with_calls_in_words(request.messages) : request.messages;
         std::size_t    picture  = 0;
         for (nlohmann::json& message : messages) {
             const auto content = message.find("content");
@@ -949,8 +1016,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     // gpt-oss writes its reply in messages (harmony.hpp), and one dialect of
     // the format has its calls in XML and its headers another way, which is
     // left to its own parser.
-    const char* const source  = llama_model_chat_template(model_, nullptr);
-    const bool        harmony = turn_end().harmony && source != nullptr && std::strstr(source, "rfl:parameter") == nullptr;
+    const bool harmony = turn_end().harmony && !source.empty() && source.find("rfl:parameter") == std::string_view::npos;
     if (harmony) {
         // Held to the format from the first token on. The grammar llama.cpp
         // hands out waits for a call, and none is handed out where no

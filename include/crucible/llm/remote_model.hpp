@@ -119,6 +119,8 @@ struct Quirks {
                                     ///< knows no tools for
     bool bare_calls       = false;  ///< is told of none: the model is, and its
                                     ///< calls are read here. See bare_calls.hpp
+    bool calls_in_words   = false;  ///< its template leaves out the calls the
+                                    ///< model made: see leaves_calls_out
     bool no_named_tool    = false;  ///< refused to be held to one of them
     bool tools_apart      = false;  ///< its template is told to keep them out
                                     ///< of the question: see kToolsInQuestion

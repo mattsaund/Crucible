@@ -407,6 +407,23 @@ class TheCheckBeforeItEnds(unittest.TestCase):
                 self.assertEqual((len(core.sent), len(core.quiet)), (2, 2), (look, word))
                 self.assertEqual(core.rounds, [])
 
+    def test_the_word_written_into_the_file_it_made_is_only_the_word(self):
+        # LFM2.5 1.2B, asked to say DONE, put it where the file's one line was.
+        edit = "EDIT: a.txt\n<<<<<<< SEARCH\nx\n=======\n%s\n>>>>>>> REPLACE"
+        for call in (edit % "DONE", edit % "Done.", "WRITE: a.txt\n```\nDONE\n```"):
+            core = self.checked(said(call))
+            self.assertEqual(core.reply, "Made a.txt, with an x in it.", call)
+            self.assertEqual(len(core.ran), 1, call)   # the file it made, and nothing since
+            self.assertEqual(core.ended["state"], "finished")
+        # And after the check found something to do.
+        core = self.checked(said("WRITE: b.txt\n```\ny\n```"), said(edit % "DONE"))
+        self.assertEqual(len(core.ran), 2)
+        # Not where the request is about the word, or there is more to the edit.
+        core = self.checked(said(edit % "DONE"), said("Set it."), said("DONE"), prompt="Change the state in a.txt to done")
+        self.assertEqual(len(core.ran), 2)
+        core = self.checked(said(edit % "x is DONE"), said("Changed it."), said("DONE"))
+        self.assertEqual(len(core.ran), 2)
+
     def test_what_is_said_beside_that_look_is_said_to_the_check(self):
         core = self.checked(said("Let me verify that it is there.\nREAD: a.txt"), said("DONE"))
         self.assertEqual(core.reply, "Made a.txt, with an x in it.")

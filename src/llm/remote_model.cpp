@@ -415,7 +415,10 @@ std::vector<std::string> functions_of(const OpenChat& asked) {
 std::string openai_body(std::string_view model, const ChatRequest& request,
                         const ModelFacts& facts, const Quirks& quirks, std::string_view endpoint,
                         const OpenChat* offered) {
-    json              messages = offered != nullptr ? in_words(offered->messages) : json::array();
+    json messages = offered != nullptr ? in_words(offered->messages) : json::array();
+    if (quirks.calls_in_words) {
+        messages = crucible::detail::with_calls_in_words(std::move(messages));
+    }
     const std::string tools    = offered == nullptr || offered->tool_choice == "none" ? std::string() : tools_of(*offered);
     const bool        told     = !tools.empty() && read_here(*offered, quirks);
     if (told) {
@@ -2370,6 +2373,7 @@ ChatModel* Hub::local_server(const LocalServer& server) {
         quirks.same_lots         = server.same_lots;
         quirks.tools_apart       = source.find(crucible::detail::kToolsInQuestion) != std::string::npos;
         quirks.bare_calls        = bare;
+        quirks.calls_in_words    = crucible::detail::leaves_calls_out(source);
         // Beside the API's own addresses rather than among them.
         std::string root = server.base_url;
         if (const std::string_view api = "/v1"; root.size() > api.size() && root.ends_with(api)) {

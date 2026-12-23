@@ -1218,20 +1218,37 @@ ToolResult do_edit(const ToolCall& call, const WorkshopSettings& settings) {
     }
     const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
     const std::optional<std::string> before = read_file(*file);
+    // The lines it meant to change, as the file has them.
+    const auto still_there = [&]() -> std::string {
+        std::string                  why;
+        const std::vector<EditBlock> blocks = parse_edit_blocks(call.content, why);
+        return blocks.empty() ? std::string()
+                              : relative_to_root(settings.root, *file) + " still says:\n"
+                                    + nearest_lines(split_lines(*before),
+                                                    without_line_numbers(split_lines(blocks.front().search)));
+    };
     if (before && *before == *after) {
         ToolResult same = already_so(relative_to_root(settings.root, *file));
         // Told that the file has it already, an expert that had written the
         // line it meant to change into both halves took it for put right.
-        std::string why;
-        if (const std::vector<EditBlock> blocks = parse_edit_blocks(call.content, why); !blocks.empty()) {
-            const std::string there =
-                nearest_lines(split_lines(*before), without_line_numbers(split_lines(blocks.front().search)));
+        if (const std::string there = still_there(); !there.empty()) {
             same.output = "Nothing was changed, because the lines this edit puts in are the ones it takes out. "
-                        + relative_to_root(settings.root, *file) + " still says:\n" + there
+                        + there
                         + "If that is not what was asked for, send the edit again with the new lines as the "
                           "replacement. If it is, go on to what is left of the request, or answer.";
         }
         return same;
+    }
+    // Nor is one made that takes out all a file says and puts nothing in its
+    // place. Asked to check the one line it had just written, LFM2.5 1.2B did
+    // that one time in six.
+    if (before && !trim(*before).empty() && trim(*after).empty()) {
+        ToolResult refused = failure("that edit would leave " + relative_to_root(settings.root, *file)
+                                     + " with nothing in it, so it was not made");
+        refused.output += ". " + still_there()
+                        + "If that is what was asked for, leave it as it is. If the file is to be empty or gone, "
+                          "do that with a command.";
+        return refused;
     }
     std::error_code ec;
     std::filesystem::create_directories(file->parent_path(), ec);

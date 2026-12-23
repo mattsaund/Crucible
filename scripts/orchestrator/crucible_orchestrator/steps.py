@@ -306,6 +306,16 @@ def only_looks(call):
     return True
 
 
+# What an edit puts in the place of the lines it takes out.
+PUT_IN = re.compile(r"^={7}[ \t]*\n(.*?)^>{7}", re.M | re.S)
+
+
+def puts_in(call):
+    """All the text a WRITE or an EDIT puts into its file."""
+    content = call.get("content") or ""
+    return "".join(PUT_IN.findall(content)) if call.get("kind") == "edit" else content
+
+
 def signature(call, root=""):
     """What makes two calls the same, or None for one that can rightly be made again."""
     kind = call.get("kind", "")

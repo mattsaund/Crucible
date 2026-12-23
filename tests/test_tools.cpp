@@ -155,6 +155,24 @@ TEST(a_file_written_as_it_already_is_was_not_changed) {
     CHECK(result.output.find("a.txt still says:\n2\ttwo\nIf that is not what was asked for") != std::string::npos);
     CHECK(std::filesystem::last_write_time(dir.path() / "a.txt") == written);
 
+    // Nor by one that takes out all it says and puts nothing in its place,
+    // which is how a small model spoiled a file it was asked to look over.
+    for (const char* nothing : {"", "  \n"}) {
+        call.content = std::string("<<<<<<< SEARCH\none\ntwo\n=======\n") + nothing + "\n>>>>>>> REPLACE\n";
+        result = tools::run_tool(call, settings, {}, {});
+        CHECK(!result.ok);
+        CHECK(result.changed.empty());
+        CHECK_EQ(result.summary, std::string("that edit would leave a.txt with nothing in it, so it was not made"));
+        CHECK(result.output.find("a.txt still says:\n1\tone\n2\ttwo\nIf that is what was asked for, leave it") != std::string::npos);
+    }
+    CHECK(std::filesystem::last_write_time(dir.path() / "a.txt") == written);
+    // A line of it may go, and an empty file may be filled.
+    std::ofstream(dir.path() / "c.txt") << "one\ntwo\n";
+    call.argument = "c.txt";
+    call.content  = "<<<<<<< SEARCH\ntwo\n=======\n>>>>>>> REPLACE\n";
+    CHECK_EQ(tools::run_tool(call, settings, {}, {}).changed.size(), std::size_t{1});
+    call.argument = "a.txt";
+
     // One letter off is a change, and so is a file that was not there.
     call.kind    = tools::ToolKind::Write;
     call.content = "one\nTwo";
