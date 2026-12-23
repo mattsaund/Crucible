@@ -17,6 +17,7 @@
 #include "crucible/llm/weights.hpp"
 #include "crucible/runtime/llama_versions.hpp"
 #include "crucible/util/gguf.hpp"
+#include "crucible/util/platform.hpp"
 #include "crucible/runtime/builder.hpp"
 
 // ---------------------------------------------------------------------------
@@ -1338,3 +1339,39 @@ TEST(a_llama_cpp_without_a_backend_in_use_says_so_and_is_not_chosen_on_its_own) 
     std::ofstream(paths::runtimes_dir() / "backends" / "b99998" / cpu) << "x";
     CHECK(lacking().empty());
 }
+
+// Only glibc keeps what is freed, and a sanitizer's allocator is not glibc's.
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+namespace {
+
+/// What this process holds that is not a file's, in MiB.
+long held_mib() {
+    std::ifstream in("/proc/self/status");
+    std::string   line;
+    while (std::getline(in, line)) {
+        if (line.rfind("RssAnon:", 0) == 0) {
+            return std::stol(line.substr(8)) / 1024;
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+TEST(memory_that_was_freed_goes_back_to_the_system) {
+    // What a model's header and its words leave behind them: a hundred
+    // megabytes in small pieces, with one still in use after them all, so
+    // there is no end for the C library to cut off by itself.
+    std::vector<std::string> pieces;
+    pieces.reserve(1600);
+    for (int i = 0; i < 1600; ++i) {
+        pieces.emplace_back(std::size_t{64} << 10U, 'x');
+    }
+    const std::string last(std::size_t{100} << 10U, 'x');
+    const long        full = held_mib();
+    pieces.clear();
+    util::give_back_memory();
+    CHECK(full - held_mib() > 80);
+    CHECK_EQ(last.size(), std::size_t{100} << 10U);
+}
+#endif

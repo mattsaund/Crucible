@@ -25,6 +25,7 @@
 
 #include "crucible/llm/sampling.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/platform.hpp"
 
 namespace crucible {
 namespace {
@@ -134,6 +135,7 @@ LoadedModel::~LoadedModel() {
     }
     if (model_ != nullptr && owns_model_) {
         llama_model_free(model_);
+        util::give_back_memory();
     }
 }
 

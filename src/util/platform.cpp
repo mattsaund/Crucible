@@ -19,6 +19,9 @@
 #  if defined(__APPLE__)
 #    include <mach-o/dyld.h>
 #  endif
+#  if defined(__GLIBC__)
+#    include <malloc.h>
+#  endif
 #endif
 
 namespace crucible::util {
@@ -44,6 +47,22 @@ void use_utf8_console() {
     // Output only. The input code page belongs to whoever is reading keys, and
     // changing it from under a console already doing so would be rude.
     ::SetConsoleOutputCP(CP_UTF8);
+#endif
+}
+
+void keep_memory_small() {
+#if defined(__GLIBC__)
+    mallopt(M_ARENA_MAX, 4);
+    // Left to itself glibc raises both of these as large blocks are freed, to
+    // 32 and 64 MiB, and gives back nothing smaller from then on.
+    mallopt(M_MMAP_THRESHOLD, 8 << 20);
+    mallopt(M_TRIM_THRESHOLD, 16 << 20);
+#endif
+}
+
+void give_back_memory() {
+#if defined(__GLIBC__)
+    malloc_trim(0);
 #endif
 }
 

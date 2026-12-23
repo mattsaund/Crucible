@@ -23,6 +23,9 @@ brought up to the app.
   held the first window for two seconds. The window is drawn first now, and the
   cards answer behind it. Looking for a missing part to download happens behind
   it too.
+- **Memory goes back when a model does, on Linux.** Every load left some sixty
+  megabytes behind. Ten minutes of going from one expert to another had Crucible
+  at 3.7 GB, and the same test holds steady at under one now.
 - **Nothing you press holds the window still.** Checking for updates stopped it
   for a second, every action of an expert in a folder of 59,000 files for up to
   47 ms, and opening a long chat for 158 ms. All of it happens elsewhere now, or

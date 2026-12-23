@@ -62,6 +62,7 @@
 #include "crucible/runtime/registry.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/log.hpp"
+#include "crucible/util/platform.hpp"
 #include "crucible/util/resources.hpp"
 
 namespace crucible {
@@ -1917,6 +1918,9 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     note(std::filesystem::path(params.path).filename().string() + ": planned in " + ms(began, loading)
          + " ms, weights in " + ms(loading, weighed) + " ms (" + how + "), context in "
          + ms(weighed, contexted) + " ms, projector in " + ms(contexted, done) + " ms");
+    // Reading the file's header and its words takes a hundred megabytes that
+    // are free again by now.
+    util::give_back_memory();
     return loaded;
 }
 

@@ -29,6 +29,7 @@
 #include <thread>
 #include <vector>
 
+#include <malloc.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -40,6 +41,7 @@
 #include "crucible/serve/server.hpp"
 #include "crucible/tools/attachments.hpp"
 #include "crucible/util/http.hpp"
+#include "crucible/util/platform.hpp"
 #include "crucible/util/subprocess.hpp"
 
 using namespace crucible;
@@ -56,6 +58,19 @@ long status_field(const std::string& name) {
             return std::stol(line.substr(name.size() + 1));
         }
     }
+    return -1;
+}
+
+/// How much of the heap is in use, in MiB: what malloc handed out and has not
+/// been given back. What the process holds past this it keeps for later, which
+/// is a cost, and not a leak. -1 where the C library has no way to say.
+long in_use_mib() {
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
+    const struct mallinfo2 now = mallinfo2();
+    return static_cast<long>((now.uordblks + now.hblkhd) >> 20U);
+#endif
+#endif
     return -1;
 }
 
@@ -138,6 +153,7 @@ std::string outcome_of(const Turn& turn) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    util::keep_memory_small();   // as the program does, or this measures another one
     std::map<std::string, std::string> flags;
     for (int i = 1; i + 1 < argc; i += 2) {
         flags[argv[i]] = argv[i + 1];
@@ -237,7 +253,7 @@ int main(int argc, char** argv) {
     // Resident memory moves by a model's size as one is loaded and let go;
     // what a leak would grow is the anonymous part, the heap, which the
     // weights are not: they are a mapping of their file.
-    std::printf("turn,seconds,action,outcome,turn_ms,reply_chars,rss_mib,heap_mib,card_mib,threads,files\n");
+    std::printf("turn,seconds,action,outcome,turn_ms,reply_chars,rss_mib,heap_mib,in_use_mib,card_mib,threads,files\n");
     for (int turn = 0; Clock::now() < deadline && hangs == 0; ++turn) {
         const int step = turn % 12;
         std::string action;
@@ -309,12 +325,12 @@ int main(int argc, char** argv) {
         const long heap = status_field("RssAnon") / 1024;
         heap_first = heap_first < 0 ? heap : heap_first;
         heap_most  = std::max(heap_most, heap);
-        std::printf("%d,%.0f,%s,%s,%lld,%zu,%ld,%ld,%ld,%ld,%ld\n", turn,
+        std::printf("%d,%.0f,%s,%s,%lld,%zu,%ld,%ld,%ld,%ld,%ld,%ld\n", turn,
                     std::chrono::duration<double>(Clock::now() - started).count(), action.c_str(),
                     outcome.c_str(),
                     static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - asked).count()),
-                    last.reply.size(), status_field("VmRSS") / 1024, heap, card_mib(), status_field("Threads"),
-                    open_files());
+                    last.reply.size(), status_field("VmRSS") / 1024, heap, in_use_mib(), card_mib(),
+                    status_field("Threads"), open_files());
         std::fflush(stdout);
 
         // A new conversation now and then, as the window starts one.
