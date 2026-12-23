@@ -502,8 +502,27 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         core = run(Coming([said("RUN: sed -i s/red/blue/ page.html"), said("It is blue now."), said("DONE")], {}),
                    prompt="Make it blue")
         self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
-        core = run(Coming([said("Roses are red."), said("DONE")], {}), prompt="Write a poem")
+        core = run(Coming([said("Red."), said("DONE")], {}), prompt="Write a poem")
         self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+
+    def test_an_answer_that_is_what_was_asked_for_is_not_checked(self):
+        for prompt in ("Write a 1300 word guide to budgets with two code examples", "Write me a haiku about leaves",
+                       "Create a table of the planets and their moons", "Write a function that reverses a string",
+                       "Generate a list of ten names for a bakery"):
+            self.assertTrue(chat.asks_for_words(prompt), prompt)
+            core = run(ScriptedCore([said("Here it is, all eleven of the words that were asked for.")]), prompt=prompt)
+            self.assertEqual(core.quiet, [], prompt)
+        for prompt in ("Write a short note in README.md explaining it", "Make a small tip calculator web page",
+                       "Write a poem and save it", "Add a function that reverses a string", "Fix the list",
+                       "Write a story in story.txt", "Make the table wider", "Make our big blue title bold",
+                       "What makes a good poem?"):
+            self.assertFalse(chat.asks_for_words(prompt), prompt)
+        # One that did something on the way is, and so is a promise of it.
+        core = run(Coming([said("WRITE: haiku.txt\n```\nleaves\n```"), said("I wrote it down in a file for you, here."),
+                           said("DONE")], {"write": {"ok": True, "changed": ["haiku.txt"]}}), prompt="Write a haiku")
+        self.assertEqual(len(core.quiet), 1)
+        core = run(ScriptedCore([said("Sure, here it comes."), said("Leaves fall.")]), prompt="Write a haiku")
+        self.assertEqual(len(core.quiet), 1)
 
     def test_an_edit_reported_as_a_call_is_the_answer(self):
         write = said("WRITE: page.html\n```\ny\n```")

@@ -121,6 +121,10 @@ NUDGES = 2
 # changed nothing when it was checked is not asked a second time.
 REVIEWS = 2
 
+# How long an answer that is to be read (see asks_for_words) has to be to be
+# it, in words, and not only "Sure, here it comes".
+WORDS_FEWEST = 8
+
 # How much a model may think before its next step, in characters, once a
 # prompt that asked for work is under way. Most steps take a few thousand.
 # gpt-oss at high effort once wrote 46,000, two and a half minutes, before
@@ -426,6 +430,32 @@ JUST_ASKING = re.compile(r"\s*(what|why|how|when|where|who|which|does|do|did|is|
 def asks_for_work(prompt):
     """Whether `prompt` asks for something to be made or changed."""
     return bool(WORK_WORDS.search(prompt or "")) and not JUST_ASKING.match(prompt or "")
+
+
+# Work that is read in the reply it is written in, unless the prompt speaks of
+# somewhere to put it, or of something there to change.
+WORDS_WANTED = re.compile(
+    r"\b(?:essay|poem|haiku|sonnet|limerick|story|tale|letter|e-?mail|message|guide|tutorial|article|speech|joke|"
+    r"recipe|summary|paragraph|sentence|outline|explanation|caption|title|slogan|tweet|song|lyrics|list|table|"
+    r"function|regex|query|snippet)s?\b", re.IGNORECASE)
+PUT_SOMEWHERE = re.compile(
+    r"\b(?:files?|folders?|director(?:y|ies)|projects?|repo(?:sitor(?:y|ies))?|readme|saved?|docs?|documents?|"
+    r"pdfs?|pages?|sites?|websites?|apps?|programs?|scripts?|games?|add|fix|change|update|edit|implement|remove|"
+    r"delete|rename|refactor|replace|move|install|put)\b"
+    # "Make the table wider": one that is there.
+    r"|\b(?:the|this|that|these|those|its|my|our|your|each|every)\s+(?:[\w-]+\s+){0,2}"
+    r"(?:table|list|title|caption|function|query|snippet|paragraph)s?\b", re.IGNORECASE)
+
+
+def asks_for_words(prompt):
+    """Whether what `prompt` wants made is something to read: a poem, a
+    letter, a function to look at. The answer that holds it is all of the
+    work. Asked whether it had written its files, gpt-oss wrote a guide of
+    1,300 words a second time, into one, and a line saying so took the place
+    of the guide that somebody was reading."""
+    text = prompt or ""
+    return (asks_for_work(text) and bool(WORDS_WANTED.search(text)) and not PUT_SOMEWHERE.search(text)
+            and not steps.files_named(text))
 
 
 def actions_for(params):
@@ -988,6 +1018,7 @@ class Turn:
         looked = ran = 0        # what was only looked at, and what may have changed files itself
         before_check = ""       # what was on screen before the answer being checked
         working = workshop and asks_for_work(params.get("prompt"))
+        words = asks_for_words(params.get("prompt"))   # and all it wants is something to read
         # The files it names. Those that are not there to begin with are to be
         # made, most likely, and are looked for again before it may end.
         named = steps.look_for(root, steps.files_named(params.get("prompt"))) if workshop else {}
@@ -1005,7 +1036,7 @@ class Turn:
         # it went round once too often. Either way another round with tools on
         # offer is another call.
         final = False
-        if working and root:
+        if working and root and not words:
             self.look_around(log)
         for path in [path for path in named.values() if path][:LOOK_FILES]:
             result = self.look_at(path, log)
@@ -1231,9 +1262,11 @@ class Turn:
                     log.append({"role": "user", "content": SAID_NOTHING if workshop else NO_ANSWER})
                     continue
                 # The prompt wanted something made or changed: checked once
-                # more, out of sight, before it ends.
-                if (workshop and not final and reviews < REVIEWS and not declined
-                        and asks_for_work(params.get("prompt")) and (not reviews or edits > reviewed_at)):
+                # more, out of sight, before it ends. Not when that was
+                # something to read, and this is it.
+                if (working and not final and reviews < REVIEWS and not declined
+                        and (done or not words or len(answer.split()) < WORDS_FEWEST)
+                        and (not reviews or edits > reviewed_at)):
                     reviews += 1
                     reviewed_at = edits
                     reviewing = True
