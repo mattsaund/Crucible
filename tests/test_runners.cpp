@@ -818,6 +818,33 @@ TEST(a_runtime_is_told_how_the_model_writes_its_calls) {
     }
 }
 
+TEST(koboldcpp_is_offered_tools_where_it_hands_a_reply_on_as_it_comes) {
+    for (const char* known : {"<tool_call>", "<|tool_call>call:", "[TOOL_CALLS]", "<|tool_call_begin|>", "<｜tool▁call▁begin｜>",
+                              "<|tool_call_start|>{# CONTINUE_FINAL_MESSAGE_TAG #}"}) {
+        CHECK(!runner::detail::lines_on_koboldcpp(known));
+    }
+    // It holds these back until they are whole: LFM 2.5's, whose template is
+    // not the one it looks for, and Llama 3's, which has no mark.
+    CHECK(runner::detail::lines_on_koboldcpp("<|tool_call_start|>{{ calls }}<|tool_call_end|>"));
+    CHECK(runner::detail::lines_on_koboldcpp("<|start_header_id|> {\"name\": x, \"parameters\": y}"));
+    // gpt-oss's too, which writes lines badly and calls well.
+    CHECK(!runner::detail::lines_on_koboldcpp("<|channel|>commentary to=functions."));
+
+    const TempDir dir;
+    write(dir.path() / "m.gguf", "GGUF");
+    for (const char* id : {"koboldcpp", "llama-server", "llamafile", "ollama", "smallm"}) {
+        runner::Launch launch;
+        launch.program = dir.path() / "bin" / "program";
+        launch.model   = dir.path() / "m.gguf";
+        launch.folder  = dir.path();
+        runner::Command command;
+        std::string     error;
+        CHECK(runner::find(id)->command(launch, command, error));
+        CHECK_EQ(command.lines, std::string(id) == "koboldcpp");
+        CHECK(command.tools);
+    }
+}
+
 /// A .litertlm file as far as it is read: the list of its sections, with the
 /// one about the model in it, and that section with the tokens it is for and
 /// the chat template.

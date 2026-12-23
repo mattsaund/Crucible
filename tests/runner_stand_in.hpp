@@ -75,6 +75,19 @@ inline constexpr const char* kToolTemplate = R"({%- if tools %}{{- '<|im_start|>
 {%- endfor %}{{- '<|im_end|>\n' }}{%- endfor %}
 {%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %})";
 
+/// One in the manner of Llama 3's, whose calls have no mark. The tools stand in
+/// the first question unless the template is told otherwise.
+inline constexpr const char* kBareToolTemplate = R"({%- if not tools_in_user_message is defined %}{%- set tools_in_user_message = true %}{%- endif %}
+{%- if not tools is defined %}{%- set tools = none %}{%- endif %}
+{%- for message in messages %}{{- '<|start_header_id|>' + message.role + '<|end_header_id|>\n\n' }}
+{%- if tools and loop.first == (not tools_in_user_message) and (loop.first or loop.index == 2) %}
+{{- 'Respond in the format {"name": function name, "parameters": dictionary of argument name and its value}. Do not use variables.\n\n' }}
+{%- for tool in tools %}{{- (tool | tojson) + '\n\n' }}{%- endfor %}{%- endif %}
+{%- if message.tool_calls %}{%- set call = message.tool_calls[0].function %}
+{{- '{"name": "' + call.name + '", "parameters": ' + (call.arguments | tojson) + '}' }}
+{%- else %}{{- message.content }}{%- endif %}{{- '<|eot_id|>' }}{%- endfor %}
+{%- if add_generation_prompt %}{{- '<|start_header_id|>assistant<|end_header_id|>\n\n' }}{%- endif %})";
+
 /// What it kept beside a model: a line for every start and every question.
 inline std::vector<nlohmann::json> stand_in_log(const std::filesystem::path& model) {
     std::vector<nlohmann::json> out;

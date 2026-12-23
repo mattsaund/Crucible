@@ -3015,8 +3015,10 @@ std::vector<json> stand_in_asked(const std::filesystem::path& model) {
 TEST(an_expert_on_another_runtime_calls_tools_in_its_own_format) {
     TempDir                     models;
     const json                  call{{"name", "write_file"}, {"arguments", {{"path", "hello.txt"}, {"content", "hi there\n"}}}};
+    // SmaLLM 0.8.3 leaves the end of gpt-oss's header on the name.
+    const json                  more{{"name", "write_filejson"}, {"arguments", {{"path", "bye.txt"}, {"content", "see you\n"}}}};
     const std::filesystem::path tiny = stand_in_model(models.path() / "a" / "tiny.gguf",
-                                                      {{"calls", {call}}, {"says", "Made hello.txt."}}, kToolTemplate);
+                                                      {{"calls", {call, more}}, {"says", "Made hello.txt."}}, kToolTemplate);
     const std::filesystem::path none = stand_in_model(
         models.path() / "b" / "none.gguf", {{"untooled", "this model does not support tools"}, {"says", "In words."}}, kToolTemplate);
     Rig rig(script({reply("Never asked.")}), [&](Config& config) {
@@ -3034,9 +3036,10 @@ TEST(an_expert_on_another_runtime_calls_tools_in_its_own_format) {
     CHECK(!turn.failed);
     CHECK(has(turn.reply, "Made hello.txt."));
     CHECK_EQ(read_file(rig.project() / "hello.txt"), std::string("hi there\n"));
+    CHECK_EQ(read_file(rig.project() / "bye.txt"), std::string("see you\n"));
     std::vector<json> asked = stand_in_asked(tiny);
-    CHECK(asked.size() >= 2);
-    if (asked.size() >= 2) {
+    CHECK(asked.size() >= 3);
+    if (asked.size() >= 3) {
         // Functions, and no lines to write in the instructions. The call and
         // what came of it are in the conversation the way it made it.
         CHECK(asked[0]["tools"].is_array());
@@ -3044,6 +3047,8 @@ TEST(an_expert_on_another_runtime_calls_tools_in_its_own_format) {
         const json& messages = asked[1]["messages"];
         CHECK_EQ(messages.back().value("role", ""), std::string("tool"));
         CHECK_EQ(messages[messages.size() - 2]["tool_calls"][0]["function"]["name"], json("write_file"));
+        const json& after = asked[2]["messages"];
+        CHECK_EQ(after[after.size() - 2]["tool_calls"][0]["function"]["name"], json("write_file"));
     }
 
     // One that takes none is told the lines, from its first answer on.
@@ -3057,6 +3062,120 @@ TEST(an_expert_on_another_runtime_calls_tools_in_its_own_format) {
         CHECK(has(text_of(asked[1]["messages"][0]), "WRITE:"));
         CHECK(has(text_of(asked[2]["messages"][0]), "WRITE:"));
     }
+}
+
+TEST(a_template_that_puts_the_tools_in_the_question_is_told_to_keep_them_out) {
+    TempDir                     models;
+    const std::filesystem::path llama = stand_in_model(
+        models.path() / "a" / "llama.gguf", {{"says", "Hello."}},
+        std::string("{%- if not tools_in_user_message is defined %}{%- set tools_in_user_message = true %}{%- endif %}") + kToolTemplate);
+    const std::filesystem::path other = stand_in_model(models.path() / "b" / "other.gguf", {{"says", "Hello."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", llama);
+        local_seat(config, "writing", other);
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    CHECK_EQ(rig.ask("Say hello.", ExpertId("programming")).reply, std::string("Hello."));
+    CHECK_EQ(rig.ask("Say hello.", ExpertId("writing")).reply, std::string("Hello."));
+    std::vector<json> asked = stand_in_asked(llama);
+    CHECK_EQ(asked.size(), std::size_t{1});
+    CHECK(!asked.empty() && asked[0].contains("tools") && asked[0]["chat_template_kwargs"] == json({{"tools_in_user_message", false}}));
+    asked = stand_in_asked(other);
+    CHECK_EQ(asked.size(), std::size_t{1});
+    CHECK(!asked.empty() && asked[0].contains("tools") && !asked[0].contains("chat_template_kwargs"));
+}
+
+TEST(a_reply_that_its_server_cannot_read_is_asked_for_again) {
+    // llama.cpp's server takes "$$\\text{" for the start of a call, and gives
+    // up on the whole answer when it was none. The next one is another, and
+    // one told the lines cannot be misread.
+    TempDir                     models;
+    const std::filesystem::path once  = stand_in_model(models.path() / "a" / "once.gguf",
+                                                       {{"garbled", 1}, {"says", "It is Tokyo."}}, kToolTemplate);
+    const std::filesystem::path twice = stand_in_model(models.path() / "b" / "twice.gguf",
+                                                       {{"garbled", 3}, {"says", "It is Tokyo."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", once);
+        local_seat(config, "writing", twice);
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    for (const char* expert : {"programming", "writing"}) {
+        const Turn turn = rig.ask("What is the capital of Japan?", ExpertId(expert));
+        CHECK(!turn.failed);
+        CHECK_EQ(turn.reply, std::string("It is Tokyo."));
+        CHECK(turn.actions.empty());
+    }
+    std::vector<json> asked = stand_in_asked(once);
+    CHECK_EQ(asked.size(), std::size_t{2});
+    if (asked.size() == 2) {
+        CHECK(asked[0].contains("tools") && asked[1].contains("tools"));
+    }
+    asked = stand_in_asked(twice);
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK(asked[0].contains("tools") && asked[1].contains("tools") && !asked[2].contains("tools"));
+        CHECK(has(text_of(asked[2]["messages"][0]), "WRITE:"));
+    }
+}
+
+TEST(a_model_whose_calls_have_no_mark_is_told_of_the_tools_and_its_server_is_not) {
+    // Llama 3's. A server gives up on its replies at the first brace, or
+    // leaves the call in the answer, so its calls are read here.
+    TempDir                     models;
+    const std::filesystem::path llama = stand_in_model(
+        models.path() / "a" / "llama.gguf",
+        {{"garbled", 9}, {"untooled", "It takes no tools."},
+         {"says", "Writing it.\n\n{\"name\": \"write_file\", \"parameters\": {\"path\": \"a.css\", \"content\": \"p {}\"}}"}}, kBareToolTemplate);
+    const std::filesystem::path plain = stand_in_model(
+        models.path() / "b" / "plain.gguf",
+        {{"garbled", 9}, {"says", "It is `{\"name\": \"John\"}` in JSON."}}, kBareToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", llama);
+        local_seat(config, "writing", plain);
+        config.runtimes["gguf"] = "smallm";
+        config.tools.auto_edits = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    Turn turn = rig.ask("Make me a style sheet.", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK(!turn.actions.empty());
+    CHECK_EQ(read_file(rig.project() / "a.css"), std::string("p {}\n"));
+    CHECK(!has(turn.reply, "write_file"));
+    const std::vector<json> asked = stand_in_asked(llama);
+    CHECK(asked.size() >= 2);
+    for (const json& one : asked) {
+        CHECK(!one.contains("tools") && !one.contains("tool_choice"));
+    }
+    if (asked.size() >= 2) {
+        for (const json& one : {asked[0], asked[1]}) {
+            const std::string told = text_of(one["messages"][0]);
+            CHECK(told.starts_with("You have access to the following functions."));
+            CHECK(has(told, "\"name\": \"write_file\""));
+            CHECK(!has(told, "WRITE:"));
+        }
+        // The call goes back as one, for the template to write.
+        const json& back = asked[1]["messages"][asked[1]["messages"].size() - 2];
+        CHECK_EQ(back["tool_calls"][0]["function"]["name"], json("write_file"));
+    }
+
+    turn = rig.ask("What is a name in JSON?", ExpertId("writing"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("It is `{\"name\": \"John\"}` in JSON."));
+    CHECK_EQ(stand_in_asked(plain).size(), std::size_t{1});
 }
 
 TEST(a_chat_that_outgrew_the_context_lets_go_of_what_was_said_first) {

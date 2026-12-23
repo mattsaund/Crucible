@@ -108,6 +108,9 @@ public:
     /// Whether it reads the calls the model makes: see Command.
     bool reads_calls() const { return tools_; }
 
+    /// Whether an expert is better told the lines all the same: see Command.
+    bool wants_lines() const { return lines_; }
+
     /// What there is to say of one that was up and ended by itself, for when
     /// an answer broke off in the middle. Nothing while it runs, looked at for
     /// a moment: the connection goes just before the program does.
@@ -132,6 +135,7 @@ private:
     Ask                               ask_;
     std::string                       name_ = "default_model";
     bool                              tools_ = false;
+    bool                              lines_ = false;
     int                               port_ = 0;
     mutable std::int64_t              group_ = 0;   ///< its process group, while anything of it may be there
 

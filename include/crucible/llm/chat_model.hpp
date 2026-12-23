@@ -187,6 +187,10 @@ public:
     /// a line for each, see tools/workshop.hpp.
     virtual bool speaks_tools() { return false; }
 
+    /// Whether an expert is better told in words all the same: with tools on
+    /// offer the runtime hands a reply on only once it is whole.
+    virtual bool wants_lines() const { return false; }
+
     /// Answer a conversation in OpenAI's shape, tools and all. Refused by a
     /// model that does not speak them.
     virtual OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink);

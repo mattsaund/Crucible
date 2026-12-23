@@ -2267,6 +2267,7 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
     served.same_lots      = runner.same_lots;
     served.counts         = std::string(runner.counts);
     served.tools          = runner_.reads_calls();
+    served.lines          = runner_.wants_lines();
     return hub_.local_server(served);
 }
 

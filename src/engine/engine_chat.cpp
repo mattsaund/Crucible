@@ -623,7 +623,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         }
         ChatModel& model             = *chat->held.model;
         chat->workshop.sees_pictures = model.sees_images();
-        chat->native                 = chat->workshop.enabled && model.speaks_tools();
+        chat->native                 = chat->workshop.enabled && model.speaks_tools() && !model.wants_lines();
         chat->native_tools           = chat->native
                                            ? tools::native_tools(chat->workshop, chat->config.tools.web_search)
                                            : nlohmann::ordered_json();
@@ -967,6 +967,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         ChatResult outcome;
         json       calls     = json::array();
         bool       no_native = false;
+        bool       unread    = false;
         int        too_long  = 0;
         if (native) {
             OpenChat open;
@@ -1015,8 +1016,10 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             outcome.stats = result.stats;
             too_long      = result.too_long;
             // A template that will not take this conversation, or these tools,
-            // leaves the lines every model can be told to write.
-            no_native = result.refused || result.untemplated;
+            // leaves the lines every model can be told to write. So does a
+            // server that cannot read what comes of them.
+            unread    = result.unread;
+            no_native = result.refused || result.untemplated || unread;
             if (!no_native && too_long == 0 && !result.error.empty()) {
                 outcome.error = runner_failure(chat->expert, result.error);
             }
@@ -1090,6 +1093,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     {"output_ms", pass.output_ms},
                     {"calls", std::move(calls)},
                     {"no_native", no_native},
+                    {"unread", unread},
                     {"too_long", too_long},
                     {"reply", turn < now.turns.size() ? now.turns[turn].reply : std::string()}};
     }

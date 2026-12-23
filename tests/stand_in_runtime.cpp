@@ -22,6 +22,8 @@
 //     "calls"    what it calls first when it is offered tools, a call each
 //                time it is asked: {"name": ..., "arguments": {...}}
 //     "untooled" what it says, with HTTP 400, when it is offered any
+//     "garbled"  how many of its answers with tools on offer it cannot read
+//                itself, and gives up on after a word as llama.cpp's does
 //     "holds"    how many bytes of messages and tools its context takes. More
 //                are refused the way llama.cpp's server refuses them, or with
 //     "full"     which is what it says then
@@ -34,6 +36,7 @@
 // nothing. Every start, and every question, is a line of JSON in the file
 // started.jsonl beside the model.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -181,6 +184,19 @@ int main(int argc, char** argv) {
                        .dump()
                  + "\n\n";
         };
+        static std::atomic<int> gave_up{0};
+        if (offered && gave_up < does.value("garbled", 0)) {
+            ++gave_up;
+            res.set_content(piece({{"role", "assistant"}, {"content", "$$\\text"}}, nullptr) + "data: "
+                                + json{{"error",
+                                        {{"code", 500},
+                                         {"message", "The model produced output that does not match the expected peg-native format"},
+                                         {"type", "server_error"}}}}
+                                      .dump()
+                                + "\n\n",
+                            "text/event-stream");
+            return;
+        }
         if (!call.is_null()) {
             // Its name, and then its arguments in two halves.
             const std::string given = call.value("arguments", json::object()).dump();

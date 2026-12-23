@@ -108,6 +108,15 @@ choose from, and the terminal brought up to the app.
 - **gpt-oss's thinking stays out of its answer.** So does what it tells itself
   on the way, like "Just trust. Provide final answer.", which stood at the top
   of the answer. An answer that comes after it has lost its way is not lost.
+- **Llama 3 answers whole.** With a project open its answer ended at the first
+  brace, so one with code in it stopped there and nothing said so. It reaches
+  for a tool only when it needs one now, where its own chat template told it to
+  answer every question with a call. Llama 3.2 3B got 46 of 48 small jobs right
+  in our test where it had got 33.
+- **A call that a model writes a little wrong is still run.** Quotes it forgot to
+  escape are read where there is one way to read them, and so is a call it
+  spells out as plain text at the end of a reply. When a call cannot be run the
+  reply says why, where it said that the expert stopped without answering.
 - **Every model is asked in its own chat format.** With no project open, in the
   Bench and as the delegator, a model was asked in a format from a list inside
   llama.cpp. That list has none for Gemma 4, Muse Glimmer, Inkling 2, MiniMax,

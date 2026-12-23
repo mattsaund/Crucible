@@ -132,6 +132,12 @@ struct OpenChatResult {
     /// still be put to it the way the chat puts one (LoadedModel::chat).
     bool untemplated = false;
 
+    /// The server could not read what the model wrote as its format, a call it
+    /// got wrong or only what looked like one, and gave up on it: what was
+    /// handed on is the start of an answer that nobody has. The next may be
+    /// one it can read.
+    bool unread = false;
+
     /// The prompt, as this model reads it, is this many tokens and does not
     /// fit its context. Zero when it fits.
     int too_long = 0;
@@ -180,6 +186,19 @@ bool goes_by_its_template(const std::string& source);
 /// own format: the template writes them into the prompt, and the calls made to
 /// them. False for a template that cannot be read.
 bool speaks_tools(const std::string& source);
+
+/// Whether the calls a model with the chat template `source` makes have no
+/// mark, as Llama 3's have none: see bare_calls.hpp.
+bool calls_are_bare(std::string_view source);
+
+/// A tool call's id as OpenAI writes them: "call_" and 24 letters.
+std::string new_call_id();
+
+/// The setting of Llama 3's chat templates that, when it is false, has the
+/// tools described in the system message. Left alone they stand in the first
+/// question, under a request for "a JSON for a function call ... that best
+/// answers the given prompt", and the model calls one to say hello.
+inline constexpr const char* kToolsInQuestion = "tools_in_user_message";
 
 /// `messages` as the chat template `source` writes them when it is told how
 /// hard to think, by an effort and by thinking switched on or off as

@@ -265,18 +265,64 @@ TEST(a_server_on_this_machine_is_always_told_how_long_a_reply_may_be) {
 
 TEST(what_a_model_thought_and_did_not_show_is_in_the_time_it_took) {
     // Everything shown: from its first word to the end.
-    CHECK(wire::writing_ms(5000, 1000, 100, 0) == 1000);
-    CHECK(wire::writing_ms(5000, 1000, -1, 0) == 1000);
+    CHECK(wire::writing_ms(5000, 1000, 100, 0, 90) == 1000);
+    CHECK(wire::writing_ms(5000, 1000, -1, 0, 90) == 1000);
     // A quarter shown in a second is four seconds of writing.
-    CHECK(wire::writing_ms(5000, 1000, 100, 75) == 4000);
+    CHECK(wire::writing_ms(5000, 1000, 100, 75, 20) == 4000);
     // Never more than there was.
-    CHECK(wire::writing_ms(3000, 1000, 100, 75) == 3000);
+    CHECK(wire::writing_ms(3000, 1000, 100, 75, 20) == 3000);
     // Too little shown to go by, or nothing: all of it.
-    CHECK(wire::writing_ms(5000, 5, 100, 97) == 5000);
-    CHECK(wire::writing_ms(5000, 0, 100, 100) == 5000);
-    CHECK(wire::writing_ms(5000, 0, 0, 0) == 0);
+    CHECK(wire::writing_ms(5000, 5, 100, 97, 3) == 5000);
+    CHECK(wire::writing_ms(5000, 0, 100, 100, 0) == 5000);
+    CHECK(wire::writing_ms(5000, 0, 0, 0, 0) == 0);
     // "Paris" and the end come together, which is no speed at all.
-    CHECK(wire::writing_ms(5000, 1.5, 2, 0) == 0);
+    CHECK(wire::writing_ms(5000, 1.5, 2, 0, 1) == 0);
+}
+
+TEST(a_reply_handed_over_whole_was_written_before_it_was_seen) {
+    // KoboldCpp keeps gpt-oss's thinking and its answer until both are there,
+    // which was 700 tokens a second. A call that comes whole is the same.
+    CHECK(wire::writing_ms(600, 50, 76, 0, 3) == 600);
+    CHECK(wire::writing_ms(272, 0.7, 22, 0, 2) == 272);
+    // With the thinking before it shown as it came, the clock was running.
+    CHECK(wire::writing_ms(4600, 4500, 540, 0, 40) == 4500);
+    // A short one that came a token at a time.
+    CHECK(wire::writing_ms(300, 90, 12, 0, 4) == 90);
+    // The thinking counted and not shown, and then a call in one piece.
+    CHECK(wire::writing_ms(5000, 1, 130, 100, 1) == 5000);
+}
+
+TEST(what_a_server_leaves_on_the_name_of_a_call_is_not_part_of_it) {
+    // An expert's tools are text, in the order they were written, and those
+    // of a program that asks this one for an answer are what it sent.
+    OpenChat asked;
+    asked.tools_text = R"([{"type":"function","function":{"name":"write_file"}},
+                           {"type":"function","function":{"name":"to_json"}}])";
+    OpenChat sent;
+    sent.tools = json::parse(asked.tools_text);
+    for (const OpenChat& one : {asked, sent}) {
+        for (const char* name : {"write_file", "write_filejson", "write_fileJSON", "functions.write_file",
+                                 "functions.write_filejson", "write_file<|channel|>commentary", "write_filecommentary json",
+                                 "write_file <|constrain|>json", "write_filecode"}) {
+            CHECK_EQ(wire::function_called(name, one), std::string("write_file"));
+        }
+        CHECK_EQ(wire::function_called("to_json", one), std::string("to_json"));
+        CHECK_EQ(wire::function_called("to_jsonjson", one), std::string("to_json"));
+        // One that is not on offer is what the model called it.
+        for (const char* name : {"read_file", "write_files", "write_file_json", "functions.read_filejson", "json", ""}) {
+            CHECK_EQ(wire::function_called(name, one), std::string(name));
+        }
+    }
+    CHECK_EQ(wire::function_called("write_filejson", OpenChat{}), std::string("write_filejson"));
+}
+
+TEST(a_server_that_could_not_read_a_reply_is_told_from_one_that_would_not_be_asked) {
+    CHECK(wire::gave_up_on_reply("The model produced output that does not match the expected peg-native format"));
+    CHECK(wire::gave_up_on_reply("error parsing tool call: raw='{\"path\": }', err=invalid character '}'"));
+    CHECK(wire::gave_up_on_reply("invalid tool call arguments for \"write_file\": invalid character 'x'"));
+    CHECK(!wire::gave_up_on_reply("tools is not supported in this version"));
+    CHECK(!wire::gave_up_on_reply("Requested tokens (9000) exceed context window of 8192"));
+    CHECK(!wire::gave_up_on_reply(""));
 }
 
 TEST(a_picture_counts_toward_the_token_estimate) {

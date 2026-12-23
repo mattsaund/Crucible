@@ -470,6 +470,7 @@ bool command_koboldcpp(const Launch& launch, Command& out, std::string&) {
     } else {
         out.argv.push_back("--usevulkan");
     }
+    out.lines = detail::lines_on_koboldcpp(chat_template(launch.model));
     show_cards(launch, out);
     return true;
 }
@@ -1171,6 +1172,33 @@ CallReader call_reader(std::string_view chat_template) {
         }
     }
     return {};
+}
+
+bool lines_on_koboldcpp(std::string_view chat_template) {
+    // The mark, and what else has to be in the template for it to look for it.
+    constexpr std::array<std::array<std::string_view, 2>, 14> kKnown{{
+        {"<tool_call>", ""},
+        {"<|tool_call>", ""},
+        {"[TOOL_CALLS]", ""},
+        {"<|tool_call_begin|>", ""},
+        {"<｜tool▁call▁begin｜>", ""},
+        {"<seed:tool_call>", ""},
+        {"<minimax:tool_call>", ""},
+        {"<ifm|tool_calls>", ""},
+        {"<|content_invoke_tool_json|>", ""},
+        {"<|tool_call_start|>", "CONTINUE_FINAL_MESSAGE_TAG"},
+        {"<|START_ACTION|>", "<|START_OF_TURN_TOKEN|>"},
+        {"<tool_calls>", "[BEGIN FINAL RESPONSE]"},
+        {"<function name=\"", "<param name=\""},
+        {"<atem:function_calls>", "<|eom|>"},
+    }};
+    const auto has = [chat_template](std::string_view mark) {
+        return chat_template.find(mark) != std::string_view::npos;
+    };
+    // gpt-oss makes its calls the one way whatever it is told, and told the
+    // lines it wrote one file in six.
+    return !has("<|channel|>")
+        && std::none_of(kKnown.begin(), kKnown.end(), [&has](const auto& one) { return has(one[0]) && has(one[1]); });
 }
 
 bool knows_no_reader(std::string_view error) {

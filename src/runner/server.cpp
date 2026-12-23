@@ -501,6 +501,7 @@ bool Server::start(const Ask& ask, const Installed& version, const std::function
     ask_   = ask;
     name_  = command.model;
     tools_ = command.tools;
+    lines_ = command.lines;
     {
         const std::lock_guard<std::mutex> lock(tail_mutex_);
         tail_.clear();

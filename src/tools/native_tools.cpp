@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "crucible/llm/bare_calls.hpp"
 #include "crucible/tools/git.hpp"
 #include "crucible/tools/mcp.hpp"
 
@@ -73,6 +74,56 @@ std::optional<long> number_of(const json& arguments, std::initializer_list<const
     char*      end   = nullptr;
     const long value = std::strtol(text->c_str(), &end, 10);
     return end != text->c_str() ? std::optional<long>(value) : std::nullopt;
+}
+
+/// `text`, an object of JSON, with the quotes escaped that a model left as they
+/// are in its last string: {"code": "print("Hello")"}. Empty where what is in
+/// that string may be another argument, and there are two ways to read it.
+std::string with_quotes_escaped(std::string_view text) {
+    constexpr std::size_t kNone = std::string_view::npos;
+    const auto next = [text](std::size_t at) { return std::min(text.find_first_not_of(" \t\r\n", at), text.size()); };
+    const auto is   = [text](std::size_t at, char c) { return at < text.size() && text[at] == c; };
+    // Where the value starts of the key at `at`, or kNone when there is none.
+    const auto value_of = [&](std::size_t at) {
+        std::size_t end = at + 1;
+        while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) != 0 || text[end] == '_')) {
+            ++end;
+        }
+        return is(at, '"') && end > at + 1 && is(end, '"') && is(next(end + 1), ':') ? next(next(end + 1) + 1) : kNone;
+    };
+    std::string out;
+    std::size_t done = 0;   // how much of the text is in `out`
+    for (std::size_t at = is(next(0), '{') ? value_of(next(next(0) + 1)) : kNone; at != kNone;) {
+        if (!is(at, '"')) {
+            const std::size_t end = text.find_first_of(",[{", at);   // a number, or true
+            at = is(end, ',') ? value_of(next(end + 1)) : kNone;
+            continue;
+        }
+        const std::size_t before = done;
+        for (++at; at < text.size(); ++at) {
+            if (text[at] == '\\') {
+                ++at;
+            } else if (text[at] == '"') {
+                const std::size_t after = next(at + 1);
+                if (is(after, '}') && next(after + 1) == text.size()) {
+                    return out + std::string(text.substr(done));
+                }
+                if (const std::size_t value = is(after, ',') ? value_of(next(after + 1)) : kNone; value != kNone) {
+                    if (done != before) {
+                        return {};
+                    }
+                    at = value;
+                    break;
+                }
+                out.append(text.substr(done, at - done)).append("\\\"");
+                done = at + 1;
+            }
+        }
+        if (at >= text.size()) {
+            break;
+        }
+    }
+    return {};
 }
 
 }  // namespace
@@ -207,6 +258,9 @@ std::optional<ToolCall> call_from_native(std::string_view name, std::string_view
     json given = json::object();
     if (!arguments.empty()) {
         given = json::parse(arguments, nullptr, false);
+        if (given.is_discarded()) {
+            given = json::parse(with_quotes_escaped(arguments), nullptr, false);
+        }
         if (given.is_discarded() || !given.is_object()) {
             why = "the arguments of " + std::string(name) + " were not a JSON object";
             return std::nullopt;
@@ -528,19 +582,51 @@ std::size_t function_end(std::string_view text, std::size_t at) {
     }
 }
 
+/// Past the object `text` starts with, or npos when it has no end.
+std::size_t object_end(std::string_view text) {
+    int  depth  = 0;
+    bool quoted = false;
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        const char c = text[at];
+        if (quoted) {
+            at += c == '\\' ? 1 : 0;
+            quoted = c != '"';
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}' && --depth == 0) {
+            return at + 1;
+        }
+    }
+    return std::string_view::npos;
+}
+
+/// The call an object of JSON is: {"name": "read_file", "arguments": {...}},
+/// which Llama 3 has "parameters" in.
+std::optional<ToolCall> call_in_object(std::string_view text) {
+    std::string why;
+    if (const BareCall call = bare_call(text); !call.name.empty()) {
+        const std::string_view arguments = text.substr(call.arguments);
+        return call_from_native(function_named(call.name), arguments.substr(0, object_end(arguments)), why);
+    }
+    // The other way round, or with no arguments.
+    const json given = json::parse(text, nullptr, false);
+    if (!given.is_object() || !given.contains("name")) {
+        return std::nullopt;
+    }
+    const json arguments = given.value("arguments", json::object());
+    return call_from_native(function_named(given["name"].is_string() ? given["name"].get<std::string>() : std::string()),
+                            arguments.is_string() ? arguments.get<std::string>() : arguments.dump(), why);
+}
+
 /// The call inside a <tool_call> block, as a name and arguments.
 std::optional<ToolCall> call_in_block(std::string_view body) {
     body = trimmed(body);
     std::string why;
     // Hermes: {"name": "read_file", "arguments": {...}}
     if (!body.empty() && body.front() == '{') {
-        const json given = json::parse(body, nullptr, false);
-        if (given.is_discarded() || !given.is_object() || !given.contains("name")) {
-            return std::nullopt;
-        }
-        const json arguments = given.value("arguments", json::object());
-        return call_from_native(function_named(given["name"].is_string() ? given["name"].get<std::string>() : std::string()),
-                                arguments.is_string() ? arguments.get<std::string>() : arguments.dump(), why);
+        return call_in_object(body);
     }
     // Qwen: <function=read_file><parameter=path>app.js</parameter></function>
     if (const std::size_t named = body.find(kFunctionOpen); named != std::string_view::npos) {
@@ -807,18 +893,21 @@ bool starts_a_line(std::string_view text, std::size_t at) {
     return said == std::string_view::npos || text[said] == '\n';
 }
 
-/// The tool whose name the tag at `at` has, or empty. Not the ones named by a
-/// single word: a page may have a <click> in it, and a <git>.
+/// The tools that nothing else is called: all but the ones named by a single
+/// word.
+constexpr std::string_view kToolNames[] = {
+    "list_files",  "read_file",  "find_in_files", "write_file",   "edit_file",    "render_page",
+    "run_command", "run_python", "start_process", "process_logs", "stop_process", "fetch_url",
+    "web_search",  "move_mouse", "type_text",     "press_key",    "use_tool",     "hand_off"};
+
+/// The tool whose name the tag at `at` has, or empty. A page may have a
+/// <click> in it, and a <git>.
 std::string_view tool_tag(std::string_view text, std::size_t at) {
-    static constexpr std::string_view kNames[] = {
-        "list_files",    "read_file",    "find_in_files", "write_file", "edit_file",  "render_page",
-        "run_command",   "run_python",   "start_process", "process_logs", "stop_process", "fetch_url",
-        "web_search",    "move_mouse",   "type_text",     "press_key",  "use_tool",   "hand_off"};
     if (text.substr(at, 1) != "<") {
         return {};
     }
     const std::string_view rest = text.substr(at + 1);
-    for (const std::string_view name : kNames) {
+    for (const std::string_view name : kToolNames) {
         const std::string_view after = rest.substr(0, name.size()) == name ? rest.substr(name.size()) : std::string_view("?");
         if (after.empty() || std::string_view(" \t\r\n/>").find(after.front()) != std::string_view::npos) {
             return name;
@@ -877,6 +966,36 @@ std::optional<ToolCall> call_in_a_tag(std::string_view text, std::size_t at) {
     }
     std::string why;
     return call_from_native(name, arguments.dump(), why);
+}
+
+/// Where the first call with nothing to mark it starts a line, outside a
+/// fence: Llama 3's, see bare_calls.hpp.
+std::size_t bare_call_at(std::string_view text, const std::vector<FenceLine>& fences) {
+    for (std::size_t at = text.find('{'); at != std::string_view::npos; at = text.find('{', at + 1)) {
+        if (!bare_call(text.substr(at)).name.empty() && starts_a_line(text, at) && !in_a_fence(fences, 0, at)) {
+            return at;
+        }
+    }
+    return std::string_view::npos;
+}
+
+/// The call the objects from the one at `at` ask for, with nothing but a mark
+/// between them to the end of the reply.
+std::optional<ToolCall> call_in_objects(std::string_view text, std::size_t at) {
+    std::optional<ToolCall> call;
+    for (std::string_view rest = text.substr(std::min(at, text.size())); !rest.empty();) {
+        const std::size_t end = bare_call(rest).name.empty() ? std::string_view::npos : object_end(rest);
+        std::optional<ToolCall> one = end == std::string_view::npos ? std::nullopt : call_in_object(rest.substr(0, end));
+        if (!one) {
+            return std::nullopt;
+        }
+        take(call, std::move(one));
+        rest = trimmed(rest.substr(end));
+        if (!rest.empty() && (rest.front() == ';' || rest.front() == ',')) {
+            rest = trimmed(rest.substr(1));
+        }
+    }
+    return call;
 }
 
 /// Whether nothing is said after the last tag in `block`.
@@ -974,6 +1093,14 @@ std::optional<CallInText> call_in_text(std::string_view answer) {
         block = text.find(kBlockOpen, block + kBlockOpen.size());
     }
 
+    // Llama 3, whose calls have no mark, on a server that takes one for a call
+    // only where the reply starts with it.
+    if (const std::size_t at = bare_call_at(text, fences); at != std::string_view::npos) {
+        if (std::optional<ToolCall> call = call_in_objects(text, at)) {
+            return CallInText{std::move(*call), std::string(trimmed(text.substr(0, at)))};
+        }
+    }
+
     // gpt-oss: ...to=functions.read_file <|constrain|>json<|message|>{...}<|call|>
     constexpr std::string_view kChannel = "to=functions.";
     constexpr std::string_view kMessage = "<|message|>";
@@ -1007,7 +1134,14 @@ std::optional<CallInText> call_in_text(std::string_view answer) {
 }
 
 std::size_t start_of_a_call(std::string_view answer) {
-    std::size_t first = tool_tag_from(answer, fence_lines(answer), 0);
+    const std::vector<FenceLine> fences = fence_lines(answer);
+    std::size_t                  first  = tool_tag_from(answer, fences, 0);
+    if (const std::size_t at = bare_call_at(answer, fences); at < first) {
+        const std::string_view name = bare_call(answer.substr(at)).name;
+        if (std::find(std::begin(kToolNames), std::end(kToolNames), name) != std::end(kToolNames)) {
+            first = at;
+        }
+    }
     for (const std::string_view mark : {kBlockOpen, std::string_view("<|tool_call_start|>"), kFunctionOpen}) {
         first = std::min(first, answer.find(mark));
     }

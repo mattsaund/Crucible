@@ -3248,8 +3248,11 @@ namespace {
 /// A WRITE's contents without READ's line numbers. READ shows a file as
 /// "12<tab>line", and a small model writes the numbers into it. They are READ's
 /// where the file has just that line at just that number, and so are the ones
-/// that count on from there or up to it, which are the lines it changed.
-std::string without_reads_numbers(const std::string& content, const std::string& there) {
+/// that count on from there or up to it, which are the lines it changed. And
+/// where they come under the line that READ starts with, "notes.txt:", which is
+/// no line of the file either: Llama 3.1 8B wrote both over a file it had just
+/// changed.
+std::string without_reads_numbers(const std::string& content, const std::string& there, std::string_view name) {
     struct Numbered {
         std::size_t line   = 0;
         std::size_t number = 0;
@@ -3273,9 +3276,10 @@ std::string without_reads_numbers(const std::string& content, const std::string&
         one.same = !text.empty() && one.number > 0 && one.number <= old.size() && trim(old[one.number - 1]) == text;
         found.push_back(one);
     }
-    bool any = false;
+    const bool listed = !found.empty() && found.front().line == 1 && trim(lines.front()) == trim(name) + ":";
+    bool       any    = false;
     for (std::size_t from = 0, to = 0; from < found.size(); from = to) {
-        bool same = false;
+        bool same = listed && from == 0;
         for (to = from; to < found.size() && found[to].number == found[from].number + (to - from); ++to) {
             same = same || found[to].same;
         }
@@ -3283,6 +3287,9 @@ std::string without_reads_numbers(const std::string& content, const std::string&
             lines[found[k].line].erase(0, found[k].text);
             any = true;
         }
+    }
+    if (listed) {
+        lines.erase(lines.begin());
     }
     return any ? joined(lines, !content.empty() && content.back() == '\n') : content;
 }
@@ -3299,7 +3306,7 @@ ToolCall as_meant(const ToolCall& call, const WorkshopSettings& settings) {
     ToolCall meant = call;
     if (!opens_a_block(split_lines(call.content), 0)) {
         if (there) {
-            meant.content = without_reads_numbers(call.content, *there);
+            meant.content = without_reads_numbers(call.content, *there, call.argument);
         }
         return meant;
     }

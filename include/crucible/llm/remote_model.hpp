@@ -117,7 +117,11 @@ struct Quirks {
     // A server on this machine, asked with tools on offer (Client::open_chat).
     bool no_tools         = false;  ///< refused them: Ollama, of a model it
                                     ///< knows no tools for
+    bool bare_calls       = false;  ///< is told of none: the model is, and its
+                                    ///< calls are read here. See bare_calls.hpp
     bool no_named_tool    = false;  ///< refused to be held to one of them
+    bool tools_apart      = false;  ///< its template is told to keep them out
+                                    ///< of the question: see kToolsInQuestion
 };
 
 /// Hands out the model behind a seat, and stops the requests that should stop.
@@ -156,7 +160,8 @@ public:
         bool                  off_is_none    = false;
         bool                  same_lots      = false;
         std::string           counts;
-        bool                  tools          = false;   ///< see runner::Command
+        bool                  tools          = false;   ///< see runner::Command, for these two
+        bool                  lines          = false;
     };
 
     /// The model such a server serves. Text only, with the context it was
@@ -345,6 +350,16 @@ bool takes_no_tools(std::string_view message);
 /// rather than that the reply was cut short.
 std::string unfinished_call(std::string_view message);
 
+/// Whether an error in the middle of a reply is of what the model wrote, which
+/// the server could not read as a call, and not of the request.
+bool gave_up_on_reply(std::string_view message);
+
+/// The function that a call names `name`, as the tools of `asked` have it.
+/// gpt-oss writes a call's header as `to=functions.write_file <|constrain|>json`
+/// and sometimes without the space, and a server can leave what stands around
+/// the name on it, as "write_filejson". Any other name is left as it is.
+std::string function_called(std::string_view name, const OpenChat& asked);
+
 /// The largest number in `message`. In a refusal that says a prompt does not
 /// fit that is how long it is: the other one said is the context's.
 int largest_number(std::string_view message);
@@ -352,9 +367,10 @@ int largest_number(std::string_view message);
 /// How much of a reply's time went into writing it. `whole` is from the
 /// question to the end, and `seen` from the first of it that was shown. Of its
 /// `tokens`, `hidden` were thought before that by a model that does not show
-/// its thinking and counts it: as fast as the rest, as far as can be told.
+/// its thinking and counts it: as fast as the rest, as far as can be told. One
+/// that came in a few large `pieces` was written before any of it was seen.
 /// 0 for a reply too short to say.
-double writing_ms(double whole, double seen, int tokens, int hidden);
+double writing_ms(double whole, double seen, int tokens, int hidden, int pieces);
 
 /// Learn from a refused request. True when `quirks` changed, which is the
 /// signal that sending it again is worth doing.

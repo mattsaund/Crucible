@@ -251,6 +251,9 @@ NEXT_STEP_NATIVE = ("Before you go on: what is the next step towards what was as
 # A call that could not be read as one of the tools.
 BAD_CALL = "That call could not be run: {}. Check the tool's parameters and try again."
 
+# And to the person, when it was no better the third time.
+MISFIRED = "its tool call could not be run: {}"
+
 # Said to the expert seated for a step another one handed on.
 TAKES_OVER = ("\n\nYou are taking over this request from {} for the next step: {}. The "
               "conversation so far is above. Carry on from it.")
@@ -1110,6 +1113,7 @@ class Turn:
         rushing = False         # this round follows one that thought for too long
         edits = reviewed_at = 0 # files changed so far, and when it was last checked
         refused = 0             # edits that did not go in
+        misfired = ""           # why it went no further, when it could not call a tool right
         looked = ran = 0        # what was only looked at, and what may have changed files itself
         before_check = ""       # what was on screen before the answer being checked
         checked = ""            # that answer
@@ -1131,6 +1135,7 @@ class Turn:
         touched = set()         # the files this prompt has changed
         failed = ""            # what the last action said when it failed, until it is answered
         canceled = False
+        unread = False          # the server could not read the last reply, and gave up on it
         ran_out = cut = ""      # the setting the last round came to the end of, and the reply on screen
         output_tokens = 0
         shown = ""
@@ -1175,10 +1180,19 @@ class Turn:
             used = 0 if (said.get("error") or said.get("no_native") or said.get("too_long")) else int(
                 said.get("prompt_tokens") or 0)
             if said.get("no_native") and self.native():
-                # A template that will not take this conversation: the lines
-                # every model can be told to write, for the rest of the turn.
+                # A reply the server could not read goes off the screen, and is
+                # asked for once more: the next is another one. After that, or
+                # with a template that will not take this conversation, it is
+                # the lines every model can be told to write, for the rest of
+                # the turn.
+                if said.get("answer"):
+                    self.show(reply=earlier)
+                if said.get("unread") and not unread:
+                    unread = True
+                    continue
                 self.seat = dict(self.seat, native=False, tools=self.seat.get("text_tools", ""))
                 continue
+            unread = False
             if said.get("too_long"):
                 # Longer than the context holds, whatever that was taken to be.
                 # The older exchanges go, and with nothing older to let go
@@ -1305,6 +1319,8 @@ class Turn:
                     self.answered(log, raw, CUT_OFF if ran_out else BAD_CALL.format(parsed["error"]))
                     nudges += 0 if ran_out else 1
                     if max(nudges, cuts) > NUDGES:
+                        # Not about a check that nobody saw.
+                        misfired = "" if ran_out or reviewing else MISFIRED.format(parsed["error"])
                         break
                     continue
             else:
@@ -1610,6 +1626,8 @@ class Turn:
                 why = "reached for the project with no folder open. Open one to let it work there"
             if loops > 1 and not shown:
                 why = "kept repeating itself and was stopped"
+            if misfired and why == NO_WORDS:
+                why = misfired
         if held and (why or not shown):
             # It had answered, then found more to do or was asked to face a
             # failure, and ended with nothing to read. That answer is put back,
@@ -1621,9 +1639,9 @@ class Turn:
         elif why and over and not shown:
             shown, why = "Done.", ""   # which is all it would say, asked or not
             self.show(reply=shown)
-        elif cut and answered and shown and not why:
+        elif (misfired or cut) and answered and shown and not why:
             # It stops in the middle, and nothing else would say why.
-            self.show(actions=[{"summary": "cut short: %s ran out" % cut}])
+            self.show(actions=[{"summary": misfired or "cut short: %s ran out" % cut}])
         # Finished only now, with the reply it will keep: the session is saved
         # as a turn finishes, and a turn finished before its placeholder saved
         # the raw call, which came back on resume.

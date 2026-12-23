@@ -37,6 +37,7 @@
 #include <mtmd.h>
 #endif
 
+#include "crucible/llm/bare_calls.hpp"
 #include "crucible/llm/decode.hpp"
 #include "crucible/llm/harmony.hpp"
 #include "crucible/llm/response_filter.hpp"
@@ -135,17 +136,6 @@ bool arrived(const std::string& text, std::size_t added, const std::string& tag)
     return text.find(tag, from) != std::string::npos;
 }
 
-/// A tool call's id as OpenAI writes them: "call_" and 24 letters.
-std::string new_call_id() {
-    static constexpr char kLetters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    thread_local std::mt19937_64 dice{std::random_device{}()};
-    std::string id = "call_";
-    for (int i = 0; i < 24; ++i) {
-        id += kLetters[dice() % (sizeof(kLetters) - 1)];
-    }
-    return id;
-}
-
 /// What has been handed on of an answer, given the answer as the parser
 /// reads it each time more of it comes: llama-server's deltas, worked out
 /// the way it works them out.
@@ -170,7 +160,7 @@ public:
         if (trimming_) {
             now.content.erase(0, std::min(now.content.find_first_not_of(" \t\r\n"), now.content.size()));
         }
-        now.set_tool_call_ids(ids_, new_call_id);
+        now.set_tool_call_ids(ids_, detail::new_call_id);
         std::vector<common_chat_msg_diff> diffs;
         try {
             diffs = common_chat_msg_diff::compute_diffs(shown_, now);
@@ -696,6 +686,16 @@ bool detail::speaks_tools(const std::string& source) {
     }
 }
 
+std::string detail::new_call_id() {
+    static constexpr char kLetters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    thread_local std::mt19937_64 dice{std::random_device{}()};
+    std::string id = "call_";
+    for (int i = 0; i < 24; ++i) {
+        id += kLetters[dice() % (sizeof(kLetters) - 1)];
+    }
+    return id;
+}
+
 OpenChatResult ChatModel::open_chat(const OpenChat&, const OpenChatSink&) {
     OpenChatResult result;
     result.refused = true;
@@ -752,6 +752,10 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     inputs.json_schema      = request.schema;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     const bool no_think     = tell(inputs, reasoning(), request.effort, request.thinking);
+    if (const char* source = llama_model_chat_template(model_, nullptr);
+        source != nullptr && std::strstr(source, detail::kToolsInQuestion) != nullptr) {
+        inputs.chat_template_kwargs[detail::kToolsInQuestion] = "false";
+    }
 
     // The pictures' bytes, and which message each came with: a picture's
     // place is its part of the message, in the order the parts come.
@@ -902,7 +906,8 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     }
 
     // How the answer is held and read, from the template's plan.
-    Shaping shaping;
+    Shaping                  shaping;
+    std::optional<BareCalls> bare;   ///< for one whose calls have no mark
     {
         common_params_sampling sampling;
         session->apply_sampling(sampling);
@@ -915,6 +920,13 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
                 break;
             case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
                 shaping.patterns.push_back(trigger.value);
+                if (std::string field = BareCalls::field_in(trigger.value); !field.empty()) {
+                    std::vector<std::string> functions;
+                    for (const common_chat_tool& tool : inputs.tools) {
+                        functions.push_back(tool.name);
+                    }
+                    bare.emplace(std::move(field), functions);
+                }
                 break;
             case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL:
                 shaping.patterns.push_back((trigger.value.empty() || trigger.value.front() != '^' ? "^" : "")
@@ -925,6 +937,9 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
                 shaping.triggers.push_back(trigger.token);
                 break;
             }
+        }
+        if (bare) {
+            shaping.patterns = {bare->pattern()};
         }
         shaping.shown.assign(sampling.preserved_tokens.begin(), sampling.preserved_tokens.end());
     }
@@ -1000,6 +1015,13 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         messages.emplace(std::move(parser), opening.size() >= kOpened.size()
                                                 && opening.compare(opening.size() - kOpened.size(), kOpened.size(), kOpened) == 0);
     }
+    const auto read = [&bare](common_chat_msg now) {
+        if (bare) {
+            now.content           = BareCalls::put_back(std::move(now.content));
+            now.reasoning_content = BareCalls::put_back(std::move(now.reasoning_content));
+        }
+        return now;
+    };
     common_chat_input pending;   ///< what has come and not been read yet
     std::string       said;      ///< all of the answer that was read, as the model wrote it
     if (!closing.empty()) {
@@ -1008,7 +1030,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         // as though the model had written it.
         handing.thought();
         try {
-            handing.update(session->feed(common_chat_input_tokenize(vocab, closing)), false);
+            handing.update(read(session->feed(common_chat_input_tokenize(vocab, closing))), false);
         } catch (const std::exception&) {
             // Read with what the model writes next.
         }
@@ -1023,6 +1045,13 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
                 pending.append(text, token);
             } else if (!text.empty()) {
                 pending.append(common_chat_input_tokenize(vocab, text));   // a header, its markers tokens again
+            }
+        } else if (bare) {
+            const std::string text = bare->feed(piece);
+            if (text == piece) {
+                pending.append(text, token);
+            } else if (!text.empty()) {
+                pending.append(common_chat_input(text));
             }
         } else {
             pending.append(std::string(piece), token);
@@ -1054,7 +1083,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
             }
         }
         try {
-            handing.update(session->feed(now), false);
+            handing.update(read(session->feed(now)), false);
         } catch (const std::exception&) {
             // Not readable yet: read again with what comes next.
         }
@@ -1066,9 +1095,14 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
             pending.append(common_chat_input_tokenize(vocab, left));
         }
     }
+    if (bare) {
+        if (const std::string left = bare->flush(); !left.empty()) {
+            pending.append(common_chat_input(left));
+        }
+    }
     said += pending.text;
     try {
-        handing.update(session->finish(pending), true);
+        handing.update(read(session->finish(pending)), true);
     } catch (const std::exception& finished) {
         // The end of it is in no shape the parser knows -- cut off by
         // max_tokens partway through a call, say. What was handed on stands,
@@ -1082,8 +1116,10 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
                                    + finished.what() + "\n";
             log(GGML_LOG_LEVEL_WARN, line.c_str(), user);
         }
+        // So is one that broke off at a call with no mark, whose words then go
+        // on with what was to be the call.
         const common_chat_msg& shown = handing.shown();
-        if (shown.content.empty() && shown.reasoning_content.empty() && shown.tool_calls.empty()) {
+        if (shown.tool_calls.empty() && (bare || (shown.content.empty() && shown.reasoning_content.empty()))) {
             ResponseFilter          filter;
             ResponseFilter::Piece   sorted = filter.feed(said);
             const ResponseFilter::Piece rest   = filter.flush();
@@ -1091,7 +1127,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
             whole.role              = "assistant";
             whole.reasoning_content = sorted.reasoning + rest.reasoning;
             whole.content           = sorted.answer + rest.answer;
-            handing.update(whole, true);
+            handing.update(read(std::move(whole)), true);
         } else {
             handing.update(shown, true);
         }

@@ -9,6 +9,7 @@
 #include <system_error>
 
 #include "crucible/tools/native_tools.hpp"
+#include "crucible/util/format.hpp"
 #include "crucible/util/platform.hpp"
 
 // ---------------------------------------------------------------------------
@@ -255,6 +256,14 @@ TEST(line_numbers_read_shows_do_not_go_into_the_file) {
     // The first one changed, and only one of them with its number.
     CHECK_EQ(meant("README.md", "1\t# Money\n2\t\n3\tFor income.\n"), std::string("# Money\n\nFor income.\n"));
     CHECK_EQ(meant("README.md", "# Budget\n3\tFor income.\n"), std::string("# Budget\nFor income.\n"));
+    // Under the line READ starts with, whatever has become of the lines, and
+    // that line goes with them. Llama 3.1 8B did it to a file it had changed.
+    CHECK_EQ(meant("README.md", "README.md:\n1\t# Budget\n2\t\n3\tFor income."), std::string("# Budget\n\nFor income."));
+    CHECK_EQ(meant("README.md", "README.md:\n1\t# Money\n2\tOut\n"), std::string("# Money\nOut\n"));
+    CHECK_EQ(meant("README.md", "README.md:\n1\tREADME.md:\n2\t# Money\n"), std::string("README.md:\n# Money\n"));
+    for (const char* const own : {"README.md:\nFor income.\n", "Notes.md:\n1\tpear\n", "README.md:\n"}) {
+        CHECK_EQ(meant("README.md", own), std::string(own));
+    }
     // A table of its own numbers, in that file or in a new one, is left alone.
     for (const char* name : {"README.md", "data.tsv"}) {
         CHECK_EQ(meant(name, "1\tpear\n2\tplum\n"), std::string("1\tpear\n2\tplum\n"));
@@ -1054,6 +1063,86 @@ TEST(a_call_a_model_spelled_out_in_its_own_format_is_still_the_call) {
     CHECK(!call_in_text("```\n" + bare + "\n```").has_value());
     CHECK(!call_in_text("<function=read_file>\n<parameter=path>\na.js\n</parameter>").has_value());
     CHECK(!call_in_text("<function=delete_everything>\n</function>").has_value());
+}
+
+TEST(quotes_a_model_forgot_to_escape_in_a_call_are_read_where_there_is_one_way_to) {
+    // Llama 3.1 8B wrote {"code": "print("Hello")"} three times in eight, on a
+    // server that does not hold it to the form.
+    std::string why;
+    const auto  called = [&why](std::string_view name, std::string_view arguments) {
+        return tools::call_from_native(name, arguments, why).value_or(tools::ToolCall{});
+    };
+    CHECK_EQ(called("run_python", R"~({"code": "print("Hello, world!")"})~").content, std::string(R"~(print("Hello, world!"))~"));
+    CHECK_EQ(called("run_python", "{\n  \"code\" : \"print(\"a\\nb\", 'c')\"\n}").content, std::string("print(\"a\nb\", 'c')"));
+    CHECK_EQ(called("run_command", R"({"command": "echo "hi""})").argument, std::string(R"(echo "hi")"));
+    const tools::ToolCall page = called("write_file", R"({"path": "a.html", "content": "<p class="x">It is "{"a": 1}"</p>"})");
+    CHECK_EQ(page.argument, std::string("a.html"));
+    CHECK_EQ(page.content, std::string(R"(<p class="x">It is "{"a": 1}"</p>)"));
+    CHECK_EQ(called("edit_file", R"({"path": "a.js", "at_line": 3, "search": "x", "replace": "y = "z";"})").content,
+             std::string("<<<<<<< SEARCH line 3\nx\n=======\ny = \"z\";\n>>>>>>> REPLACE\n"));
+    // Spelled out as text it is the same call.
+    for (const char* const text : {R"~(<tool_call>{"name": "run_python", "arguments": {"code": "print("hi")"}}</tool_call>)~",
+                                   R"~({"name": "run_python", "parameters": {"code": "print("hi")"}})~"}) {
+        const auto found = tools::call_in_text(text);
+        CHECK(found.has_value() && found->call.content == R"~(print("hi"))~");
+    }
+    // What may be another argument, or ends nowhere, is not guessed at.
+    for (const char* const arguments :
+         {R"({"path": "a.json", "content": "{"name": "x", "age": "5"}"})", R"({"content": "say "hi"", "path": "a.txt"})",
+          R"({"path": "a.txt", "content": "say "hi)", R"({"path": "a.txt", "content": "say "hi""}})", R"({"path": "a.txt", "content": ["a "b""]})",
+          R"({"path": "a.txt", "content": "a\qb"})", "{\"", "{", "[]", "{\"path\": ", "say \"hi\"", "{\"path\" \"a\"}"}) {
+        CHECK(!tools::call_from_native("write_file", arguments, why).has_value());
+        CHECK_EQ(why, std::string("the arguments of write_file were not a JSON object"));
+    }
+}
+
+TEST(a_call_with_nothing_to_mark_it_is_the_call_where_a_reply_ends_on_it) {
+    // Llama 3.2 1B and 3B on SmaLLM, KoboldCpp and llama-server, all of which
+    // left these standing as the answer.
+    using tools::ToolKind;
+    using tools::call_in_text;
+    using tools::start_of_a_call;
+    const std::string edit = R"({"name": "edit_file", "parameters": {"path": "colors.txt", "search": "red", "replace": "blue", "at_line": "1"}})";
+    const std::string open = "{\n    \"type\": \"function\",\n    \"function\": {\n        \"name\": \"write_file\",\n        ";
+    const std::string whole = open + "\"parameters\": {\n            \"path\": \"a.css\",\n            \"content\": \"p {}\"\n        }\n    }\n}";
+    for (const std::string& before : {std::string(), std::string("DONE\n\n\n"), std::string("The final answer is: \n"),
+                                      std::string("p {\n  color: red;\n}\n  ")}) {
+        const auto found = call_in_text(before + edit + "\n");
+        CHECK(found.has_value());
+        if (found) {
+            CHECK(found->call.kind == ToolKind::Edit);
+            CHECK_EQ(found->call.argument, std::string("colors.txt"));
+            CHECK_EQ(found->call.content, std::string("<<<<<<< SEARCH line 1\nred\n=======\nblue\n>>>>>>> REPLACE\n"));
+            CHECK_EQ(found->call.unrun, std::string());
+            CHECK_EQ(found->prose, std::string(format::trim(before)));
+        }
+        const auto wrapped = call_in_text(before + whole);
+        CHECK(wrapped.has_value() && wrapped->call.kind == ToolKind::Write && wrapped->call.content == "p {}");
+    }
+    // Of several, however they are kept apart, the first, and the next is named.
+    for (const char* const between : {"; ", ";\n", "\n", ", ", ""}) {
+        const auto found = call_in_text(R"({"name": "list_files", "parameters": {"path": "."}})" + std::string(between) + edit);
+        CHECK(found.has_value() && found->call.kind == ToolKind::List && found->call.unrun == "EDIT: colors.txt");
+    }
+    CHECK(call_in_text(R"({"type": "function", "name": "read_file", "arguments": {"path": "a.js"}})").value().call.argument == "a.js");
+
+    // Shown, or written about, or JSON of another kind: words, and a file's.
+    for (const std::string& text :
+         {"```json\n" + edit + "\n```", "This is how one is written: " + edit, std::string(R"({"name": "react-app", "version": "1.0.0"})"),
+          std::string(R"({"name": "report", "parameters": {"text": "call"}})"), std::string("{\"name\": \"read_file\"}"),
+          std::string(R"([{"name": "read_file", "description": "Read a file", "parameters": {"type": "object"}}])"),
+          std::string(R"({"name": "read_file", "description": "Read a file", "parameters": {"type": "object"}})"),
+          std::string("{"), std::string("{}"), std::string("int main()\n{\n    return 0;\n}")}) {
+        CHECK(!call_in_text(text).has_value());
+        CHECK(start_of_a_call(text) == std::string_view::npos);
+    }
+    // One that cannot be read, or is cut off, is never the answer.
+    for (const std::string& text : {std::string(R"({"name": "write_file", "parameters": {"path": "a.txt", "content": "a\qb"}})"),
+                                    edit.substr(0, 60), edit + "\n\nThis changes red to blue.",
+                                    std::string(R"({"name": "write_file", "parameters": {"type": "object"}})"), open + "\"parameters\": {"}) {
+        CHECK(!call_in_text("Hello.\n" + text).has_value());
+        CHECK_EQ(start_of_a_call("Hello.\n" + text), std::size_t{7});
+    }
 }
 
 TEST(a_call_written_as_a_tag_of_the_tools_name_is_the_call_or_is_said_to_be_none) {

@@ -928,6 +928,23 @@ class ItsOwnToolFormat(unittest.TestCase):
         self.assertEqual(core.ran, [])
         self.assertLessEqual(len(core.sent), chat.NUDGES + 1)
         self.assertEqual(core.ended["state"], "finished")
+        # And the person is told what it was, beside anything it did say.
+        why = chat.MISFIRED.format("there is no tool called made_up")
+        self.assertEqual(core.ended["reply"], "(" + why + ")")
+        core = run(self.core(calling("made_up", "I will make it now."), *[calling("made_up") for _ in range(9)]))
+        self.assertEqual(core.reply, "I will make it now.")
+        self.assertNotIn("reply", core.ended)
+        self.assertIn(why, core.actions)
+        # One that is told so and then answers has answered.
+        core = run(self.core(calling("made_up"), said("It cannot be done.")))
+        self.assertEqual(core.reply, "It cannot be done.")
+        self.assertNotIn(why, core.actions)
+        # Nor is a check that nobody saw anything to tell of.
+        core = run(self.core(calling("write_file", path="a.txt", content="x"), said("Made a.txt."),
+                             *[calling("read_file") for _ in range(9)]), prompt="Make a.txt")
+        self.assertEqual(core.reply, "Made a.txt.")
+        self.assertLessEqual(len(core.quiet), chat.NUDGES + 1)
+        self.assertFalse([a for a in core.actions if "could not be run" in a], core.actions)
 
     def test_it_may_still_write_a_line(self):
         core = run(self.core(said("READ: notes.txt"), said("It says hello.")))
@@ -938,6 +955,15 @@ class ItsOwnToolFormat(unittest.TestCase):
         core = run(self.core(said("", no_native=True), said("READ: notes.txt"), said("It says hello.")))
         self.assertEqual(core.ran, [("read", "notes.txt")])
         self.assertTrue(core.systems[1].endswith("VERB LINES"))
+
+    def test_a_reply_the_server_could_not_read_is_asked_for_once_more_and_then_in_lines(self):
+        lost = said("$$ x", no_native=True, unread=True)
+        core = run(self.core(lost, calling("read_file", path="notes.txt"), lost, said("It says hello.")))
+        self.assertEqual((core.ran, core.reply), ([("read", "notes.txt")], "It says hello."))
+        self.assertFalse([one for one in core.systems if one.endswith("VERB LINES")])
+        core = run(self.core(lost, lost, said("READ: notes.txt"), said("It says hello.")))
+        self.assertEqual((core.ran, core.reply), ([("read", "notes.txt")], "It says hello."))
+        self.assertEqual([one.endswith("VERB LINES") for one in core.systems], [False, False, True, True])
 
     def test_a_handoff_is_a_call_and_the_next_expert_carries_on(self):
         core = run(self.core(calling("hand_off", "The page is done.", next_step="write the README for it"),

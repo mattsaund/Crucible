@@ -63,6 +63,11 @@ struct Command {
     /// is for its template to say.
     bool tools = true;
 
+    /// With tools on offer it hands a reply of this model's on only once it is
+    /// whole: nothing on screen for as long as that takes. An expert is told
+    /// the lines to write instead.
+    bool lines = false;
+
     /// What is left to do once it listens and before it is asked anything:
     /// Ollama is told of the model then. Empty for nothing.
     std::function<bool(const std::string& base, const std::function<bool()>& cancel, std::string& error)> once_up;
@@ -207,6 +212,10 @@ struct CallReader {
     std::string_view sglang = "auto";
 };
 CallReader call_reader(std::string_view chat_template);
+
+/// Whether an expert is told the lines on KoboldCpp, see Command. It hands a
+/// reply on as it comes where it knows the mark this model's calls start with.
+bool lines_on_koboldcpp(std::string_view chat_template);
 
 /// Whether `error` is of a version that has no reader by the name it was told.
 bool knows_no_reader(std::string_view error);
