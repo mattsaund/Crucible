@@ -312,16 +312,22 @@ serve::Answer Engine::serve_request(const serve::Ask& ask, const serve::Sink& si
         params.runtime = runner::kLlama;   // the one here that can, whichever runs the rest
     }
     HeldModel held = hold_served(params, holder, sink, cancel, out);
-    if (gguf && held.model != nullptr && wants_template(ask) && !held.model->speaks_tools()
-        && dynamic_cast<LoadedModel*>(held.model) == nullptr) {
-        held           = {};   // it reads no calls of this model's, and llama.cpp may
-        params.runtime = runner::kLlama;
-        held           = hold_served(params, holder, sink, cancel, out);
-    }
     if (held.model == nullptr) {
         return out;
     }
-    return serve_with(*held.model, dynamic_cast<LoadedModel*>(held.model), params, ask, sink, cancel);
+    const auto          local  = [&held] { return dynamic_cast<LoadedModel*>(held.model); };
+    const serve::Answer answer = serve_with(*held.model, local(), params, ask, sink, cancel);
+    if (gguf && answer.refused && local() == nullptr) {
+        // A runtime that reads none of this model's calls, or will not have
+        // the tools once it is asked, leaves them to llama.cpp, which may.
+        held           = {};
+        params.runtime = runner::kLlama;
+        held           = hold_served(params, holder, sink, cancel, out);
+        if (held.model != nullptr) {
+            return serve_with(*held.model, local(), params, ask, sink, cancel);
+        }
+    }
+    return answer;
 }
 
 Engine::HeldModel Engine::hold_served(const ModelParams& params, const ExpertId& holder, const serve::Sink& sink,
@@ -402,8 +408,7 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
     const auto too_long = [&out, context](int asked) {
         out.status = 400;
         out.code   = "context_length_exceeded";
-        out.error  = "This model's context is " + std::to_string(context) + " tokens, and the request is "
-                   + std::to_string(asked);
+        out.error  = crucible::detail::does_not_fit(context, asked);
         return out;
     };
     const bool      pictures  = has_pictures(ask);
@@ -467,8 +472,9 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         // is how every request was put to it before there were tools.
         answered = !(result.untemplated && !templated);
         if (answered && !result.error.empty()) {
-            out.status = result.refused ? 400 : 500;
-            out.error  = result.error;
+            out.status  = result.refused ? 400 : 500;
+            out.error   = result.error;
+            out.refused = result.refused;
         }
         stats = result.stats;
     }
@@ -478,7 +484,8 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         // only a chat template can write is refused rather than dropped, for
         // an answer to a question it never saw is no answer.
         if (templated) {
-            out.status = 400;
+            out.status  = 400;
+            out.refused = true;
             const bool        tools  = (!ask.tools.is_null() && ask.tool_choice != "none") || has_tool_turns(ask.chat);
             const std::string format = std::string(runner::format_name(runner::format_of(params.path)));
             if (tools && !params.remote() && !pictures && ask.schema.empty()) {
@@ -498,10 +505,15 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         // Measured before it is sent rather than cut to fit: a model that
         // silently loses the start of a conversation, its instructions with
         // it, answers some other question. This waits for whoever is
-        // answering with the model, since it reads the model's template.
-        const int asked = model.prompt_tokens(ask.messages);
-        if (asked >= context) {
-            return too_long(asked);
+        // answering with the model, since it reads the model's template. Of
+        // one that is asked over a connection there is only an estimate here,
+        // and it says itself when a prompt is too long. All but MLX, whose
+        // context has no end, and which is held to the one that is set.
+        const runner::Runner* const runner = params.remote() ? nullptr : runner_of(params);
+        if (local != nullptr || (runner != nullptr && runner->source == runner::Source::Trainer)) {
+            if (const int asked = model.prompt_tokens(ask.messages); asked >= context) {
+                return too_long(asked);
+            }
         }
         sink.waiting("");
 
@@ -549,6 +561,9 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         const std::string_view thinking = none ? "off" : effort.empty() ? "" : "on";
         const ChatResult result = model.chat(ChatRequest{ask.messages, params, effort, thinking}, chat_sink);
         sort(filter.flush());
+        if (result.too_long > 0) {
+            return too_long(result.too_long);
+        }
         if (!result.error.empty()) {
             out.status = 502;
             out.error  = result.error;

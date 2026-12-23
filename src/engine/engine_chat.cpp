@@ -689,8 +689,12 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         const TokenCounter counter = [&](const std::vector<ChatMessage>& what) {
             return model.prompt_tokens(what) + chat->native_tokens;
         };
+        // Down to so many tokens, or by so many when the runtime has said how
+        // long it all was: what it counts may be put right by that.
+        const int budget = params.contains("free") ? std::max(1, counter(chat->opening) - params.value("free", 0))
+                                                   : params.value("budget", 0);
         const std::size_t dropped = trim_to_budget(overflow_from_id(params.value("policy", std::string())),
-                                                   chat->opening, counter, params.value("budget", 0));
+                                                   chat->opening, counter, budget);
         const int used = counter(chat->opening);
         const int size = model.context_size();
         state_.set_context_used(std::min(used, size), size);
@@ -1021,8 +1025,11 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                 calls.push_back(json{{"id", call.id}, {"name", call.name}, {"arguments", call.arguments}});
             }
         } else {
-            outcome = model.chat(ChatRequest{messages, asked_params, effort, thinking, quick}, sink);
-            if (!outcome.error.empty()) {
+            outcome  = model.chat(ChatRequest{messages, asked_params, effort, thinking, quick}, sink);
+            too_long = outcome.too_long;
+            if (too_long > 0 && !chat->params.remote()) {
+                outcome.error.clear();   // a provider's own words are kept, for when nothing can make room
+            } else if (!outcome.error.empty()) {
                 outcome.error = runner_failure(chat->expert, std::move(outcome.error));
             }
         }
@@ -1048,7 +1055,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             }
         }
 
-        if (outcome.error.empty()) {
+        if (outcome.error.empty() && !no_native && too_long == 0) {   // a prompt it would not take was not read
             GenerationStats& stats = chat->stats;
             stats.prompt_tokens += pass.prompt_tokens;
             stats.prompt_reused += pass.prompt_reused;

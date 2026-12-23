@@ -35,7 +35,9 @@ TEST(experts_inherit_unset_fields_from_defaults) {
             "physics": { "blurb": "mechanics, relativity, quantum",
                          "model": "/tmp/physics.gguf" },
             "biology": { "blurb": "cells, genetics, physiology",
-                         "model": "/tmp/biology.gguf", "n_ctx": 999 }
+                         "model": "/tmp/biology.gguf", "n_ctx": 999 },
+            "chemistry": { "blurb": "molecules, reactions, bonds",
+                           "model": "/tmp/chemistry.gguf", "n_ctx": 8192, "temperature": 0.7 }
           }
         })";
     }
@@ -53,10 +55,16 @@ TEST(experts_inherit_unset_fields_from_defaults) {
     CHECK_EQ(biology.n_ctx, 999);
     CHECK_EQ(biology.n_gpu_layers, 7);
 
+    // So must one that is what Crucible would have used by itself.
+    const ModelParams& chemistry = config.expert("chemistry");
+    CHECK_EQ(chemistry.n_ctx, ModelParams{}.n_ctx);
+    CHECK(chemistry.temperature == ModelParams{}.temperature);
+    CHECK_EQ(chemistry.n_gpu_layers, 7);
+
     CHECK(config.has_expert("physics"));
     CHECK(config.has_expert("biology"));
-    CHECK(!config.has_expert("chemistry"));
-    CHECK_EQ(config.configured_experts().size(), std::size_t{2});
+    CHECK(!config.has_expert("history"));
+    CHECK_EQ(config.configured_experts().size(), std::size_t{3});
 }
 
 // The app and cruciblecli share one file, and each writes it whole.
@@ -599,6 +607,9 @@ TEST(saving_then_loading_round_trips_every_setting) {
     original.ui.check_updates     = false;
     original.ui.prereleases       = true;
     original.tools.auto_edits     = true;
+    for (const char* id : {"physics", "biology"}) {
+        original.experts[id] = original.defaults;   // as an expert is made
+    }
     original.experts["physics"].model = "phys.gguf";
     original.experts["biology"].model = "bio.gguf";
     // One expert deliberately differs from defaults, to prove overrides survive.

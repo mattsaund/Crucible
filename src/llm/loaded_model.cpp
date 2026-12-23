@@ -186,9 +186,15 @@ ChatResult LoadedModel::chat_as_listed(const ChatRequest& request, const ChatSin
     ChatResult             result;
     const TurnEnd&         end = turn_end();
     const detail::Aborting aborting(ctx_, sink.cancel);
+    // Measured before it is read, as open_chat does and for the same reason.
+    std::vector<llama_token> tokens = prompt_tokens(format_chat(request.messages, /*add_assistant_prefix=*/true));
+    if (static_cast<int>(tokens.size()) >= context_size()) {
+        result.too_long = static_cast<int>(tokens.size());
+        result.error    = detail::does_not_fit(context_size(), result.too_long);
+        return result;
+    }
     passing_ = request.passing;
-    if (read_prompt(format_chat(request.messages, /*add_assistant_prefix=*/true), request.params, sink.cancel,
-                    result.stats, sink.on_reading)) {
+    if (read_tokens(std::move(tokens), request.params, sink.cancel, result.stats, sink.on_reading)) {
         result.error = sample(request.params, sink.on_text, sink.cancel, {}, end, result.stats);
     } else if (result.error = failed(); result.error.empty() && !result.stats.canceled) {
         result.error = "the model could not read the prompt";
@@ -948,9 +954,10 @@ std::string LoadedModel::sample(const ModelParams& params, const TokenCallback& 
         }
 
         batch.follow(&token, 1);
-        if (batch.read() != 0) {
-            why            = failed();
-            stats.canceled = why.empty() && cancel && cancel();
+        if (const int went = batch.read(); went != 0) {
+            why             = failed();
+            stats.canceled  = why.empty() && cancel && cancel();
+            stats.hit_limit = stats.hit_limit || went == kContextFull;
             keep_what_was_read();
             break;
         }

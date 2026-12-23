@@ -127,6 +127,13 @@ choose from, and the terminal brought up to the app.
   to the end of its longest reply, or of the context, stopped in the middle with
   nothing said. One that only thought was sent to the longest reply when it was
   the context that was full.
+- **A page longer than a reply may be is written in parts.** An expert whose page
+  was cut off while it wrote it was told that its call was wrong, and sent the
+  same page again until it gave up. It is told what happened now. When the third
+  try is cut off as well, the reply says which setting to raise.
+- **A prompt that does not fit the context is not answered by halves.** With no
+  project open the model was given only the end of it, and answered that. It
+  says how long the prompt is now, and what to raise.
 - **A long chat goes on when its context is small.** What an expert's tools take
   was left out of the count, and a chat could come to where every prompt was
   refused. Now what was said first makes room, and does so for the work under
@@ -151,6 +158,9 @@ choose from, and the terminal brought up to the app.
 - **Drop-downs, sliders and the Bench chart look like the rest of the app.** The
   drop-downs were the desktop's gray boxes, the training sliders were blue, and
   the chart's labels ran past the edge.
+- **An expert's own settings in the config file always count.** One written there
+  with a context of 8192, or any other value Crucible starts out with, was given
+  what Settings, Generation had instead.
 - **Create says a model's size the way people do**, 135M and 1.2B, where it had
   numbers like 0.134515008B.
 - **The log says where the time went.** Each part of the start, each load with

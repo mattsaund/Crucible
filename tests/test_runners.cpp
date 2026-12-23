@@ -1101,6 +1101,62 @@ TEST(a_runtime_is_installed_updated_and_deleted_by_itself) {
     CHECK_EQ(left, std::size_t{0});
 }
 
+TEST(an_install_waits_for_what_was_deleted_a_moment_ago_and_is_not_refused_for_it) {
+    // What a deleted Python runtime leaves in uv's cache goes after it, under
+    // the lock a fetch takes. That is no other Crucible fetching one.
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    Published            published(dir.path() / "published");
+    if (!published.release("0.8.3")) {
+        std::printf("      skipped: tar would not pack an archive\n");
+        return;
+    }
+    const std::filesystem::path uv = runner::folder_of("uv") / "0.14.0";
+    CHECK(copy_stand_in(uv / program_name("uv")));
+    write(uv / "installed.json", json{{"version", "0.14.0"}, {"program", program_name("uv")}, {"bytes", 1000}}.dump());
+    const auto in_python = [](const std::string& id, const std::string& package) {
+        const std::filesystem::path version = runner::folder_of(id) / "1.0";
+        write(version / "python", "a program");
+        write(version / "env" / "lib" / "python3.12" / "site-packages" / (package + ".dist-info") / "METADATA", "");
+        write(version / "installed.json", json{{"version", "1.0"}, {"program", "python"}, {"bytes", 1000}}.dump());
+    };
+    in_python("transformers", "torch-2.0.0");
+    in_python("vllm", "vllm-0.35.0");
+    const auto becomes = [](const auto& so) {
+        for (int i = 0; i < 1000 && !so(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return so();
+    };
+    std::string error;
+    CHECK(runner::remove("transformers", error));
+    CHECK(becomes([&uv] { return std::filesystem::exists(uv / "cleaning"); }));
+    CHECK(runner::start_install("smallm", error));
+    const runner::Runner& smallm = *runner::find("smallm");
+    CHECK(becomes([&smallm] { return runner::status(smallm).said == "Waiting"; }));
+    CHECK(runner::status(smallm).working);
+    write(uv / "enough", "\n");
+    runner::detail::settle();
+    CHECK_EQ(runner::status(smallm).error, std::string());
+    CHECK_EQ(in_use(), std::string("0.8.3"));
+
+    // One that is waiting can be called off, and is then no error either.
+    std::filesystem::remove(uv / "cleaning");
+    std::filesystem::remove(uv / "enough");
+    in_python("transformers", "torch-2.0.0");
+    CHECK(published.release("0.8.10"));
+    CHECK(runner::remove("transformers", error));
+    CHECK(becomes([&uv] { return std::filesystem::exists(uv / "cleaning"); }));
+    CHECK(runner::start_install("smallm", error));
+    CHECK(becomes([&smallm] { return runner::status(smallm).said == "Waiting"; }));
+    runner::cancel("smallm");
+    CHECK(becomes([&smallm] { return !runner::status(smallm).working; }));
+    CHECK_EQ(runner::status(smallm).error, std::string());
+    CHECK_EQ(in_use(), std::string("0.8.3"));
+    write(uv / "enough", "\n");
+    runner::detail::settle();
+}
+
 TEST(a_download_that_is_not_the_file_published_is_not_installed) {
     const TempDir        dir;
     const ScopedDataHome home(dir.path() / "data");

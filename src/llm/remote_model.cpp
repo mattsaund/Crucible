@@ -916,8 +916,17 @@ bool over_context(std::string_view message) {
     };
     return (contains(said, "context") && any({"max_tokens", "maximum context", "context length", "context window",
                                               "context size", "completion"}))
-        // As mistral.rs, LiteRT-LM and Transformers put it.
-        || any({"kv cache capacity", "maximum number of tokens allowed", "max-model-len"});
+        // As mistral.rs, LiteRT-LM and Transformers put it, and then Claude,
+        // Grok and Groq.
+        || any({"kv cache capacity", "maximum number of tokens allowed", "max-model-len", "prompt is too long",
+                "maximum prompt length", "reduce the length of the messages"});
+}
+
+bool takes_no_tools(std::string_view message) {
+    const std::string said = format::to_lower(message);
+    return contains(said, "tool")
+        && (contains(said, "not support") || contains(said, "unsupported") || contains(said, "not enabled")
+            || contains(said, "requires --") || contains(said, "with --") || contains(said, "tool-call-parser"));
 }
 
 int largest_number(std::string_view message) {
@@ -1419,6 +1428,9 @@ public:
         // it there between its marks.
         ResponseFilter filter;
         ChatSink       plain;
+        if (sink.on_start) {
+            sink.on_start();   // it is loaded, and this is the request's own time
+        }
         plain.on_reasoning = [&](std::string_view text) { say(text, {}); };
         plain.on_text      = [&](std::string_view text) {
             const ResponseFilter::Piece piece = filter.feed(text);
@@ -1427,7 +1439,7 @@ public:
         plain.cancel = sink.cancel;
 
         const std::vector<ChatMessage> none;
-        Offered                        offered{request, sink, {}, false, 0};
+        Offered                        offered{request, sink, {}, false};
         ChatResult                     result;
         ask(ChatRequest{none, request.params, request.effort, request.thinking, request.passing}, plain, result, &offered);
         const ResponseFilter::Piece rest = filter.flush();
@@ -1438,7 +1450,7 @@ public:
         out.calls    = std::move(offered.calls);
         out.error    = std::move(result.error);
         out.refused  = offered.refused;
-        out.too_long = offered.too_long;
+        out.too_long = result.too_long;
         return out;
     }
 
@@ -1446,9 +1458,7 @@ public:
     /// last prompt at. It is a third too high for English, and in a small
     /// context that is a chat forgotten early.
     int prompt_tokens(const std::vector<ChatMessage>& messages) const override {
-        const int guess = detail::estimate_tokens(messages);
-        const std::lock_guard<std::mutex> lock(learned_);
-        return static_cast<int>(guess * counted_);
+        return put_right(detail::estimate_tokens(messages));
     }
 
     /// What the provider said, or what the model is known to have, or 128k.
@@ -1494,9 +1504,32 @@ private:
         const OpenChat&       request;
         const OpenChatSink&   sink;
         std::vector<ToolCall> calls;
-        bool                  refused  = false;   ///< the server would not be asked that way
-        int                   too_long = 0;       ///< how long the prompt was, when the context does not hold it
+        bool                  refused = false;   ///< the server would not be asked that way
     };
+
+    /// How long the prompt is by our own reckoning, before `counted_` puts it
+    /// right.
+    static int guessed(const ChatRequest& request, const Offered* offered) {
+        return offered != nullptr ? detail::estimate_offered(offered->request) : detail::estimate_tokens(request.messages);
+    }
+
+    int put_right(int guess) const {
+        const std::lock_guard<std::mutex> lock(learned_);
+        return static_cast<int>(guess * counted_);
+    }
+
+    /// A server on this machine counted a prompt at `length` that we took for
+    /// `guess`. One that counts only what it had not read before is no
+    /// measure, nor is a short prompt, much of which its template puts around
+    /// it. No byte is more than a token, and we count three of them as one.
+    void learn_length(int length, int guess) {
+        constexpr int kEnough = 200;
+        const double  counted = static_cast<double>(length) / std::max(guess, 1);
+        if (serial_ && guess >= kEnough && counted > 0.5 && counted < 4.0) {
+            const std::lock_guard<std::mutex> lock(learned_);
+            counted_ = counted;
+        }
+    }
 
     /// Ask, and again with what was learned when the request was refused for
     /// a field of it. Each quirk is learned at most once, so this cannot go
@@ -1556,14 +1589,12 @@ private:
         if (asked <= 0 || context <= 0) {
             return true;
         }
+        learn_length(asked, guessed(request, offered));
         const int room = context - asked - kSpare;
         if (room <= 0) {
             result.stats.prompt_tokens = asked;
-            result.error = "This model's context is " + std::to_string(context) + " tokens, and the request is "
-                         + std::to_string(asked);
-            if (offered != nullptr) {
-                offered->too_long = asked;
-            }
+            result.error               = crucible::detail::does_not_fit(context, asked);
+            result.too_long            = asked;
             return false;
         }
         params.max_tokens = params.max_tokens > 0 ? std::min(params.max_tokens, room) : room;
@@ -1721,11 +1752,13 @@ private:
             if (!event.text.empty()) {
                 piece();
                 answer_bytes += event.text.size();
-                // Some hand over the blank lines between the thinking and the
-                // answer as the start of the answer.
+                // Some servers on this machine hand over the blank lines
+                // between the thinking and the answer as the start of it. A
+                // first line that is set in keeps its place.
                 std::string_view text = event.text;
-                if (!any_text) {
-                    text.remove_prefix(std::min(text.find_first_not_of(" \t\r\n"), text.size()));
+                if (serial_ && !any_text) {
+                    const std::string_view blank = text.substr(0, text.find_first_not_of(" \t\r\n"));
+                    text.remove_prefix(blank.rfind('\n') + 1);   // none is npos, and one more is 0
                     any_text = !text.empty();
                 }
                 if (sink.on_text && !text.empty()) {
@@ -1815,14 +1848,9 @@ private:
                                                     (any_thought ? 0 : thought) + unseen);
         stats.prompt_ms     += whole - wrote;
         stats.output_ms     += wrote;
-        const int guess      = offered != nullptr ? detail::estimate_offered(offered->request)
-                                                  : detail::estimate_tokens(request.messages);
+        const int guess      = guessed(request, offered);
         stats.prompt_tokens  = input_tokens >= 0 ? input_tokens : guess;
-        // One that counts only what it had not read before is no measure.
-        if (const double counted = static_cast<double>(input_tokens) / guess; serial_ && counted > 0.5 && counted < 2.0) {
-            const std::lock_guard<std::mutex> lock(learned_);
-            counted_ = counted;
-        }
+        learn_length(input_tokens, guess);
         // A provider that would not say gets the same rough arithmetic the
         // prompt did, the other way up: four bytes a token for prose.
         const int written    = output_tokens >= 0 ? output_tokens : static_cast<int>((answer_bytes + call_bytes) / 4);
@@ -1867,22 +1895,24 @@ private:
                     return true;
                 }
             }
-            if (offered != nullptr && !any_piece && detail::over_context(said)) {
-                // Longer than the context holds, which it would be in words
-                // too. Whoever asked lets go of the oldest of it.
-                const int length  = detail::largest_number(said);
-                offered->too_long = length > context_known(facts) ? length : std::max(1, stats.prompt_tokens);
+            if (!any_piece && detail::over_context(said)) {
+                // Longer than the context holds. Whoever asked lets go of the
+                // oldest of it and asks again. SmaLLM does not say how long
+                // it is, and vLLM one token more than it takes, "at least".
+                const int length = detail::largest_number(said);
+                const int holds  = context_known(facts);
+                result.too_long  = length > holds + 1 ? length : std::max(holds + 1, put_right(guess));
+                learn_length(result.too_long, guess);
             } else if (offered != nullptr && !any_piece) {
                 // Whatever it was about, there is another way to ask: in
                 // words, with a line to write for each thing it can do. One
-                // that says it is the tools is asked that way from here on.
+                // that takes no tools at all is asked that way from here on.
                 const std::lock_guard<std::mutex> lock(learned_);
-                const std::string                 about = format::to_lower(said);
                 if (!offered->request.must_call.empty() && !quirks_.no_named_tool) {
                     quirks_.no_named_tool = true;
                     return true;
                 }
-                quirks_.no_tools = quirks_.no_tools || contains(about, "tool") || contains(about, "template");
+                quirks_.no_tools = quirks_.no_tools || detail::takes_no_tools(said);
                 offered->refused = true;
             }
             result.error = describe_failure(provider_, response.status, said);

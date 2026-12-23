@@ -330,6 +330,13 @@ std::set<std::pair<std::string, std::string>> packages_in(const fs::path& enviro
     return out;
 }
 
+/// Held along with fetching.lock, which alone cannot tell this Crucible from
+/// another one: a fetch here waits for a clean here. Never destroyed: see State.
+std::timed_mutex& fetching() {
+    static auto* one = new std::timed_mutex();
+    return *one;
+}
+
 /// Let uv's cache go of the packages in `had` that no environment here has any
 /// more. The cache is kept for the next version, which mostly has the same,
 /// and all of it goes, with uv and its Pythons, once nothing here is Python.
@@ -347,6 +354,10 @@ void clean_packages(const std::set<std::pair<std::string, std::string>>& had, co
         }
     }
     // One being fetched is using it: it stays, for that one to have.
+    const std::unique_lock<std::timed_mutex> ours(fetching(), std::try_to_lock);
+    if (!ours) {
+        return;
+    }
     const util::FileLock only(runners_dir() / "fetching.lock");
     if (!only) {
         return;
@@ -493,6 +504,17 @@ bool bring(std::string_view id, std::string& error) {
     State&     s    = state();
     const Stop stop = [&s] { return s.stop.load(); };
     const Say  say  = [&id](const std::string& what, double part) { note(id, {what, part, {}}); };
+    // What was deleted a moment ago may still be leaving uv's cache.
+    std::unique_lock<std::timed_mutex> ours(fetching(), std::try_to_lock);
+    if (!ours) {
+        say("Waiting", -1);
+    }
+    while (!ours && !ours.try_lock_for(std::chrono::milliseconds(100))) {
+        if (stop()) {
+            error = kStopped;
+            return false;
+        }
+    }
     // The window and cruciblecli may both be open, and both look.
     const util::FileLock only(runners_dir() / "fetching.lock");
     if (!only) {

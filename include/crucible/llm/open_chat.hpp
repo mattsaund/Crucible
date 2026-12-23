@@ -151,6 +151,10 @@ struct Embedded {
 
 namespace detail {
 
+/// What is said of a prompt of `asked` tokens that a context of `context`
+/// does not hold.
+std::string does_not_fit(int context, int asked);
+
 /// An error from a chat template in the template's own words. The Jinja
 /// engine quotes the template around the place it stopped, which means
 /// nothing to whoever sent the request, since they did not write it. Empty

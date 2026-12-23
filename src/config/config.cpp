@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
-// The Config type's own behavior: inheritance from defaults, and resolving
-// model references against the models directory.
+// The Config type's own behavior: looking an expert up, and resolving model
+// references against the models directory.
 //
 // Anything to do with the file on disk lives in config_io.cpp.
 #include "crucible/config/config.hpp"
@@ -29,31 +29,6 @@ Overflow overflow_from_id(std::string_view id) {
     if (id == "middle") { return Overflow::TruncateMiddle; }
     if (id == "stop")   { return Overflow::StopAtLimit; }
     return Overflow::RollingWindow;
-}
-
-
-void ModelParams::inherit_from(const ModelParams& base) {
-    const ModelParams pristine;  // a field still equal to this was never set
-
-    if (n_gpu_layers   == pristine.n_gpu_layers)   { n_gpu_layers   = base.n_gpu_layers; }
-    if (main_gpu       == pristine.main_gpu)       { main_gpu       = base.main_gpu; }
-    if (split_mode     == pristine.split_mode)     { split_mode     = base.split_mode; }
-    if (tensor_split.empty()) {
-        tensor_split  = base.tensor_split;
-        split_planned = base.split_planned;
-    }
-    if (n_ctx          == pristine.n_ctx)          { n_ctx          = base.n_ctx; }
-    if (n_batch        == pristine.n_batch)        { n_batch        = base.n_batch; }
-    if (n_threads      == pristine.n_threads)      { n_threads      = base.n_threads; }
-    if (flash_attn     == pristine.flash_attn)     { flash_attn     = base.flash_attn; }
-    if (temperature    == pristine.temperature)    { temperature    = base.temperature; }
-    if (top_p          == pristine.top_p)          { top_p          = base.top_p; }
-    if (top_k          == pristine.top_k)          { top_k          = base.top_k; }
-    if (min_p          == pristine.min_p)          { min_p          = base.min_p; }
-    if (repeat_penalty == pristine.repeat_penalty) { repeat_penalty = base.repeat_penalty; }
-    if (repeat_last_n  == pristine.repeat_last_n)  { repeat_last_n  = base.repeat_last_n; }
-    if (max_tokens     == pristine.max_tokens)     { max_tokens     = base.max_tokens; }
-    if (seed           == pristine.seed)           { seed           = base.seed; }
 }
 
 const ModelParams& Config::expert(const ExpertId& id) const {

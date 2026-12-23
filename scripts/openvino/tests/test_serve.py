@@ -207,6 +207,18 @@ class CallTest(unittest.TestCase):
             self.assertIsNone(self.read(text), text)
         self.assertIsNone(self.read('{"path": ', to="a"))
 
+    def test_one_that_was_cut_off_is_left_open(self):
+        for to, text in (("", '\n{"name": "a", "arguments": {"path": "x", "conte'), ("", 'call:a{path:<|"|>x'), ("a", '{"path": "x'),
+                         ("", "\n<function=a>\n<parameter=path>\nx\n</parameter>\n<parameter=content>\nhalf")):
+            self.assertEqual(serve.cut_call(to, text), ("a", "{"), text)
+        # Only the mark of its end was missing.
+        for to, text in (("", '{"name": "a", "arguments": {"path": "x"}}'), ("", 'call:a{path:<|"|>x<|"|>}'), ("a", '{"path": "x"}'),
+                         ("", "<function=a>\n<parameter=path>\nx\n</parameter>\n</function>")):
+            self.assertEqual(serve.cut_call(to, text), ("a", '{"path": "x"}'), text)
+        # It had not said which yet.
+        for text in ("", '\n{"na', "<func", "call"):
+            self.assertIsNone(serve.cut_call("", text), text)
+
     def test_which_models_calls_are_read(self):
         for template in (QWEN, HARMONY, "{{ '<|tool_call>call:' }}"):
             self.assertTrue(serve.calls_read(template))
@@ -327,6 +339,18 @@ class ServerTest(unittest.TestCase):
         got = self.events({"tools": [WRITE]})
         self.assertEqual("".join(one["choices"][0]["delta"].get("content", "") for one in got), "write a")
         self.assertEqual(got[-1]["choices"][0]["finish_reason"], "stop")
+
+    PAGE = ["<tool_call>", "\n<function=write_file>", "\n<parameter=path>\na.html\n</parameter>",
+            "\n<parameter=content>\n<h1>", "Hello", "</h1>\n</parameter>", "\n</function>", "\n</tool_call>"]
+
+    def test_a_call_that_is_cut_off_is_no_whole_one(self):
+        # Half a page went into the file as though it were all of it.
+        self.serve(Pipeline(self.PAGE, QWEN))
+        for most, given, why in ((5, "{", "length"), (8, '{"path": "a.html", "content": "<h1>Hello</h1>"}', "tool_calls")):
+            got = [one["choices"][0] for one in self.events({"tools": [WRITE], "max_tokens": most})]
+            called = [call["function"] for one in got for call in one["delta"].get("tool_calls", [])]
+            self.assertEqual(called, [{"name": "write_file", "arguments": given}])
+            self.assertEqual(got[-1]["finish_reason"], why)
 
     def test_what_came_of_a_call(self):
         self.serve(Pipeline(["Done"], QWEN))

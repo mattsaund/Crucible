@@ -390,6 +390,11 @@ TEST(a_prompt_that_does_not_fit_is_known_in_every_servers_words) {
              "1109 tokens from the input messages and 1900 tokens for the completion.",
              "Input length (4579) must be smaller than the model context length (2048).",
              "The prompt is 4599 tokens long, and the context length is 2048",
+             // And as the providers do.
+             "prompt is too long: 208310 tokens > 200000 maximum",
+             "This model's maximum prompt length is 131072 but the request contains 204800 tokens.",
+             "Please reduce the length of the messages or completion.",
+             "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
          }) {
         if (!wire::over_context(said)) {
             harness::report_failure(__FILE__, __LINE__, std::string("not known to be too long: ") + said);
@@ -410,6 +415,20 @@ TEST(a_prompt_that_does_not_fit_is_known_in_every_servers_words) {
              std::string("Sequence 3 with 4599 tokens exceeds"));
     CHECK_EQ(wire::parse_openai(R"({"error": "Input token ids are too long."})").error,
              std::string("Input token ids are too long."));
+}
+
+TEST(only_a_server_that_takes_no_tools_is_not_offered_them_again) {
+    for (const char* said : {"registry.ollama.ai/library/gemma3:270m does not support tools", "tools param requires --jinja flag",
+                             "\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set",
+                             "Please launch the api_server with --tool-call-parser if you want to use tool.",
+                             "This model takes no tools: they are not supported here"}) {
+        CHECK(wire::takes_no_tools(said));
+    }
+    // These are about what was asked, and the next request asks something else.
+    for (const char* said : {"Conversation roles must alternate (chat template)", "invalid arguments in a tool call",
+                             "tool_choice names no tool that was offered", "images are not supported", ""}) {
+        CHECK(!wire::takes_no_tools(said));
+    }
 }
 
 TEST(a_quirk_reshapes_a_chat_completions_request) {

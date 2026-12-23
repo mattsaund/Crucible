@@ -498,12 +498,13 @@ std::optional<ChatResult> LoadedModel::chat_as_told(const ChatRequest& request, 
         }
     };
     const OpenChatResult answered = open_chat(asked, to);
-    if (answered.refused || answered.untemplated || answered.too_long > 0) {
+    if (answered.refused || answered.untemplated) {
         return std::nullopt;
     }
     ChatResult result;
-    result.stats = answered.stats;
-    result.error = answered.error;
+    result.stats    = answered.stats;
+    result.error    = answered.error;
+    result.too_long = answered.too_long;
     return result;
 }
 
@@ -668,6 +669,10 @@ bool writes_tools(const common_chat_templates* templates) {
 }
 
 }  // namespace
+
+std::string detail::does_not_fit(int context, int asked) {
+    return "This model's context is " + std::to_string(context) + " tokens, and the request is " + std::to_string(asked);
+}
 
 bool detail::speaks_tools(const std::string& source) {
     if (source.empty()) {
@@ -860,8 +865,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         const int                asked  = static_cast<int>(tokens.size());
         if (asked >= context) {
             result.too_long = asked;
-            result.error    = "This model's context is " + std::to_string(context) + " tokens, and the request is "
-                            + std::to_string(asked);
+            result.error    = detail::does_not_fit(context, asked);
             return result;
         }
         if (sink.on_start) {
@@ -1249,9 +1253,10 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
             stats.hit_limit = true;
         }
         batch.follow(&token, 1);
-        if (batch.read() != 0) {
-            ended          = failed();
-            stats.canceled = ended.empty() && cancel && cancel();
+        if (const int went = batch.read(); went != 0) {
+            ended           = failed();
+            stats.canceled  = ended.empty() && cancel && cancel();
+            stats.hit_limit = stats.hit_limit || went == kContextFull;
             keep_what_was_read();
             break;
         }

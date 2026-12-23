@@ -1471,7 +1471,7 @@ TEST(a_model_on_another_runtime_is_offered_tools_as_its_template_writes_them) {
                 json{{"status", 400}, {"error", "a function cannot be asked for by name"}}, reply("One."), reply("Two."),
                 json{{"status", 400}, {"error", "Prompt length 9000 exceeds the available context size of 4096 tokens "
                                                 "(this model's maximum context length)"}},
-                refused}),
+                json{{"status", 400}, {"error", "the chat template refuses a tool result with no call before it"}}, refused}),
         python);
     if (!server.ok()) {
         skipped();
@@ -1533,8 +1533,12 @@ TEST(a_model_on_another_runtime_is_offered_tools_as_its_template_writes_them) {
     // Too long for the context is that, and no reason to ask in words. One
     // that says it takes no tools is.
     result = model->open_chat(open, sink);
-    CHECK(result.too_long > 0);
+    CHECK_EQ(result.too_long, 9000);
     CHECK(!result.refused);
+    CHECK(model->speaks_tools());
+    // Turned down for what was said, it is asked in words this once.
+    result = model->open_chat(open, sink);
+    CHECK(result.refused);
     CHECK(model->speaks_tools());
     result = model->open_chat(open, sink);
     CHECK_EQ(result.too_long, 0);
@@ -1542,7 +1546,7 @@ TEST(a_model_on_another_runtime_is_offered_tools_as_its_template_writes_them) {
     CHECK(has(result.error, "does not support tools"));
     CHECK(!model->speaks_tools());
     CHECK(model->open_chat(open, sink).refused);
-    CHECK_EQ(server.requests().size(), std::size_t{6});
+    CHECK_EQ(server.requests().size(), std::size_t{7});
 
     // Nor are any offered to a model whose template has no words for them, or
     // by a runtime that does not read its calls.
@@ -1618,6 +1622,62 @@ TEST(what_a_server_here_counts_puts_the_estimate_of_a_prompt_right) {
     // Asked in words, it is the same.
     CHECK_EQ(model->chat(ChatRequest{words, open.params, {}, {}, false}, {}).error, std::string());
     CHECK_EQ(model->prompt_tokens(words), 1200);
+}
+
+TEST(a_prompt_a_server_turns_down_is_at_least_as_long_as_it_says) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    // In llama.cpp's words, in SmaLLM's, which give no number, and in vLLM's,
+    // which give the first that is too many. A quarter of the context by our
+    // estimate, and then as much again as the refusal says.
+    TempDir        dir;
+    ScriptedServer server(
+        dir.path(),
+        script({json{{"status", 400}, {"error", "request (3000 tokens) exceeds the available context size (2048 tokens)"}},
+                json{{"status", 400}, {"error", "the prompt does not fit in the context window"}},
+                json{{"status", 400}, {"error", "This model's maximum context length is 2048 tokens. However, your prompt "
+                                                "contains at least 2049 input tokens"}},
+                json{{"content", "Read."}, {"prompt", 1100}}, json{{"content", "\n\n    Set in."}, {"prompt", 30}}}),
+        python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 2048;
+    ChatModel*                     model = hub.local_server(served);
+    const std::vector<ChatMessage> words{{"user", std::string(3000, 'x')}};
+    ModelParams                    params;
+    params.max_tokens = -1;
+    std::string shown;
+    ChatSink    sink;
+    sink.on_text = [&shown](std::string_view text) { shown += text; };
+    const auto asked = [&] { return model->chat(ChatRequest{words, params, {}, {}, false}, sink); };
+
+    ChatResult refused = asked();
+    CHECK_EQ(refused.too_long, 3000);
+    CHECK(has(refused.error, "exceeds the available context size"));
+    CHECK_EQ(model->prompt_tokens(words), 3000);
+    // What was learned before is the better guess where nothing is said.
+    CHECK_EQ(asked().too_long, 3000);
+    CHECK_EQ(asked().too_long, 3000);
+    CHECK_EQ(asked().error, std::string());
+    CHECK_EQ(model->prompt_tokens(words), 1100);
+    // The blank lines before an answer are nobody's, and what its first line
+    // is set in by is its own. A short prompt is mostly the template's.
+    const std::vector<ChatMessage> hello{{"user", "Hello"}};
+    CHECK_EQ(model->chat(ChatRequest{hello, params, {}, {}, false}, sink).error, std::string());
+    CHECK_EQ(shown, std::string("Read.    Set in."));
+    CHECK_EQ(model->prompt_tokens(words), 1100);
 }
 
 TEST(a_reply_that_comes_to_the_end_of_the_context_is_cut_short_and_not_an_error) {
@@ -2378,6 +2438,50 @@ MODEL_TEST(a_local_experts_turn_ends_where_it_writes_its_end_of_turn_out) {
     }
 }
 
+MODEL_TEST(a_model_here_says_when_its_context_is_what_ran_out) {
+    // A question of any length was read from wherever the context began to
+    // hold it, and answered as though that were all of it. A reply that came
+    // to the end of the context stopped, and nothing said why.
+    TempDir                     made;
+    const std::filesystem::path file = made.path() / "counting.gguf";
+    ScriptedModel               counting;
+    for (int i = 0; i < 60; ++i) {
+        counting.says.push_back(" n" + std::to_string(i));
+    }
+    CHECK(counting.write(file));
+    Rig rig(json{{"replies", json::array()}},
+            [&](Config& config) {
+                local_seat(config, "programming", file);
+                config.experts["programming"].n_ctx      = 2048;
+                config.experts["programming"].max_tokens = -1;
+            },
+            /*with_project=*/false, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // Its tokens are bytes, so what goes around a question can be counted.
+    const Turn whole = rig.ask("Count.", ExpertId("programming"));
+    CHECK(!whole.failed);
+    CHECK(whole.actions.empty());
+    CHECK(has(whole.reply, " n59"));
+    const int around = whole.prompt_tokens;
+    CHECK(around > 0 && around < 1900);
+
+    rig.engine().restore_history({});
+    const Turn cut = rig.ask(std::string(static_cast<std::size_t>(2048 - around - 20), 'x'), ExpertId("programming"));
+    CHECK(!cut.failed);
+    CHECK(has(cut.reply, "n5") && !has(cut.reply, "n59"));
+    CHECK_EQ(cut.actions.size(), std::size_t{1});
+    CHECK(!cut.actions.empty() && cut.actions[0].summary == "cut short: \"Context\" ran out");
+
+    rig.engine().restore_history({});
+    const Turn over = rig.ask(std::string(3000, 'x'), ExpertId("programming"));
+    CHECK(over.failed);
+    CHECK(has(over.reply, "this request does not fit: "));
+    CHECK(has(over.reply, " of 2048 tokens. Raise \"Context\" in Settings, Generation."));
+}
+
 MODEL_TEST(a_seats_effort_reaches_a_model_here_whose_template_has_no_tools) {
     // A template with no way to write tools is asked in plain turns, and those
     // told a model how hard to think in a line of its instructions, which
@@ -2925,6 +3029,50 @@ TEST(a_chat_that_outgrew_the_context_lets_go_of_what_was_said_first) {
     }
 }
 
+TEST(a_chat_with_no_folder_open_lets_go_of_what_was_said_first_as_well) {
+    // SmaLLM says that a prompt does not fit, and not how long it is. The turn
+    // ended there, with every exchange still in it, and so did each after.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(
+        models.path() / "tiny.gguf",
+        {{"holds", 3500}, {"full", "the prompt does not fit in the context window"}, {"says", "It fits now."}});
+    Rig rig(script({reply("Never asked.")}),
+            [&](Config& config) {
+                local_seat(config, "programming", model);
+                config.runtimes["gguf"]                  = "smallm";
+                config.experts["programming"].n_ctx      = 2048;
+                config.experts["programming"].max_tokens = -1;
+                bring_stand_in("0.8.3");
+            },
+            /*with_project=*/false);
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    std::vector<ChatMessage> before;
+    for (int i = 0; i < 4; ++i) {
+        before.push_back({"user", "question " + std::to_string(i) + " " + std::string(900, 'x')});
+        before.push_back({"assistant", "answer " + std::to_string(i)});
+    }
+    rig.engine().restore_history(before);
+    const Turn turn = rig.ask("And now?", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("It fits now."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    CHECK(!turn.actions.empty() && has(turn.actions[0].summary, " to stay inside the context"));
+    const std::vector<json> asked = stand_in_asked(model);
+    CHECK_EQ(asked.size(), std::size_t{2});
+    CHECK(!asked.empty() && has(text_of(asked.back()["messages"].back()), "And now?"));
+
+    // One question that is too long by itself is said to be, and which
+    // setting would make room for it.
+    rig.engine().restore_history({});
+    const Turn alone = rig.ask(std::string(4000, 'y'), ExpertId("programming"));
+    CHECK(alone.failed);
+    CHECK(has(alone.reply, "this request does not fit: "));
+    CHECK(has(alone.reply, " of 2048 tokens. Raise \"Context\" in Settings, Generation."));
+}
+
 TEST(the_api_server_offers_tools_to_a_model_on_another_runtime) {
     TempDir                     models;
     const json                  call{{"name", "get_weather"}, {"arguments", {{"city", "Paris"}}}};
@@ -2961,6 +3109,91 @@ TEST(the_api_server_offers_tools_to_a_model_on_another_runtime) {
     body["messages"].push_back({{"role", "tool"}, {"tool_call_id", message["tool_calls"][0]["id"]}, {"content", "Sunny"}});
     request.body = body.dump();
     CHECK(has(util::http::send(request).body, "Hello from the stand-in."));
+}
+
+/// Asks the API server of `rig` for a chat completion, once it listens.
+util::http::Response completion_from(Rig& rig, const json& body) {
+    CHECK(eventually([&rig] { return rig.engine().server_status().port != 0; }, 10.0));
+    util::http::Request request;
+    request.method          = "POST";
+    request.url             = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port) + "/v1/chat/completions";
+    request.timeout_seconds = 120;
+    request.headers.push_back({"Content-Type", "application/json"});
+    request.body = body.dump();
+    return util::http::send(request);
+}
+
+const json kWave = json::array({json{{"type", "function"}, {"function", {{"name", "wave"}}}}});
+
+TEST(the_api_server_leaves_a_runtime_to_say_whether_a_prompt_fits) {
+    // Our own count of a prompt for another runtime is an estimate, and a high
+    // one: a request that would have fitted was refused by it.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(models.path() / "tiny.gguf",
+                                                       {{"holds", 3000}, {"untooled", "tools are not supported here"}}, kToolTemplate);
+    Rig rig(script({}), [&](Config& config) {
+        config.server.enabled   = true;
+        config.server.port      = 0;
+        config.server.model     = model.string();
+        config.defaults.n_ctx   = 512;
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto asking = [](std::size_t length) {
+        return json{{"model", "tiny.gguf"}, {"messages", {{{"role", "user"}, {"content", std::string(length, 'x')}}}}};
+    };
+    util::http::Response answered = completion_from(rig, asking(2400));
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "Hello from the stand-in."));
+    answered = completion_from(rig, asking(6000));
+    CHECK_EQ(answered.status, 400);
+    CHECK(has(answered.body, "context_length_exceeded"));
+
+    // Tools it turns down are llama.cpp's to try, which cannot read this file.
+    // What was wrong with them is what is said then, and once it has said that
+    // it takes none, it is not asked again.
+    json tooled     = asking(20);
+    tooled["tools"] = kWave;
+    for (const char* why : {"tools are not supported here", "This model takes no tools on SmaLLM"}) {
+        answered = completion_from(rig, tooled);
+        CHECK_EQ(answered.status, 400);
+        CHECK(has(answered.body, why));
+    }
+}
+
+MODEL_TEST(the_api_server_asks_llama_cpp_when_a_runtime_turns_the_tools_down) {
+    TempDir                     models;
+    const std::filesystem::path model = models.path() / "paris.gguf";
+    ScriptedModel               script_of;
+    script_of.says          = {"Paris", "."};
+    script_of.chat_template = kToolTemplate;
+    CHECK(script_of.write(model));
+    // What the stand-in does with it, after everything llama.cpp reads.
+    std::ofstream(model, std::ios::binary | std::ios::app) << '\n' << json{{"untooled", "tools do not work here"}}.dump();
+    Rig rig(script({}),
+            [&](Config& config) {
+                config.server.enabled   = true;
+                config.server.port      = 0;
+                config.server.model     = model.string();
+                config.defaults.n_ctx   = 2048;
+                config.runtimes["gguf"] = "smallm";
+                bring_stand_in("0.8.3");
+            },
+            true, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const util::http::Response answered = completion_from(
+        rig, json{{"model", "paris.gguf"}, {"messages", {{{"role", "user"}, {"content", "The capital of France?"}}}}, {"tools", kWave}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "Paris."));
+    const std::vector<json> log = stand_in_log(model);
+    CHECK(std::any_of(log.begin(), log.end(), [](const json& one) { return one.contains("asked") && one["asked"].contains("tools"); }));
 }
 
 MODEL_TEST(the_api_server_asks_llama_cpp_for_what_only_it_can_do) {

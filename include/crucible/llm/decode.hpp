@@ -57,6 +57,10 @@ void free_context(llama_context* ctx);
 /// goes to whoever was listening before, and ends the program as it did.
 void listen_for_aborts();
 
+/// What Batch::read comes back with when the context has no room left for what
+/// is in it: llama_decode's own number for that.
+inline constexpr std::int32_t kContextFull = 1;
+
 /// The tokens of one pass, each with its place in a sequence. Holds as many
 /// as the context's batch does.
 class Batch {

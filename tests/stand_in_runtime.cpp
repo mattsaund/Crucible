@@ -11,6 +11,10 @@
 //     <program> serve <model> --host 127.0.0.1 --port <port> [--ctx ...]
 //     <program> devices
 //
+// It is uv as well, letting its cache go of packages ("cache clean ..."): it
+// writes a file called "cleaning" beside itself, and is at it until there is
+// one called "enough".
+//
 // What it does is in the model's file, as JSON after a GGUF's four letters,
 // or on the line after a GGUF's header:
 //
@@ -19,7 +23,8 @@
 //                time it is asked: {"name": ..., "arguments": {...}}
 //     "untooled" what it says, with HTTP 400, when it is offered any
 //     "holds"    how many bytes of messages and tools its context takes. More
-//                are refused the way llama.cpp's server refuses them.
+//                are refused the way llama.cpp's server refuses them, or with
+//     "full"     which is what it says then
 //     "refuses"  what it prints before it ends without having started
 //     "unread"   the same, when it is told of a reader for the model's calls
 //     "fails"    what it prints once it has answered with HTTP 500, and stays
@@ -84,6 +89,14 @@ int main(int argc, char** argv) {
         std::cout << "0  This processor  (processor, 1 GB of memory)" << std::endl;
         return 0;
     }
+    if (args[0] == "cache") {
+        const std::filesystem::path here = std::filesystem::path(argv[0]).parent_path();
+        std::ofstream(here / "cleaning") << "\n";
+        for (int i = 0; i < 1000 && !std::filesystem::exists(here / "enough", ec); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return 0;
+    }
     if (std::filesystem::exists(std::filesystem::path(argv[0]).parent_path() / "broken", ec)) {
         std::cout << "smallm: error: this version starts nothing" << std::endl;
         return 1;
@@ -132,9 +145,9 @@ int main(int argc, char** argv) {
         if (holds > 0 && given > holds) {
             res.status = 400;
             res.set_content(json{{"error",
-                                  {{"message", "request (" + std::to_string(given * 8192 / holds)
-                                                   + " tokens) exceeds the available context size (8192 tokens), "
-                                                     "try increasing it"}}}}
+                                  {{"message", does.value("full", "request (" + std::to_string(given * 8192 / holds)
+                                                                      + " tokens) exceeds the available context size "
+                                                                        "(8192 tokens), try increasing it")}}}}
                                 .dump(),
                             "application/json");
             return;

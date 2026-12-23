@@ -244,6 +244,59 @@ MODEL_TEST(a_reply_that_writes_its_end_of_turn_out_ends_there) {
     }
 }
 
+MODEL_TEST(a_reply_that_fills_the_context_is_cut_short_and_a_prompt_longer_than_it_is_not_read) {
+    ScriptedModel counting;
+    for (int i = 0; i < 40; ++i) {
+        counting.says.push_back(" n" + std::to_string(i));
+    }
+    // Asked the way its format is listed, and through its own template.
+    for (const std::string& written : {std::string(), turns("<role>' + message['role'] + '</role>", "\\n", "<role>assistant</role>")}) {
+        counting.chat_template = written;
+        const Scripted scripted(counting);
+        if (scripted.model == nullptr) {
+            return;
+        }
+        ModelParams params = scripted.params;
+        params.max_tokens  = -1;
+        std::string shown;
+        ChatSink    sink;
+        sink.on_text = [&shown](std::string_view text) { shown += text; };
+        std::vector<ChatMessage> messages{{"user", ""}};
+        const auto               ask = [&] {
+            shown.clear();
+            return scripted.model->chat(ChatRequest{messages, params, {}, {}, false}, sink);
+        };
+        const auto open = [&] {
+            OpenChat asked;
+            asked.messages = nlohmann::json::array({{{"role", "user"}, {"content", messages[0].content}}});
+            asked.params   = params;
+            return scripted.model->open_chat(asked, {});
+        };
+        // Bytes are its tokens, but for those of its script.
+        const int context = scripted.model->context_size();
+        const int around  = scripted.model->prompt_tokens(messages);
+        messages[0].content.assign(static_cast<std::size_t>(context - around - 10), 'x');
+        const ChatResult cut = ask();
+        CHECK_EQ(cut.error, std::string());
+        CHECK_EQ(cut.too_long, 0);
+        CHECK(cut.stats.hit_limit);
+        CHECK(cut.stats.prompt_tokens + cut.stats.output_tokens >= context);
+        CHECK(shown.find(" n9") != std::string::npos);
+        CHECK(open().stats.hit_limit);
+        // With room for all of it, it is not.
+        messages[0].content.assign(static_cast<std::size_t>(context - around - 60), 'x');
+        CHECK(!ask().stats.hit_limit);
+        CHECK(!open().stats.hit_limit);
+
+        messages[0].content.assign(static_cast<std::size_t>(context), 'x');
+        const ChatResult over = ask();
+        CHECK_EQ(over.too_long, context + around);
+        CHECK_EQ(over.error, detail::does_not_fit(context, context + around));
+        CHECK_EQ(shown, std::string());
+        CHECK_EQ(open().too_long, context + around);
+    }
+}
+
 MODEL_TEST(a_reply_about_an_end_of_turn_that_is_not_its_own_is_not_cut_off) {
     const auto all_of = [](const ScriptedModel& script, const std::string& whole) {
         const Scripted scripted(script, 2);

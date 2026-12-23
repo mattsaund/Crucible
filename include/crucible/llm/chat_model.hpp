@@ -130,6 +130,10 @@ struct ChatResult {
     /// an answer and must not be left on screen as one. A model that declines
     /// partway through has not half-answered.
     bool discard_partial = false;
+
+    /// Set with `error` when the model's context does not hold the prompt: how
+    /// long that is, in tokens. Nothing was asked, and a shorter one can be.
+    int too_long = 0;
 };
 
 struct OpenChat;         // these three are open_chat.hpp's

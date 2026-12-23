@@ -739,10 +739,11 @@ Config config_from_json(const json& doc, std::vector<std::string>& warnings) {
         }
 
         for (const auto& [id, entry] : entries) {
+            // What the entry leaves out is the defaults', all but the model:
+            // an expert without its own file is unfilled.
             ModelParams params = config.defaults;
             params.model.clear();
             read_model_params(*entry, params, id, warnings);
-            params.inherit_from(config.defaults);
             // A seat answered by a provider does not inherit the reply cap.
             // That default is sized for a graphics card, where a long reply
             // is minutes of waiting; a provider's model counts its thinking

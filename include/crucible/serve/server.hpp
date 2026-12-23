@@ -143,6 +143,11 @@ struct Answer {
     /// OpenAI's code for it, when it has one: "context_length_exceeded".
     std::string code;
 
+    /// Set with `error` when it is the request that will not do for this
+    /// model as it is run here, its tools for one. Nothing has been said, and
+    /// another runtime may take it. For the backend alone.
+    bool refused = false;
+
     /// An embeddings request's vectors, one for each text, in order.
     std::vector<std::vector<float>> vectors;
 };

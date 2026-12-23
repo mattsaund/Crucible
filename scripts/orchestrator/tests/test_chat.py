@@ -61,7 +61,10 @@ def parse(answer):
 
 def native(name, arguments):
     """A small stand-in for tools::call_from_native."""
-    given = json.loads(arguments or "{}")
+    try:
+        given = json.loads(arguments or "{}")
+    except ValueError:
+        return {"call": None, "error": "its arguments are not valid JSON", "attempted": "none", "search": ""}
     if name == "web_search":
         return {"call": None, "attempted": "none", "search": given["query"]}
     kinds = {"read_file": ("read", "path"), "write_file": ("write", "path"), "list_files": ("list", "path"),
@@ -166,7 +169,8 @@ class ScriptedCore:
         if method == "turn.fit":
             self.fitted = params
             dropped = self.dropped
-            while self.older >= 2 and self.used > params["budget"] and params["policy"] != "stop":
+            budget = params["budget"] if "budget" in params else self.used - params["free"]
+            while self.older >= 2 and self.used > budget and params["policy"] != "stop":
                 self.used -= 200
                 self.older -= 2
                 dropped += 2
@@ -969,10 +973,42 @@ class ItsOwnToolFormat(unittest.TestCase):
         self.assertEqual(len(core.sent[-1]), chat.RECENT)
         self.assertIn("What has been done", core.notes[-1])
 
-    def test_with_nothing_left_to_let_go_it_says_the_request_no_longer_fits(self):
+    def test_with_nothing_left_to_let_go_it_says_the_request_does_not_fit(self):
         core = run(self.core(said("", too_long=1200)))
         self.assertEqual(core.ended["state"], "failed")
-        self.assertIn("no longer fits", core.ended["reason"])
+        self.assertEqual(core.ended["reason"], 'this request does not fit: 1200 of 1000 tokens. '
+                                               'Raise "Context" in Settings, Generation.')
+
+    def half(self, answer=""):
+        """A page whose reply was cut off in the middle of the call."""
+        return said(answer, hit_limit=True, output_tokens=900,
+                    calls=[{"id": "1", "name": "write_file", "arguments": '{"path": "a.html", "content": "<h1>Hel'}])
+
+    def test_a_call_the_length_limit_cut_off_is_told_that_and_not_that_it_was_wrong(self):
+        core = run(self.core(self.half("Here it is."), calling("write_file", path="a.html", content="<h1>Hi"),
+                             said("Written.")), prompt="hello")
+        self.assertEqual(core.ran, [("write", "a.html")])
+        asked, back = core.sent[1]
+        # The half it wrote is no JSON, and no template takes that.
+        self.assertEqual(asked["tool_calls"][0]["function"], {"name": "write_file", "arguments": "{}"})
+        self.assertEqual(back, {"role": "tool", "tool_call_id": "1", "content": chat.CUT_OFF})
+        self.assertEqual(core.reply, "Here it is.\n\nWritten.")
+        # The same from one that was not cut off is a call it got wrong.
+        core = run(self.core(dict(self.half(), hit_limit=False), said("Written.")), prompt="hello")
+        self.assertEqual(core.sent[1][1]["content"], chat.BAD_CALL.format("its arguments are not valid JSON"))
+
+    def test_a_file_that_is_cut_off_each_time_is_given_up_on(self):
+        words = said("WRITE: a.html\n```\n<h1>Hel", hit_limit=True, output_tokens=900)
+        for one in (self.half(), words):
+            core = run(self.core(*[one] * 9), prompt="hello")
+            self.assertEqual(len(core.sent), 3)
+            self.assertEqual(core.ran, [])
+            self.assertEqual(core.ended["reply"], '(wrote a file until "Longest reply" ran out, each time. '
+                                                  'Raise it in Settings, Generation)')
+        # With something to read above it, that is what it says of it.
+        core = run(self.core(*[self.half("Here it is.")] * 9), prompt="hello")
+        self.assertIn('cut short: "Longest reply" ran out', core.actions)
+        self.assertTrue(core.reply.startswith("Here it is."))
 
 
 class OneRound(unittest.TestCase):
@@ -1154,18 +1190,52 @@ class Fitting(unittest.TestCase):
         # a prompt may take, which two exchanges of 200 make up for.
         core = run(ScriptedCore([said("", too_long=1100), said("Fine.")], used=700, older=6))
         self.assertEqual(core.reply, "Fine.")
-        self.assertEqual(core.fitted["budget"], 350)
+        self.assertEqual(core.fitted["free"], 350)
         self.assertEqual(core.actions, ["dropped 2 earlier exchanges to stay inside the context"])
         self.assertEqual(core.ended["state"], "finished")
         # As often as it takes, and then there is nothing left to let go.
         core = run(ScriptedCore([said("", too_long=1100)] * 5, used=700, older=6))
-        self.assertEqual(core.ended["reason"], "this request no longer fits the context: 1100 tokens")
+        self.assertEqual(core.ended["reason"], 'this request does not fit: 1100 of 1000 tokens. '
+                                               'Raise "Context" in Settings, Generation.')
         self.assertEqual(len(core.sent), 3)
         self.assertEqual(core.older, 0)
         # Nor is any for one who would rather be told.
         core = run(ScriptedCore([said("", too_long=1100), said("Never.")], used=700, older=6), overflow="stop")
         self.assertEqual(core.ended["state"], "failed")
         self.assertEqual(core.older, 6)
+        # One that turns down less than it was taken to hold holds less.
+        core = run(ScriptedCore([said("", too_long=600), said("Fine.")], used=500, older=4))
+        self.assertEqual(core.fitted["free"], 150)
+        self.assertEqual(core.older, 2)
+
+    def test_a_prompt_too_long_for_a_provider_is_shortened_and_then_somebody_elses(self):
+        full = said("", too_long=1100, error="Claude would not take the request: prompt is too long")
+        core = run(ScriptedCore([full, said("Fine.")], used=700, older=6))
+        self.assertEqual((core.reply, core.routes), ("Fine.", ["programming"]))
+        self.assertEqual(core.actions, ["dropped 2 earlier exchanges to stay inside the context"])
+        core = run(ScriptedCore([full, said("Fine.")], used=700))
+        self.assertEqual((core.reply, core.routes), ("Fine.", ["programming", "writing"]))
+        core = run(ScriptedCore([full], used=700), pinned="programming")
+        self.assertEqual(core.ended["reason"], full["error"])
+
+    def test_only_a_prompt_that_was_read_says_how_full_the_context_is(self):
+        # What one expert was asked says nothing of the next one's context, and
+        # the length of one that was turned down is a guess. Taken for how full
+        # it was, the whole chat before the prompt went for nothing.
+        for first, extra in ((calling("hand_off", next_step="write the README"), {}),
+                             (said("", error="cannot connect"), {}),
+                             (said("", no_native=True), {})):
+            core = run(ScriptedCore([dict(first, prompt_tokens=900), said("Fine.", prompt_tokens=300)],
+                                    seat={"native": True, "text_tools": "\n\nTOOLS"}, used=500, older=4, **extra))
+            self.assertEqual(core.reply, "Fine.", first)
+            self.assertEqual(core.older, 4, first)
+
+    def test_a_note_for_the_next_round_waits_for_one_that_reads_it(self):
+        for turned_down in (said("", too_long=1100), said("", no_native=True)):
+            core = run(ScriptedCore([said("again again", looped=True), turned_down, said("Plainly."), said("DONE")],
+                                    seat={"native": True, "text_tools": "\n\nTOOLS"}, used=700, older=6))
+            self.assertTrue(core.systems[2].endswith(chat.REPEATED_ITSELF))
+            self.assertEqual(core.reply, "Plainly.")
 
     def test_work_under_way_takes_the_room_of_what_was_said_before_it(self):
         # Past six hundred of the thousand it is crowded. The chat's older

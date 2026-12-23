@@ -580,6 +580,18 @@ def as_done(function):
     return steps.line("I %s %s." % (words, what) if what else "I %s." % words, 200)
 
 
+def whole(arguments):
+    """A call's arguments as they go back to the model that made it. Half of
+    them, from a reply that was cut off, is no JSON, and a chat template takes
+    nothing else: the call is kept, and what it was given is not."""
+    try:
+        if isinstance(json.loads(arguments or ""), dict):
+            return arguments
+    except ValueError:
+        pass
+    return "{}"
+
+
 def plain(log):
     """The turn's messages for a model that does not read tool calls: a call
     as a line of what it did, and what came back as the next thing said."""
@@ -606,7 +618,7 @@ def dropped_note(dropped):
 NO_WORDS = "stopped without answering"
 
 
-def unanswered(shown, parsed, ran_out, spent=True):
+def unanswered(shown, parsed, ran_out, spent=True, halfway=False):
     """Why a turn that ended has no answer to show, or "" when it has one.
 
     Three ways to get here, and they want different things said. A reasoning
@@ -618,7 +630,8 @@ def unanswered(shown, parsed, ran_out, spent=True):
     or "SEARCH: ..." is the one thing that must never be shown as an answer --
     it reads as the expert having said something. Naming the wrong reason
     sends the reader to the wrong setting. `ran_out` is the one the last round
-    came to the end of, if it did.
+    came to the end of, if it did, and `halfway` when that was in the middle
+    of a file each time it was written.
     """
     call = parsed.get("call")
     asked_to_act = bool(call) and call.get("kind") in PROJECT_VERBS
@@ -634,6 +647,8 @@ def unanswered(shown, parsed, ran_out, spent=True):
                 '"Actions per prompt" in Settings, Tools')
     if asked_to_search:
         return 'kept searching instead of answering. Raise "Searches per prompt" in Settings, Tools'
+    if ran_out and halfway:
+        return "wrote a file until %s ran out, each time. Raise it in Settings, Generation" % ran_out
     if ran_out:
         return ('thought until %s ran out. Raise it in Settings, Generation, or '
                 'lower the effort' % ran_out)
@@ -672,8 +687,7 @@ class Turn:
         self.out = []          # experts who could not be had for this prompt, and are not tried again
         self.came_from = None  # who had the prompt before the seated expert took it over
         self.size = 0          # the seated expert's context, in tokens
-        self.used = 0          # how much of it the chat takes as this prompt opens
-        self.older = 0         # how many messages from before this prompt are in that
+        self.older = 0         # how many messages from before this prompt it is shown
         self.before_call = None   # what this round said before a call it spelled out
         # A note for the next round alone, put after the instructions: who is
         # taking over, or that a reply was stopped for repeating itself.
@@ -835,36 +849,35 @@ class Turn:
         # expert can answer it: the context is the one it was loaded with and
         # the count is its own tokenizer's.
         self.size = int(opened.get("size") or 0)
-        self.used = int(opened.get("used") or 0)
         self.older = int(opened.get("older") or 0)
+        used = int(opened.get("used") or 0)
         budget = int(self.size * PROMPT_SHARE)
-        if params.get("overflow", "") == "stop" and self.older and self.used > budget:
+        if params.get("overflow", "") == "stop" and self.older and used > budget:
             # Refused rather than shortened. The model cannot tell you what it
             # stopped being able to see, so the program says it instead.
             return ('this conversation no longer fits: %d of %d tokens. Raise "Context" in '
-                    'Settings, Generation, or start a new chat.' % (self.used, self.size))
-        self.fit(budget)
+                    'Settings, Generation, or start a new chat.' % (used, self.size))
+        self.fit(budget=budget)
         return ""
 
-    def fit(self, budget):
+    def fit(self, **room):
         """Drop what the chat said before this prompt until it takes no more
-        than `budget` tokens, and say so. How many messages went."""
-        fitted = self.call("turn.fit", {"policy": self.params.get("overflow", ""), "budget": budget})
+        than `budget` tokens, or `free` tokens less than it does, and say so.
+        How many messages went."""
+        fitted = self.call("turn.fit", dict(room, policy=self.params.get("overflow", "")))
         dropped = int(fitted.get("dropped") or 0)
-        self.used = int(fitted.get("used") or 0)
         self.older -= dropped
         if dropped > 0:
             self.show(actions=[{"summary": dropped_note(dropped)}])
         return dropped
 
-    def let_go(self, length, share):
-        """Make room under a prompt that came to `length` tokens, down to
-        `share` of the context, with what the chat said before this one. How
-        many messages went: none when there are none, or when the person would
-        rather be told than have them dropped."""
-        if self.size <= 0 or self.older < 2 or self.params.get("overflow", "") == "stop":
+    def let_go(self, free):
+        """Make room for `free` tokens with what the chat said before this
+        prompt. How many messages went: none when there are none, or when the
+        person would rather be told than have them dropped."""
+        if self.older < 2 or self.params.get("overflow", "") == "stop":
             return 0
-        return self.fit(max(1, self.used - (length - int(self.size * share))))
+        return self.fit(free=free)
 
     def could_switch(self, explicit):
         """Whether the next step may go to another expert: never for a prompt
@@ -984,7 +997,7 @@ class Turn:
         if raw:
             message["tool_calls"] = [{"id": raw.get("id") or "call_1", "type": "function",
                                       "function": {"name": raw.get("name", ""),
-                                                   "arguments": raw.get("arguments") or "{}"}}]
+                                                   "arguments": whole(raw.get("arguments"))}}]
         log.append(message)
 
     @staticmethod
@@ -1091,7 +1104,7 @@ class Turn:
         stuck = steps.Stuck(root)
         known = steps.Known(root)
         searched = []
-        actions = since_checkpoint = nudges = loops = cycle_strikes = reviews = 0
+        actions = since_checkpoint = nudges = cuts = loops = cycle_strikes = reviews = 0
         reviewing = False       # this round is the check before the prompt ends
         rushing = False         # this round follows one that thought for too long
         edits = reviewed_at = 0 # files changed so far, and when it was last checked
@@ -1143,14 +1156,12 @@ class Turn:
             # What it is shown only grows until the context is nearly full,
             # and then the older exchanges go together: those of the chat
             # before this prompt first, which the work under way needs least.
-            if self.crowded(used) and not self.let_go(used, PROMPT_SHARE / 2) and window(log)[0] > start:
+            if (self.crowded(used) and not self.let_go(used - int(self.size * PROMPT_SHARE / 2))
+                    and window(log)[0] > start):
                 start = window(log)[0]
                 note = running_account(done)
             shown_log = self.for_seat(log[start:])
-            system = system_prompt(params, self.seat, tools=not final)
-            if self.aside:
-                system += self.aside
-                self.aside = ""
+            system = system_prompt(params, self.seat, tools=not final) + self.aside
             # A turn that reads a file, then writes one, then answers says
             # something each time, and each is kept: a paragraph apart, rather
             # than run into the next sentence or replaced by it.
@@ -1159,16 +1170,21 @@ class Turn:
                                             "quiet": reviewing, "native": self.native(),
                                             "tools": not final, "rush": rushing,
                                             "think_most": THINK_MOST if working and actions else 0})
-            used = int(said.get("prompt_tokens") or 0)
+            # Of one that was not read this is no more than was asked.
+            used = 0 if (said.get("error") or said.get("no_native") or said.get("too_long")) else int(
+                said.get("prompt_tokens") or 0)
             if said.get("no_native") and self.native():
                 # A template that will not take this conversation: the lines
                 # every model can be told to write, for the rest of the turn.
                 self.seat = dict(self.seat, native=False, tools=self.seat.get("text_tools", ""))
                 continue
             if said.get("too_long"):
-                # Longer than the context holds. The older exchanges go, and
-                # with nothing older to let go there is nothing to ask.
-                if self.let_go(int(said["too_long"]), PROMPT_SHARE / 2 if log else PROMPT_SHARE):
+                # Longer than the context holds, whatever that was taken to be.
+                # The older exchanges go, and with nothing older to let go
+                # there is nothing to ask.
+                length = int(said["too_long"])
+                holds = min(self.size or length, length)
+                if self.let_go(length - int(holds * (PROMPT_SHARE / 2 if log else PROMPT_SHARE))):
                     continue
                 if window(log)[0] > start:
                     start = window(log)[0]
@@ -1177,9 +1193,12 @@ class Turn:
                 if reviewing:
                     shown = earlier   # it is only the check that does not fit
                     break
-                reason = "this request no longer fits the context: %d tokens" % int(said["too_long"])
-                self.end("failed", reason=reason, mood="error", status="context full")
-                return
+                if not said.get("error"):   # a provider says it itself, and somebody else may answer
+                    self.end("failed", mood="error", status="context full",
+                             reason='this request does not fit: %d of %d tokens. Raise "Context" in '
+                                    'Settings, Generation.' % (length, self.size))
+                    return
+            self.aside = ""   # it has been read
             answer = said.get("answer", "")
             reasoning = said.get("reasoning", "")
             trace(kind="round", expert=self.expert, answer=answer, calls=said.get("calls"), reasoning=len(reasoning),
@@ -1229,6 +1248,7 @@ class Turn:
                 self.show(actions=notes)
             canceled = bool(said.get("canceled"))
             ran_out = self.cut_by(said)
+            cuts = cuts + 1 if ran_out else 0
             if not reviewing:
                 cut = ran_out
             output_tokens += int(said.get("output_tokens") or 0)
@@ -1281,9 +1301,9 @@ class Turn:
                     self.show(reply=earlier)
                     shown = earlier
                     self.said_call(log, answer, raw)
-                    self.answered(log, raw, BAD_CALL.format(parsed["error"]))
-                    nudges += 1
-                    if nudges > NUDGES:
+                    self.answered(log, raw, CUT_OFF if ran_out else BAD_CALL.format(parsed["error"]))
+                    nudges += 0 if ran_out else 1
+                    if max(nudges, cuts) > NUDGES:
                         break
                     continue
             else:
@@ -1345,7 +1365,7 @@ class Turn:
                 taken = self.hand_off(work or params.get("prompt", ""), explicit=True)
                 carry_on = CARRY_ON.format(work).strip()
                 if taken:
-                    since_switch = 0
+                    since_switch = used = 0
                     handed = (TAKES_OVER.format(before, work).strip(), carry_on)
                 self.answered(log, raw, handed[0] if taken else carry_on)
                 since_checkpoint = 0
@@ -1455,10 +1475,12 @@ class Turn:
 
             # --- a file cut off -------------------------------------------------
             if ran_out and kind in ("write", "edit"):
-                earlier = paragraphs(earlier, self.prose(answer, kind, raw))
+                shown = earlier = paragraphs(earlier, self.prose(answer, kind, raw))
                 self.show(reply=earlier)
                 self.said_call(log, answer, raw)
                 self.answered(log, raw, CUT_OFF)
+                if cuts > NUDGES:
+                    break
                 continue
 
             # --- the same call again --------------------------------------------
@@ -1545,7 +1567,7 @@ class Turn:
                 work, taken = self.checkpoint(log[start:], note)
                 if taken:
                     self.aside = TAKES_OVER.format(before, work)
-                    since_switch = 0
+                    since_switch = used = 0
                     cycles.clear()
                     stuck.handed_over()
                 elif work:
@@ -1571,7 +1593,7 @@ class Turn:
         why = ""
         if answered:
             parsed = (self.core.call("tools.parse", {"answer": shown, "reasoning": ""}) or {}) if shown else {}
-            why = unanswered(shown, parsed, ran_out, actions >= limit)
+            why = unanswered(shown, parsed, ran_out, actions >= limit, cuts > NUDGES)
             if why and not workshop and (parsed.get("call") or {}).get("kind") in PROJECT_VERBS:
                 why = "reached for the project with no folder open. Open one to let it work there"
             if loops > 1 and not shown:

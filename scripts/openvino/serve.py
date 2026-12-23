@@ -182,6 +182,17 @@ def read_call(to, text, tools=()):
         return None
 
 
+def cut_call(to, text, tools=()):
+    """read_call, for a call the end of the reply cut off. Unless all of it was
+    there its arguments are left open, which nobody takes for whole ones."""
+    if "<function=" not in text or "</function>" in text:
+        if call := read_call(to, text, tools):
+            return call
+    named = re.match(r'\s*(?:<function=|call:|\{\s*"name"\s*:\s*")([\w.-]+)', text)
+    name = to or named and named.group(1)
+    return (name, "{") if name else None
+
+
 # --- the model ------------------------------------------------------------------
 
 def words_of(name):
@@ -330,14 +341,14 @@ class Model:
         one_call = body.get("parallel_tool_calls") is False
         made = 0
 
-        def pass_on(piece, last=False):
+        def pass_on(piece, last=False, cut=False):
             nonlocal made
             heard = True
             for voice, words in voices.feed(piece, last):
                 if one_call and made:
                     break
                 if voice == "call":
-                    call = read_call(*words, tools)
+                    call = (cut_call if cut else read_call)(*words, tools)
                     # One that cannot be read is what it said, like any other words.
                     voice, words = ("call", call) if call else ("content", words[1])
                     made += voice == "call"
@@ -357,10 +368,11 @@ class Model:
         # With pictures it takes the prompt as text and nothing else.
         done = self.pipeline.generate(text if self.sees else tokens, generation_config=self.settings(body, room),
                                       streamer=streamer)
-        pass_on("", last=True)
-        wrote = int(done.perf_metrics.get_num_generated_tokens())
         ended = [str(one) for one in getattr(done, "finish_reasons", None) or []]
-        return ("tool_calls" if made else "length" if ended and "LENGTH" in ended[0] else "stop"), read, wrote
+        cut = bool(ended) and "LENGTH" in ended[0]
+        pass_on("", last=True, cut=cut)
+        wrote = int(done.perf_metrics.get_num_generated_tokens())
+        return ("length" if cut else "tool_calls" if made else "stop"), read, wrote
 
 
 # --- the server -------------------------------------------------------------------

@@ -334,6 +334,10 @@ bool withheld(std::string_view stop);
 /// allowed together, do not fit the model's context.
 bool over_context(std::string_view message);
 
+/// Whether a refusal says that the model, or the server as it was started,
+/// takes no tools at all, rather than what was wrong with the ones offered.
+bool takes_no_tools(std::string_view message);
+
 /// The largest number in `message`. In a refusal that says a prompt does not
 /// fit that is how long it is: the other one said is the context's.
 int largest_number(std::string_view message);

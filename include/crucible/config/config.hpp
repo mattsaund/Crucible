@@ -131,10 +131,6 @@ struct ModelParams {
     /// (Config::runtimes), and without that the usual one: llama.cpp for a
     /// GGUF. Written only for an expert, and only when set.
     std::string runtime;
-
-    /// Fill any field this entry left at its default from `base`.
-    /// The model is never inherited -- an expert without its own file is unfilled.
-    void inherit_from(const ModelParams& base);
 };
 
 /// Somewhere a model can be asked that is not this machine.
