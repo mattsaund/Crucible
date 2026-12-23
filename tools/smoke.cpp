@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -58,11 +59,13 @@
 
 #include "crucible/app/setup_runtimes.hpp"
 #include "crucible/config/config.hpp"
+#include "crucible/config/gpu_policy.hpp"
 #include "crucible/config/paths.hpp"
 #include "crucible/engine/engine.hpp"
 #include "crucible/engine/state.hpp"
 #include "crucible/llm/loaded_model.hpp"
 #include "crucible/llm/model_host.hpp"
+#include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/response_filter.hpp"
 #include "crucible/routing/expert.hpp"
 #include "crucible/routing/router.hpp"
@@ -670,6 +673,88 @@ int smoke_tasks(const std::filesystem::path& file, const std::filesystem::path& 
     return 0;
 }
 
+/// What a model's header says a load takes of each card, beside what llama.cpp
+/// says of it from a dry run, at each context: over every card there is, and
+/// on the first one alone. Nothing is loaded.
+///
+/// The header may be wrong, and is where a model works in ways it does not
+/// tell. It may not be believed when it is: so each line ends with what the
+/// cards have free when it is taken at its word, no up to the first figure
+/// and yes from the second, between which llama.cpp is asked. The dry run's
+/// own answer turns somewhere between the two, or the line says so.
+int smoke_weigh(const std::filesystem::path& file, const std::vector<int>& contexts) {
+    const ModelHost            host(std::filesystem::temp_directory_path() / "crucible-weigh.log");
+    std::vector<ComputeDevice> gpus = gpu_devices();
+    if (gpus.empty()) {
+        std::printf("no card to weigh it on\n");
+        return 1;
+    }
+    constexpr std::uint64_t kMib  = 1ULL << 20;
+    constexpr std::uint64_t kMost = kMib;   // a terabyte, in MiB
+    bool right = true;
+    for (const int n_ctx : contexts) {
+        for (const std::size_t cards : {std::size_t{1}, gpus.size()}) {
+            ModelParams params;
+            params.model = file.string();
+            params.path  = file.string();
+            params.n_ctx = n_ctx;
+            params.tensor_split.assign(static_cast<std::size_t>(gpus.back().index) + 1, 0.0F);
+            for (std::size_t i = 0; i < cards; ++i) {
+                params.tensor_split[static_cast<std::size_t>(gpus[i].index)] = 1.0F;
+            }
+            for (const bool window : {false, true}) {
+                params.window_cache = window;
+                if (window && read_model_shape(params.path).window == 0) {
+                    continue;
+                }
+                const std::vector<CardNeed> need = detail::dry_run(params, gpus);
+                if (need.empty()) {
+                    std::printf("%s: no dry run at %d\n", file.filename().string().c_str(), n_ctx);
+                    return 1;
+                }
+                std::uint64_t held = 0;   // of the layers, over all the cards
+                std::uint64_t most = 0;   // on the fullest
+                for (const CardNeed& card : need) {
+                    held += card.weights + card.cache;
+                    most = std::max(most, card.total() / kMib);
+                }
+                // The first figure from which every card having it free is
+                // enough for `says`, which only turns once.
+                const auto first = [&](const std::function<bool(const detail::HeaderSays&)>& says) {
+                    std::uint64_t low = 0;
+                    for (std::uint64_t high = kMost; low < high;) {
+                        const std::uint64_t mid = (low + high) / 2;
+                        for (ComputeDevice& gpu : gpus) {
+                            gpu.memory_total = kMost * kMib;
+                            gpu.memory_free  = std::max<std::uint64_t>(1, mid) * kMib;
+                        }
+                        if (says(detail::header_says(gpus, params))) {
+                            high = mid;
+                        } else {
+                            low = mid + 1;
+                        }
+                    }
+                    return low;
+                };
+                const std::uint64_t no  = first([](const detail::HeaderSays& says) { return says.shortfall.empty() || !says.sure; });
+                const std::uint64_t yes = first([](const detail::HeaderSays& says) { return says.shortfall.empty() && says.sure; });
+                const bool          so  = no <= most + 384 && yes >= most + 384;
+                right = right && so;
+                std::printf("%-46s %7d %zu card%s %-6s held %8.0f by the header, %8.0f MiB; the fullest %8llu; asked from %7llu to %s%s\n",
+                            file.filename().string().substr(0, 46).c_str(), n_ctx, cards, cards == 1 ? " " : "s",
+                            window ? "window" : "whole", static_cast<double>(model_fit(params, cards).resident) / static_cast<double>(kMib),
+                            static_cast<double>(held) / static_cast<double>(kMib), static_cast<unsigned long long>(most),
+                            static_cast<unsigned long long>(no),
+                            yes >= kMost ? "the end" : std::to_string(yes).c_str(), so ? "" : "  WRONG");
+            }
+            if (gpus.size() == 1) {
+                break;
+            }
+        }
+    }
+    return right ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && std::string(argv[1]) == "--tasks") {
         return smoke_tasks(argv[2], argv[3]);
@@ -689,6 +774,13 @@ int main(int argc, char** argv) {
     if (argc >= 3 && std::string(argv[1]) == "--speed") {
         return smoke_speed(argv[2], argc >= 4 ? std::atoi(argv[3]) : 2048, argc >= 5 ? std::atoi(argv[4]) : 256);
     }
+    if (argc >= 3 && std::string(argv[1]) == "--weigh") {
+        std::vector<int> contexts;
+        for (int i = 3; i < argc; ++i) {
+            contexts.push_back(std::atoi(argv[i]));
+        }
+        return smoke_weigh(argv[2], contexts.empty() ? std::vector<int>{4096, 32768, 131072} : contexts);
+    }
     if (argc >= 2 && std::string(argv[1]) == "--app") {
         return smoke_app(argc >= 3 ? std::atoi(argv[2]) : 60);
     }
@@ -705,6 +797,7 @@ int main(int argc, char** argv) {
                     "       crucible-smoke --runtime cpu\n"
                     "       crucible-smoke --host <first.gguf> [<second.gguf>]\n"
                     "       crucible-smoke --speed <model.gguf> [tokens to read] [tokens to write]\n"
+                    "       crucible-smoke --weigh <model.gguf> [context ...]\n"
                     "       crucible-smoke --app [seconds]\n");
         return 2;
     }

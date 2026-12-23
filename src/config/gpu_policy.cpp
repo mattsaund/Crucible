@@ -33,23 +33,48 @@ const ModelShape& shape_of(ShapeCache& cache, const std::string& path) {
     return cache.emplace(path, read_model_shape(path)).first->second;
 }
 
-/// What one model asks of the cards, in the terms the planner works in.
-ModelFit fit_of(const ModelShape& shape, const ModelParams& params) {
+/// What one model asks of `cards` cards, in the terms the planner works in.
+ModelFit fit_of(const ModelShape& shape, const ModelParams& params, std::size_t cards) {
     ModelFit fit;
+    if (!shape.known) {
+        // A header that could not be read: a tenth over the file's size, small
+        // enough not to refuse anything that would have fitted, which is the
+        // right way to be wrong when the numbers are unknown.
+        fit.resident = static_cast<std::uint64_t>(static_cast<double>(shape.weights) * 1.1);
+        fit.per_card = shape.working_bytes(0, params.n_batch, 0, true, 1);
+        return fit;
+    }
+    const int           caches   = params.own_caches ? std::max(1, params.sequences) : 1;
+    const std::uint64_t sliding  = shape.sliding_cells(params.n_ctx, params.n_batch, params.window_cache,
+                                                       params.sequences, params.own_caches);
+    const std::uint64_t resident = shape.resident_bytes(params.n_ctx, sliding);
+    const bool          whole    = params.n_gpu_layers < 0 || params.n_gpu_layers > static_cast<int>(shape.layers);
     // The input embedding is never offloaded, so it is not part of what the
     // cards are asked to divide. See ModelShape::host_weights.
-    const std::uint64_t sliding  = shape.sliding_cells(params.n_ctx, params.n_batch,
-                                                       params.window_cache, params.sequences);
-    const std::uint64_t resident = shape.resident_bytes(params.n_ctx, sliding);
     fit.resident     = resident > shape.host_weights ? resident - shape.host_weights : resident;
-    fit.per_card     = shape.compute_bytes(params.n_batch) - shape.logit_bytes(params.n_batch);
-    fit.output_extra = shape.logit_bytes(params.n_batch);
+    fit.per_card     = shape.working_bytes(params.n_ctx / caches, params.n_batch,
+                                           sliding / static_cast<std::uint64_t>(caches), params.flash_attn,
+                                           input_copies(cards, whole));
+    fit.output_extra = shape.logit_bytes(params.sequences);
 
     fit.units.reserve(shape.units.size());
     for (std::size_t i = 0; i < shape.units.size(); ++i) {
         fit.units.push_back(shape.unit_bytes(i, params.n_ctx, sliding));
     }
     return fit;
+}
+
+/// See plan_from_header.
+GpuPlan plan_from(const ModelShape& shape, GpuSplitMode mode, const std::vector<ComputeDevice>& gpus,
+                  const std::vector<int>& order, int main_gpu, const ModelParams& params) {
+    const auto used = [](const GpuPlan& plan) {
+        return std::count_if(plan.split.begin(), plan.split.end(), [](float share) { return share > 0.0F; });
+    };
+    GpuPlan plan = plan_gpu_split(mode, gpus, order, main_gpu, fit_of(shape, params, 1));
+    if (used(plan) > 1) {
+        plan = plan_gpu_split(mode, gpus, order, main_gpu, fit_of(shape, params, gpus.size()));
+    }
+    return plan;
 }
 
 void stamp(ModelParams& params, const std::vector<float>& split, int main_gpu) {
@@ -71,8 +96,9 @@ std::string replan(ModelParams& params, const GpuConfig& gpu, const ModelFit* fi
         return {};  // an explicit tensor_split in the config file is left alone
     }
 
-    const GpuPlan plan = plan_gpu_split(policy.mode, gpus, policy.order, gpu.main_gpu,
-                                        fit != nullptr ? *fit : fit_of(read_model_shape(params.path), params));
+    const GpuPlan plan = fit != nullptr
+                             ? plan_gpu_split(policy.mode, gpus, policy.order, gpu.main_gpu, *fit)
+                             : plan_from_header(policy.mode, gpus, policy.order, gpu.main_gpu, params);
     if (plan.split.empty()) {
         return {};
     }
@@ -199,8 +225,13 @@ std::string refresh_gpu_split(ModelParams& params, const GpuConfig& gpu, const M
     return replan(params, gpu, &fit);
 }
 
-ModelFit model_fit(const ModelParams& params) {
-    return fit_of(read_model_shape(params.path), params);
+ModelFit model_fit(const ModelParams& params, std::size_t cards) {
+    return fit_of(read_model_shape(params.path), params, cards);
+}
+
+GpuPlan plan_from_header(GpuSplitMode mode, const std::vector<ComputeDevice>& gpus, const std::vector<int>& order,
+                         int main_gpu, const ModelParams& params) {
+    return plan_from(read_model_shape(params.path), mode, gpus, order, main_gpu, params);
 }
 
 std::string apply_gpu_policy(Config& config) {
@@ -274,8 +305,7 @@ std::string apply_gpu_policy(Config& config) {
         if (policy.mode == GpuSplitMode::Auto) {
             return GpuPlan{};   // its own split, written in the config
         }
-        const ModelShape& shape = shape_of(shapes, params.path);
-        return plan_gpu_split(policy.mode, gpus, policy.order, config.gpu.main_gpu, fit_of(shape, params));
+        return plan_from(shape_of(shapes, params.path), policy.mode, gpus, policy.order, config.gpu.main_gpu, params);
     };
 
     GpuPlan       described;

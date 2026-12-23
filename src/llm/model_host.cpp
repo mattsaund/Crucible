@@ -17,6 +17,7 @@
 #include "crucible/util/text.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -24,12 +25,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <regex>
+#include <set>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -55,6 +58,7 @@
 #endif
 
 #include "crucible/config/gpu_policy.hpp"
+#include "crucible/llm/decode.hpp"
 #include "crucible/llm/model_catalog.hpp"
 #include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/sampling.hpp"
@@ -77,18 +81,15 @@ namespace {
 // to Crucible's log (util/log.hpp). The callback is global and can fire from
 // llama.cpp's own threads.
 
-/// The errors llama.cpp has reported on this thread since a load began: what
-/// a failed load says went wrong, which its return value does not. A few,
-/// because the useful one -- "unknown model architecture" -- is followed by
-/// one that only says the load failed.
-thread_local std::vector<std::string> t_errors;
-
 void log_to_file(ggml_log_level level, const char* text, void* /*user_data*/) {
     if (text == nullptr) {
         return;
     }
-    if (level == GGML_LOG_LEVEL_ERROR && t_errors.size() < 8) {
-        t_errors.emplace_back(text);
+    // A few, because the useful one -- "unknown model architecture" -- is
+    // followed by one that only says the load failed.
+    if (std::vector<std::string>& errors = reported_errors();
+        level == GGML_LOG_LEVEL_ERROR && errors.size() < 8) {
+        errors.emplace_back(text);
     }
     // Not llama.cpp's debug lines: one per tensor, thousands a load, each one
     // a write to the disk while the model waits, in a log nobody can read for
@@ -115,16 +116,17 @@ void log_to_file(ggml_log_level level, const char* text, void* /*user_data*/) {
 /// Why a load failed, in llama.cpp's words: its "error loading model" line
 /// when it wrote one, else its first error. Empty when it said nothing.
 std::string load_failure() {
+    const std::vector<std::string>& errors = reported_errors();
     std::string reason;
-    for (const std::string& line : t_errors) {
+    for (const std::string& line : errors) {
         const std::size_t at = line.find("error loading model: ");
         if (at != std::string::npos) {
             reason = line.substr(at + 21);
             break;
         }
     }
-    if (reason.empty() && !t_errors.empty()) {
-        reason = t_errors.front();
+    if (reason.empty() && !errors.empty()) {
+        reason = errors.front();
         if (const std::size_t colon = reason.find(": "); colon != std::string::npos && colon < 48) {
             reason.erase(0, colon + 2);   // the function that said it
         }
@@ -205,11 +207,37 @@ std::pair<std::string, std::string> two_amounts(std::uint64_t a, std::uint64_t b
     return {first, second};
 }
 
-/// Will this model fit in the free memory of the cards it would land on?
-///
-/// Returns an empty string when it fits (or when there is nothing to check --
-/// no GPU, or a backend that does not report its memory), and an explanation
-/// when it does not.
+/// How `params` shares its model out between `gpus`, by ggml device index: by
+/// its split, all of it on the main card in "none", and by what each card has
+/// free where neither says, which is llama.cpp's own rule. Nothing when no
+/// card says what it has.
+std::vector<float> shares_on(const std::vector<ComputeDevice>& gpus, const ModelParams& params) {
+    if (params.split_mode != "none" && !params.tensor_split.empty()) {
+        return params.tensor_split;
+    }
+    std::vector<float> shares;
+    for (const ComputeDevice& gpu : gpus) {
+        const auto index = static_cast<std::size_t>(std::max(0, gpu.index));
+        shares.resize(std::max(shares.size(), index + 1), 0.0F);
+        shares[index] = params.split_mode == "none" ? (gpu.index == params.main_gpu ? 1.0F : 0.0F)
+                                                    : static_cast<float>(gpu.memory_free);
+    }
+    if (std::none_of(shares.begin(), shares.end(), [](float share) { return share > 0.0F; })) {
+        shares.clear();
+    }
+    return shares;
+}
+
+/// What to do about a model that does not fit.
+std::string advice(const ModelParams& params) {
+    return params.vram_only ? "Lower \"Context\", or turn off \"Use dedicated VRAM only\"" : "Lower \"Context\"";
+}
+
+}  // namespace
+
+/// Will this model fit in the free memory of the cards it would land on? Yes,
+/// too, when there is nothing to check: no GPU, or a backend that does not
+/// report its memory.
 ///
 /// The figure is read from the model rather than guessed at. This used to be
 /// the file size times a flat 1.25, which refused a 32 GB model on 34.8 GB of
@@ -221,15 +249,11 @@ std::pair<std::string, std::string> two_amounts(std::uint64_t a, std::uint64_t b
 /// is holding it is staying; it is named in the message, because on a machine
 /// where a large expert only just fits, that share is the number the user can
 /// actually act on.
-std::string vram_shortfall(const std::vector<ComputeDevice>& gpus, const std::string& path,
-                           const ModelParams& params, std::uint64_t held, const std::string& holder) {
-    const ModelShape shape = read_model_shape(path);
-    if (shape.weights == 0) {
-        return {};
-    }
-
-    if (gpus.empty()) {
-        return {};
+detail::HeaderSays detail::header_says(const std::vector<ComputeDevice>& gpus, const ModelParams& params,
+                                       std::uint64_t held, const std::string& holder) {
+    const ModelShape shape = read_model_shape(params.path);
+    if (shape.weights == 0 || gpus.empty()) {
+        return {{}, true};
     }
 
     // Which cards this model would actually land on, which is not always all
@@ -238,60 +262,52 @@ std::string vram_shortfall(const std::vector<ComputeDevice>& gpus, const std::st
     // allowed to touch is how a check like this waves through the case it
     // exists to catch.
     //
-    // tensor_split is indexed by ggml device index, the same number as
-    // ComputeDevice::index, and a zero share means "not used". An empty split
-    // is llama.cpp's own default: every GPU, divided by free memory.
-    const std::vector<float>& split = params.tensor_split;
-    const auto share_of = [&split](const ComputeDevice& gpu) {
+    // The shares are indexed by ggml device index, the same number as
+    // ComputeDevice::index, and a zero share means "not used".
+    const std::vector<float> split    = shares_on(gpus, params);
+    const auto               share_of = [&split](const ComputeDevice& gpu) {
         const auto index = static_cast<std::size_t>(gpu.index);
         return index < split.size() ? split[index] : 0.0F;
     };
-    const bool everywhere = split.empty();
-
-    // LLAMA_SPLIT_MODE_NONE puts the whole model on main_gpu whatever the
-    // split says.
-    const bool single = params.split_mode == "none";
-
     std::vector<const ComputeDevice*> used;
     std::uint64_t available = 0;
     double        weight    = 0.0;   // total of the shares, to normalize by
     for (const ComputeDevice& gpu : gpus) {
-        if (single ? gpu.index != params.main_gpu
-                   : (!everywhere && share_of(gpu) <= 0.0F)) {
+        if (share_of(gpu) <= 0.0F) {
             continue;
         }
         used.push_back(&gpu);
         available += gpu.memory_free;
-        // llama.cpp divides by free memory when it is given no split of its
-        // own, and by the split when it is. Either way this has to be the same
-        // rule, or the two disagree about which card is the tight one.
-        weight += everywhere ? static_cast<double>(gpu.memory_free)
-                             : static_cast<double>(share_of(gpu));
+        weight += static_cast<double>(share_of(gpu));
     }
     if (available == 0 || weight <= 0.0) {
         // A backend that does not report free memory. Nothing to compare
         // against, so let the load proceed rather than refuse on a guess.
-        return {};
+        return {{}, true};
     }
 
-    // Weights, plus the cache at the context actually configured, plus the
-    // compute buffers -- less the input embedding, which llama.cpp keeps in
-    // system memory whatever the offload settings say. A model whose header
-    // could not be read falls back to a tenth over the file size: small enough
-    // not to refuse anything that would have fitted, which is the right way to
-    // be wrong when the numbers are unknown.
-    const auto cards = static_cast<std::uint64_t>(used.size());
-    const std::uint64_t sliding = shape.sliding_cells(params.n_ctx, params.n_batch,
-                                                      params.window_cache, params.sequences);
-    std::uint64_t divided = static_cast<std::uint64_t>(static_cast<double>(shape.weights) * 1.1);
-    std::uint64_t per_card = 0;
-    if (shape.known) {
-        // What gets spread over the cards, and what every card pays for itself.
-        divided  = shape.resident_bytes(params.n_ctx, sliding) - shape.host_weights;
-        per_card = shape.compute_bytes(params.n_batch) - shape.logit_bytes(params.n_batch);
-    }
-    const std::uint64_t needed = divided + per_card * std::max<std::uint64_t>(1, cards)
-                               + (shape.known ? shape.logit_bytes(params.n_batch) : 0);
+    // Weights, plus the cache at the context actually configured, plus what
+    // the cards work in: what gets spread over them, what every card pays for
+    // itself, and what the last one pays for the output. The masks are in the
+    // second. With 512 MiB a card set aside for all of it, gpt-oss-20b at 128K
+    // was put on two cards that had 118 MiB left once it was loaded, and its
+    // first answer ended the program.
+    const ModelFit      fit      = model_fit(params, used.size());
+    const std::uint64_t per_card = shape.known ? fit.per_card : 0;
+    const std::uint64_t needed   = fit.resident + per_card * used.size() + fit.output_extra;
+
+    // What the header leaves open. A card without flash attention for heads
+    // as wide as this model's has them write their scores out, and what a
+    // graph works in beyond that is an allowance. So its yes is taken as it
+    // is with room for the first, and for the allowance once more. Not for a
+    // model whose buffers it does not know at all: one run in loops, one
+    // whose layers read caches on other cards, one of which this is a part.
+    ModelParams plain = params;
+    plain.flash_attn  = false;
+    const std::uint64_t doubt    = model_fit(plain, used.size()).per_card - fit.per_card + (512ULL << 20);
+    const bool          can_tell = shape.known && !fit.units.empty() && !shape.looped && !shape.in_parts
+                       && !(shape.shared_caches && used.size() > 1);
+    bool sure = can_tell;
 
     // --- the tight card ----------------------------------------------------
     //
@@ -317,11 +333,9 @@ std::string vram_shortfall(const std::vector<ComputeDevice>& gpus, const std::st
     // So the margin is what a desktop actually moves by, not a fraction of a
     // card, and the planner's own kCardHeadroom sits on top of it for the
     // arrangement it builds.
-    const auto reserve_for = [](const ComputeDevice&) {
-        return static_cast<std::uint64_t>(128ULL << 20);
-    };
+    constexpr std::uint64_t reserve = 128ULL << 20;
 
-    // Layer by layer, where the split says exactly which layers go where.
+    // Layer by layer, where the header says what each weighs.
     //
     // A share of the total is right on average and wrong at the edges: the
     // last layer carries the output weights and is several times the size of
@@ -331,50 +345,52 @@ std::string vram_shortfall(const std::vector<ComputeDevice>& gpus, const std::st
     // loaded in even mode on the same three cards.
     std::vector<std::uint64_t> exact;   // bytes per device index, when known
     std::size_t holds_output = split.size();
-    if (shape.known && !shape.units.empty() && !everywhere && !single) {
-        const std::vector<int> counts = llama_layer_assignment(split, shape.units.size());
+    if (!fit.units.empty()) {
+        const std::vector<int> counts = llama_layer_assignment(split, fit.units.size());
         exact.assign(split.size(), 0);
         std::size_t unit = 0;
         for (std::size_t device = 0; device < counts.size(); ++device) {
-            for (int i = 0; i < counts[device] && unit < shape.units.size(); ++i, ++unit) {
-                exact[device] += shape.unit_bytes(unit, params.n_ctx, sliding);
+            for (int i = 0; i < counts[device] && unit < fit.units.size(); ++i, ++unit) {
+                exact[device] += fit.units[unit];
                 holds_output = device;
             }
         }
     }
 
+    // More than all of them have free in weights alone, which are the file's
+    // own figure, and no dry run finds fewer.
+    const bool whole = params.n_gpu_layers < 0 || params.n_gpu_layers > static_cast<int>(shape.layers);
+    const bool never = shape.known && whole && shape.card_weights() > available;
+
     for (const ComputeDevice* gpu : used) {
-        const double share = everywhere
-                                 ? static_cast<double>(gpu->memory_free) / weight
-                                 : static_cast<double>(share_of(*gpu)) / weight;
+        const double share = static_cast<double>(share_of(*gpu)) / weight;
         const auto index = static_cast<std::size_t>(gpu->index);
         const std::uint64_t layers =
             index < exact.size()
-                ? exact[index] + (index == holds_output ? shape.logit_bytes(params.n_batch) : 0)
-                : static_cast<std::uint64_t>(static_cast<double>(divided) * share);
+                ? exact[index] + (index == holds_output ? fit.output_extra : 0)
+                : static_cast<std::uint64_t>(static_cast<double>(fit.resident) * share);
         const std::uint64_t wants = layers + per_card;
-        const std::uint64_t reserve = reserve_for(*gpu);
-        const std::uint64_t room    = gpu->memory_free > reserve ? gpu->memory_free - reserve : 0;
-        if (wants <= room) {
+        const std::uint64_t room  = gpu->memory_free > reserve ? gpu->memory_free - reserve : 0;
+        sure = sure && wants + doubt <= room;
+        if (wants <= room || never) {
             continue;
         }
         const std::string where = gpu->description.empty() ? gpu->name : gpu->description;
         const auto [put, free] = two_amounts(wants, gpu->memory_free);
-        return "would put " + put + " on " + where + ", which has " + free
-             + " free. Lower \"Context\", or turn off \"Use dedicated VRAM only\"";
+        return {"would put " + put + " on " + where + ", which has " + free + " free. " + advice(params), false};
     }
 
     if (needed <= available) {
-        return {};
+        return {{}, sure};
     }
 
     std::string detail;
-    if (shape.known && shape.kv_bytes(params.n_ctx, sliding) > 0) {
+    const std::uint64_t carded = shape.card_weights();
+    if (shape.known && shape.kv_per_token > 0 && fit.resident > carded) {
         // Which part is too big matters: the weights cannot be changed, but
         // the context can, and it is the one number on the settings screen
         // that would make this fit.
-        detail = " (" + format::bytes(shape.weights - shape.host_weights) +
-                 " of weights plus " + format::bytes(shape.kv_bytes(params.n_ctx, sliding)) +
+        detail = " (" + format::bytes(carded) + " of weights plus " + format::bytes(fit.resident - carded) +
                  " of context at " + std::to_string(params.n_ctx) + " tokens)";
     }
 
@@ -386,21 +402,14 @@ std::string vram_shortfall(const std::vector<ComputeDevice>& gpus, const std::st
         where += (gpu->description.empty() ? gpu->name : gpu->description);
     }
 
-    std::string advice = ". Lower \"Context\", or turn off \"Use dedicated VRAM only\"";
-    if (held > 0 && !holder.empty()) {
-        advice = ". " + holder + " holds " + format::bytes(held) + " of it. Lower "
-                 "\"Context\", or turn off \"Use dedicated VRAM only\"";
-    }
-
-    return "needs about " + format::bytes(needed) + " of video memory" + detail +
-           " but only " + format::bytes(available) + " is free on " + where + advice;
+    const std::string held_by =
+        held > 0 && !holder.empty() ? holder + " holds " + format::bytes(held) + " of it. " : std::string();
+    return {"needs about " + format::bytes(needed) + " of video memory" + detail + " but only "
+                + format::bytes(available) + " is free on " + where + ". " + held_by + advice(params),
+            never};
 }
 
-/// The same, on the cards as they are now.
-std::string vram_shortfall(const std::string& path, const ModelParams& params,
-                           std::uint64_t held, const std::string& holder) {
-    return vram_shortfall(gpu_devices(), path, params, held, holder);
-}
+namespace {
 
 /// The projector beside a model file, when it has one: see projector_of.
 std::filesystem::path find_projector(const std::string& model_path) {
@@ -736,39 +745,85 @@ int resolve_batch_threads(int configured) {
     return std::max(resolve_threads(0), static_cast<int>(hardware * 3 / 4));
 }
 
-/// The llama.cpp model parameters a load of `params` uses on `gpus`. `split`
-/// is where the tensor split they point at lives, so it has to outlive the
-/// load.
-llama_model_params model_params_for(const ModelParams& params,
-                                    const std::vector<ComputeDevice>& gpus,
-                                    std::vector<float>& split) {
-    llama_model_params model_params = llama_model_default_params();
+/// The llama.cpp model parameters of a load, and the lists they point into,
+/// which have to outlive the load.
+struct LoadParams {
+    llama_model_params              model = llama_model_default_params();
+    std::vector<float>              split;
+    std::vector<ggml_backend_dev_t> devices;
+};
+
+/// The cards of `gpus` that `params` puts something on, by its split. All of
+/// them where llama.cpp divides the model itself.
+std::vector<ComputeDevice> cards_in_use(const std::vector<ComputeDevice>& gpus, const ModelParams& params) {
+    std::vector<ComputeDevice> used;
+    for (const ComputeDevice& gpu : gpus) {
+        const auto index = static_cast<std::size_t>(gpu.index);
+        const bool here  = params.split_mode == "none"  ? gpu.index == params.main_gpu
+                         : params.split_mode != "layer" ? true
+                         : params.tensor_split.empty()  ? true
+                                                        : index < params.tensor_split.size()
+                                                              && params.tensor_split[index] > 0.0F;
+        if (here) {
+            used.push_back(gpu);
+        }
+    }
+    return used.empty() ? gpus : used;
+}
+
+/// The parameters a load of `params` uses on `gpus`.
+LoadParams load_params_for(const ModelParams& params, const std::vector<ComputeDevice>& gpus) {
+    LoadParams out;
     if (params.on_processor) {
         // No devices at all, rather than none of the layers: with the cards
         // listed, llama.cpp still reserves a compute buffer on them and sends
         // a long prompt's work there, copying the weights over for it.
-        static ggml_backend_dev_t none[] = {nullptr};
-        model_params.devices      = none;
-        model_params.n_gpu_layers = 0;
-        split.clear();
-        return model_params;
+        out.devices.push_back(nullptr);
+        out.model.devices      = out.devices.data();
+        out.model.n_gpu_layers = 0;
+        return out;
     }
-    model_params.n_gpu_layers = params.n_gpu_layers;
-    model_params.split_mode   = split_mode_from_string(params.split_mode);
+    out.model.n_gpu_layers = params.n_gpu_layers;
+    out.model.split_mode   = split_mode_from_string(params.split_mode);
+
+    // Only the cards it is on. Given all of a machine's, llama.cpp takes a
+    // model on one of them for one on several: it kept four copies of every
+    // mask (see input_copies), 830 MiB more on the card for gpt-oss-20b at
+    // 128K, and started each of the others to put nothing there, 150 ms.
+    //
+    // An integrated GPU is not one of Crucible's cards. With nothing else in
+    // the machine there is none to name, and llama.cpp picks for itself.
+    const std::vector<ComputeDevice>      used   = cards_in_use(gpus, params);
+    const std::vector<ggml_backend_dev_t> listed = RuntimeRegistry::devices();
+    for (const ComputeDevice& gpu : used) {
+        const auto index = static_cast<std::size_t>(gpu.index);
+        if (index < listed.size() && listed[index] != nullptr) {
+            out.devices.push_back(listed[index]);
+        }
+    }
+    if (!used.empty() && out.devices.size() == used.size()) {
+        out.devices.push_back(nullptr);
+        out.model.devices = out.devices.data();
+    }
+    const std::vector<ComputeDevice>& given = out.model.devices != nullptr ? used : gpus;
+
     // Translated at the boundary: Crucible plans in ggml device-index space --
     // what /devices prints and what the priority order names -- and llama.cpp
-    // reads an array indexed by position among the GPUs it selected, sized to
-    // llama_max_devices(). See llama_tensor_split.
-    split = llama_tensor_split(gpus, params.tensor_split);
-    if (!split.empty()) {
-        model_params.tensor_split = split.data();
+    // reads an array indexed by position among the GPUs it was given, sized to
+    // llama_max_devices(). See llama_tensor_split. Where neither the config
+    // nor a plan divides the model it is given llama.cpp's own rule, worked
+    // out from `gpus`: a dry run is asked about cards as they would be, and a
+    // load divides as the dry run it was judged by did.
+    out.split = llama_tensor_split(given, given.size() > 1 ? shares_on(gpus, params) : params.tensor_split);
+    if (!out.split.empty()) {
+        out.model.tensor_split = out.split.data();
     }
-    model_params.main_gpu = llama_main_gpu(gpus, params.main_gpu);
+    out.model.main_gpu = llama_main_gpu(given, params.main_gpu);
 
     // Keep the weights off the host. `no_host` drops the pinned staging buffer
     // llama.cpp would otherwise keep in RAM for transfers to the card.
-    model_params.no_host = params.no_host;
-    return model_params;
+    out.model.no_host = params.no_host;
+    return out;
 }
 
 /// llama.cpp's micro-batch, the most a card computes at once, and how many
@@ -786,12 +841,14 @@ llama_context_params context_params_for(const ModelParams& params) {
     // and a 3060, 8K tokens: 3%), and on cards that copy to each other
     // directly llama.cpp pipelines the four, the first card starting the
     // next while the second finishes this one. It costs no memory, measured
-    // on the same cards: the compute buffers are the micro-batch's, and the
-    // outputs are reserved as a batch asks for them, which reading a prompt
-    // does for its last token alone.
+    // on the same cards: the compute buffers are the micro-batch's.
     const int micro = std::clamp(params.n_batch, 1, kMicroBatch);
     context_params.n_ubatch        = static_cast<std::uint32_t>(micro);
     context_params.n_batch         = static_cast<std::uint32_t>(std::max(params.n_batch, micro * kMicroBatches));
+    // Room for the outputs a pass asks for, and not for one of every token,
+    // which is llama.cpp's default: gpt-oss-20b worked in 431 MiB of its card
+    // at 8K and works in 106, Qwen3-0.6B in 313 and in 34.
+    context_params.n_outputs_max   = static_cast<std::uint32_t>(outputs_at_once(params.sequences));
     context_params.n_threads       = resolve_threads(params.n_threads);
     context_params.n_threads_batch = resolve_batch_threads(params.n_threads);
     context_params.flash_attn_type = !params.flash_attn                ? LLAMA_FLASH_ATTN_TYPE_DISABLED
@@ -864,71 +921,117 @@ std::vector<CardNeed> cards_of(llama_context* ctx) {
     return need;
 }
 
+/// A model and a context of it as `load` and `params` say, with nothing
+/// allocated for either, and what they would put on each card. Empty when
+/// llama.cpp does not make them.
+std::vector<CardNeed> dry_load(const ModelParams& params, const llama_model_params& load) {
+    llama_model* model = llama_model_load_from_file(params.path.c_str(), load);
+    if (model == nullptr) {
+        return {};
+    }
+    std::vector<CardNeed> need;
+    if (llama_context* ctx = context_for(model, params); ctx != nullptr) {
+        need = cards_of(ctx);
+        llama_free(ctx);
+    }
+    llama_model_free(model);
+    return need;
+}
+
 /// What a load of `params` would put on each card, by ggml device index, in
 /// llama.cpp's own figures.
 ///
 /// A dry run: with no_alloc, llama.cpp places every tensor, sizes the cache
 /// and reserves the compute graph exactly as the load will, and allocates
-/// none of it. A quarter of a second for a 33 GB model, against the minute
-/// the load takes. Empty when the dry run could not be made -- an
-/// architecture this llama.cpp does not know, say -- and the real load then
-/// says why.
+/// none of it. Empty when the dry run could not be made -- an architecture
+/// this llama.cpp does not know, say -- and the real load then says why.
 std::vector<CardNeed> measured_need(const ModelParams& params,
                                     const std::vector<ComputeDevice>& gpus) {
-    std::vector<float> split;
-    llama_model_params model_params = model_params_for(params, gpus, split);
+    // The dry run walks ggml's device lists: see ModelHost::load.
+    const RuntimeRegistry::Reading reading;
+    LoadParams                     load  = load_params_for(params, gpus);
+    const ModelShape               shape = read_model_shape(params.path);
 
-    // Made once per arrangement. A dry run is the vocabulary read and the
-    // graph built, a third of a second to most of one for the models here,
-    // and a load makes up to four; the same model loaded again the same way,
-    // as a swap back to it is, needs none of them again. Nothing in one
-    // depends on what is free on the cards, only on what is asked of them,
-    // and that is the key: the file as it is on disk, the context, and where
-    // each layer goes.
+    // Made once per arrangement: a load is judged by one after another, and
+    // the same model loaded again the same way, as a swap back to it is,
+    // needs none of them again. Nothing in one depends on what is free on the
+    // cards, only on what is asked of them, and that is the key: the file as
+    // it is on disk, the context, and where each layer goes.
     std::error_code ec;
     std::string key = params.path + '\n' + std::to_string(std::filesystem::file_size(params.path, ec)) + '\n'
                     + std::to_string(static_cast<long long>(
                           std::filesystem::last_write_time(params.path, ec).time_since_epoch().count()))
                     + '\n' + std::to_string(params.n_ctx) + ' ' + std::to_string(params.n_batch) + ' '
                     + std::to_string(params.n_gpu_layers) + ' ' + std::to_string(params.sequences) + ' '
-                    + std::to_string(model_params.main_gpu) + ' ' + params.split_mode
+                    + std::to_string(load.model.main_gpu) + ' ' + params.split_mode
                     + (params.flash_attn ? " flash" : " plain") + (params.window_cache ? " window" : " whole")
-                    + (params.no_host ? " no-host" : " host") + (params.on_processor ? " processor" : "") + '\n';
-    for (const float share : split) {
-        std::uint32_t bits = 0;   // exactly, where printing it would round
-        std::memcpy(&bits, &share, sizeof bits);
-        key += std::to_string(bits) + ' ';
+                    + (params.own_caches ? " own" : " shared") + (params.no_host ? " no-host" : " host")
+                    + (params.on_processor ? " processor" : "") + '\n';
+    if (params.split_mode == "layer" && !shape.units.empty()) {
+        // The layers each card gets, which many a split comes to.
+        const std::size_t units = params.n_gpu_layers < 0
+                                      ? shape.units.size()
+                                      : std::min(shape.units.size(), static_cast<std::size_t>(params.n_gpu_layers));
+        for (const int count : llama_layer_assignment(load.split, units)) {
+            key += std::to_string(count) + ' ';
+        }
+    } else {
+        for (const float share : load.split) {
+            std::uint32_t bits = 0;   // exactly, where printing it would round
+            std::memcpy(&bits, &share, sizeof bits);
+            key += std::to_string(bits) + ' ';
+        }
     }
-    for (const ComputeDevice& gpu : gpus) {
+    for (const ComputeDevice& gpu : cards_in_use(gpus, params)) {
         key += '\n' + gpu.name;
     }
     static std::mutex                                   mutex;
     static std::map<std::string, std::vector<CardNeed>> made;
+    static std::set<std::string>                        wordy;   // architectures that want their vocabulary
+    bool wordless = shape.vocab > 0 && !shape.arch.empty();
     {
         const std::lock_guard<std::mutex> lock(mutex);
         if (const auto found = made.find(key); found != made.end()) {
             return found->second;
         }
+        wordless = wordless && wordy.count(shape.arch) == 0;
     }
 
     const trial::Step step("weighing " + std::filesystem::path(params.path).filename().string());
-    model_params.no_alloc  = true;
-    model_params.load_mode = LLAMA_LOAD_MODE_NONE;
-    llama_model* model = llama_model_load_from_file(params.path.c_str(), model_params);
-    if (model == nullptr) {
-        return {};
+    load.model.no_alloc  = true;
+    load.model.load_mode = LLAMA_LOAD_MODE_NONE;
+
+    // Without its vocabulary, but for how many words there are, which is all
+    // of it the buffers depend on. Reading it is most of what a dry run took:
+    // 77 ms rather than 20 on average over 63 models here, every figure the
+    // same, and 300 rather than 70 for gpt-oss-20b. One of them, Inkling,
+    // does not load without, and is given it.
+    std::vector<CardNeed> need;
+    if (wordless) {
+        std::array<llama_model_kv_override, 3> without{};   // the last, all zeros, ends the list
+        without[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+        std::snprintf(without[0].key, sizeof without[0].key, "tokenizer.ggml.model");
+        std::snprintf(without[0].val_str, sizeof without[0].val_str, "none");
+        without[1].tag     = LLAMA_KV_OVERRIDE_TYPE_INT;
+        without[1].val_i64 = static_cast<std::int64_t>(shape.vocab);
+        std::snprintf(without[1].key, sizeof without[1].key, "%s.vocab_size", shape.arch.c_str());
+        load.model.kv_overrides = without.data();
+        need                    = dry_load(params, load.model);
+        load.model.kv_overrides = nullptr;
     }
-    llama_context* ctx = context_for(model, params);
-    if (ctx == nullptr) {
-        llama_model_free(model);
-        return {};
+    const bool again = need.empty();
+    if (again) {
+        need = dry_load(params, load.model);
     }
-    std::vector<CardNeed> need = cards_of(ctx);
-    llama_free(ctx);
-    llama_model_free(model);
 
     const std::lock_guard<std::mutex> lock(mutex);
-    if (made.size() >= 64) {
+    if (wordless && again && !need.empty()) {
+        wordy.insert(shape.arch);
+    }
+    if (need.empty()) {
+        return {};   // asked again next time: a runtime installed since may know it
+    }
+    if (made.size() >= 256) {
         made.clear();
     }
     made.emplace(std::move(key), need);
@@ -951,10 +1054,16 @@ std::uint64_t runtime_allowance(const ComputeDevice& gpu) {
     return 256ULL << 20;   // CUDA, and the ones not measured: Metal, ROCm, SYCL
 }
 
-/// vram_shortfall, answered from a dry run instead of from the header.
-std::string measured_shortfall(const std::vector<CardNeed>& need,
-                               const std::vector<ComputeDevice>& gpus,
-                               std::uint64_t held, const std::string& holder) {
+/// What a load leaves free on a card for it to go well: what the backend takes
+/// for itself, and the margin the header's answer keeps for a desktop that
+/// moves, which a plan from a dry run's figures aims at as well.
+std::uint64_t comfortable(const ComputeDevice& gpu) { return runtime_allowance(gpu) + kMeasuredHeadroom; }
+
+/// Why `need`, a dry run's figures for `params`, does not fit `gpus` with
+/// `spare` left on each, or nothing when it does.
+std::string measured_shortfall(const std::vector<CardNeed>& need, const std::vector<ComputeDevice>& gpus,
+                               const ModelParams& params, std::uint64_t held = 0, const std::string& holder = {},
+                               const std::function<std::uint64_t(const ComputeDevice&)>& spare = comfortable) {
     for (const ComputeDevice& gpu : gpus) {
         // A card that reports no memory at all cannot be judged; one that
         // reports none free is full.
@@ -962,23 +1071,53 @@ std::string measured_shortfall(const std::vector<CardNeed>& need,
         if (index >= need.size() || need[index].total() == 0 || gpu.memory_total == 0) {
             continue;
         }
-        const std::uint64_t wants = need[index].total() + runtime_allowance(gpu);
-        // The same margin vram_shortfall keeps for a desktop that moves, and
-        // the one a plan from a dry run's figures aims at.
-        const std::uint64_t reserve = kMeasuredHeadroom;
-        const std::uint64_t room    = gpu.memory_free > reserve ? gpu.memory_free - reserve : 0;
-        if (wants <= room) {
+        const std::uint64_t wants = need[index].total() + spare(gpu);
+        if (wants <= gpu.memory_free) {
             continue;
         }
         const auto [put, free] = two_amounts(wants, gpu.memory_free);
         const std::string where = gpu.description.empty() ? gpu.name : gpu.description;
-        std::string out = "would put " + put + " on " + where + ", which has " + free + " free. ";
-        if (held > 0 && !holder.empty()) {
-            out += holder + " holds " + format::bytes(held) + " of the cards. ";
-        }
-        return out + "Lower \"Context\", or turn off \"Use dedicated VRAM only\"";
+        const std::string held_by =
+            held > 0 && !holder.empty() ? holder + " holds " + format::bytes(held) + " of the cards. " : std::string();
+        return "would put " + put + " on " + where + ", which has " + free + " free. " + held_by + advice(params);
     }
     return {};
+}
+
+/// Why `params`, divided as they say, do not fit `cards`, or nothing when
+/// they do.
+///
+/// llama.cpp says, from a dry run. The header answers for nothing, and for
+/// itself where a dry run could not change it; otherwise its yes was wrong
+/// for some models, which filled a card to the brim and ended the program at
+/// the first answer, and its no for others, which had been counted too wide.
+/// It is asked alone where no dry run can be made. `need` is the dry run made
+/// already, or where to leave the one made here.
+std::string shortfall(const std::vector<ComputeDevice>& cards, const ModelParams& params,
+                      std::uint64_t held = 0, const std::string& holder = {},
+                      std::vector<CardNeed>* need = nullptr) {
+    std::vector<CardNeed> made;
+    std::vector<CardNeed>& figures = need != nullptr ? *need : made;
+    detail::HeaderSays header;
+    if (figures.empty()) {
+        header = detail::header_says(cards, params, held, holder);
+        if (header.sure) {
+            return header.shortfall;
+        }
+        figures = measured_need(params, cards);
+    }
+    return figures.empty() ? header.shortfall : measured_shortfall(figures, cards, params, held, holder);
+}
+
+/// Whether a card with no room left refuses a buffer. The others have the
+/// system's memory take what does not fit, and run on at its pace.
+bool refuses_when_full([[maybe_unused]] const ComputeDevice& gpu) {
+#if defined(__linux__)
+    const std::string backend = format::to_lower(gpu.backend);
+    return backend.find("cuda") != std::string::npos || backend.find("rocm") != std::string::npos;
+#else
+    return false;
+#endif
 }
 
 /// The most any of `gpus` takes beyond the buffers llama.cpp reports.
@@ -1129,8 +1268,9 @@ ModelParams planned_on(ModelParams params, const GpuConfig& gpu, const std::vect
     if (cards.empty() || policy.mode == GpuSplitMode::Auto) {
         return params;
     }
-    const GpuPlan plan = plan_gpu_split(policy.mode, cards, policy.order, gpu.main_gpu,
-                                        fit != nullptr ? *fit : model_fit(params));
+    const GpuPlan plan = fit != nullptr
+                             ? plan_gpu_split(policy.mode, cards, policy.order, gpu.main_gpu, *fit)
+                             : plan_from_header(policy.mode, cards, policy.order, gpu.main_gpu, params);
     if (!plan.split.empty()) {
         params.tensor_split  = plan.split;
         params.main_gpu      = gpu.main_gpu;
@@ -1158,73 +1298,95 @@ ModelFit last_units(const ModelFit& fit, int count) {
     return part;
 }
 
+/// Divides `params` over again from `need`, what a dry run of them measured,
+/// and keeps that when it fits. Whether it was kept.
+///
+/// The first division is planned from the header, which knows the weights and
+/// the cache and sets an allowance aside on every card for the rest -- 512 MiB
+/// for buffers a dry run of flint put at 194 on a card without the output.
+/// From the figures, the cards first in the order are packed closer to full.
+/// It stands only when a dry run of it fits every card with the margins the
+/// refusal keeps, so no card is handed more than it holds.
+bool repacked(ModelParams& params, std::vector<CardNeed>& need, const std::vector<ComputeDevice>& cards,
+              const GpuConfig& gpu) {
+    if (need.empty() || params.n_gpu_layers >= 0 || !divided(params, gpu)) {
+        return false;
+    }
+    const ModelFit fit = model_fit(params);
+    if (fit.units.empty()) {
+        return false;
+    }
+    const ModelFit measured = calibrated_fit(fit, llama_layer_assignment(params.tensor_split, fit.units.size()),
+                                             need, runtime_allowance(cards));
+    ModelParams again = planned_on(params, gpu, cards, &measured);
+    if (again.tensor_split == params.tensor_split) {
+        return false;
+    }
+    std::vector<CardNeed> checked = measured_need(again, cards);
+    if (checked.empty() || !measured_shortfall(checked, cards, again).empty()) {
+        return false;
+    }
+    params = std::move(again);
+    need   = std::move(checked);
+    return true;
+}
+
+/// Whether `params` fit `cards`, divided as they say or packed closer, as
+/// they then say. `need` is left with the dry run's figures, when one was
+/// asked.
+bool holds(const std::vector<ComputeDevice>& cards, ModelParams& params, const GpuConfig& gpu,
+           std::vector<CardNeed>& need) {
+    return shortfall(cards, params, 0, {}, &need).empty() || repacked(params, need, cards, gpu);
+}
+
 /// How a load fits: not at all, with the whole cache, or with the window
 /// cache only. See ModelParams::window_cache.
 enum class Fit { No, Whole, Window };
 
 /// How a load of `asked` fits `cards`, decided the way ModelHost::load
-/// decides it: divided as `gpu` divides it, the whole cache before the window
-/// one, and llama.cpp's own figures asked before the header's no is believed.
-Fit fits_on(const std::vector<ComputeDevice>& cards, const ModelParams& asked, const GpuConfig& gpu) {
-    const ModelParams whole = planned_on(asked, gpu, cards);
-    if (vram_shortfall(cards, whole.path, whole, 0, {}).empty()) {
-        return Fit::Whole;
-    }
-    std::vector<CardNeed> need = measured_need(whole, cards);
-    if (!need.empty() && measured_shortfall(need, cards, 0, {}).empty()) {
+/// decides it: the whole cache before the window one. `place` divides a model
+/// over them.
+Fit fits_on(const std::vector<ComputeDevice>& cards, const ModelParams& asked, const GpuConfig& gpu,
+            const std::function<ModelParams(const ModelParams&)>& place) {
+    ModelParams           whole = place(asked);
+    std::vector<CardNeed> need;
+    if (holds(cards, whole, gpu, need)) {
         return Fit::Whole;
     }
     if (!window_could_help(whole, cards)) {
         return Fit::No;
     }
-    ModelParams windowed = asked;
+    ModelParams windowed  = asked;
     windowed.window_cache = true;
-    windowed = planned_on(windowed, gpu, cards);
-    if (vram_shortfall(cards, windowed.path, windowed, 0, {}).empty()) {
-        return Fit::Window;
-    }
-    need = measured_need(windowed, cards);
-    return !need.empty() && measured_shortfall(need, cards, 0, {}).empty() ? Fit::Window : Fit::No;
+    windowed              = place(windowed);
+    need.clear();
+    return holds(cards, windowed, gpu, need) ? Fit::Window : Fit::No;
 }
 
-/// `cards` with the room the delegator `placed` takes set aside: on the card
-/// it is pinned to, or shared out as its split shares it. From its header,
-/// which is all there is of a model that is not loaded.
+/// The same, divided as `gpu` divides it.
+Fit fits_on(const std::vector<ComputeDevice>& cards, const ModelParams& asked, const GpuConfig& gpu) {
+    return fits_on(cards, asked, gpu, [&](const ModelParams& params) { return planned_on(params, gpu, cards); });
+}
+
+/// `cards` with the room the delegator `placed` takes set aside, from a dry
+/// run of it.
 std::vector<ComputeDevice> less_delegator(std::vector<ComputeDevice> cards, const ModelParams& placed) {
-    const ModelShape shape = read_model_shape(placed.path);
-    if (shape.weights == 0) {
-        return cards;
-    }
-    const std::uint64_t sliding =
-        shape.sliding_cells(placed.n_ctx, placed.n_batch, placed.window_cache, placed.sequences);
-    const std::uint64_t bytes =
-        shape.known ? shape.resident_bytes(placed.n_ctx, sliding) - shape.host_weights + shape.compute_bytes(placed.n_batch)
-                    : shape.weights + shape.weights / 10;
-    const auto share_of = [&placed](const ComputeDevice& card) -> double {
-        if (placed.split_mode == "none") {
-            return card.index == placed.main_gpu ? 1.0 : 0.0;
-        }
-        if (placed.tensor_split.empty()) {
-            return static_cast<double>(card.memory_free);   // llama.cpp's own rule: by what is free
-        }
-        const auto index = static_cast<std::size_t>(card.index);
-        return index < placed.tensor_split.size() ? static_cast<double>(placed.tensor_split[index]) : 0.0;
-    };
-    double total = 0.0;
-    for (const ComputeDevice& card : cards) {
-        total += share_of(card);
-    }
-    if (total <= 0.0) {
-        return cards;
-    }
+    const std::vector<CardNeed> need = measured_need(placed, cards);
     for (ComputeDevice& card : cards) {
-        const auto set_aside = static_cast<std::uint64_t>(static_cast<double>(bytes) * share_of(card) / total);
-        card.memory_free = card.memory_free > set_aside ? card.memory_free - set_aside : 0;
+        const auto index = static_cast<std::size_t>(card.index);
+        if (index < need.size() && need[index].total() > 0) {
+            const std::uint64_t set_aside = need[index].total() + runtime_allowance(card);
+            card.memory_free = card.memory_free > set_aside ? card.memory_free - set_aside : 0;
+        }
     }
     return cards;
 }
 
 }  // namespace
+
+std::vector<CardNeed> detail::dry_run(const ModelParams& params, const std::vector<ComputeDevice>& gpus) {
+    return measured_need(params, gpus);
+}
 
 bool memory_has_room(std::uint64_t wanted, std::uint64_t resident, std::uint64_t going,
                      std::uint64_t used, std::uint64_t total) {
@@ -1261,6 +1423,7 @@ ModelHost::ModelHost(std::filesystem::path log_path) {
     // Install the diversion before backend init so even startup chatter about
     // devices and backends goes to the file rather than to a terminal nobody has open.
     llama_log_set(log_to_file, nullptr);
+    listen_for_aborts();
 
     // And stderr with it, which is not the same diversion and is the one that
     // matters when something goes badly wrong.
@@ -1355,24 +1518,14 @@ bool ModelHost::fits_beside(const ModelParams& requested, Role role, bool beside
     if (experts_.empty() && !router_ && !beside_mlx) {
         return true;   // nothing to share with; the load's own checks speak
     }
-    const ModelParams params = placed(requested, role);
-
     // The cards, where they say what is free. That figure is live, so what is
     // already resident is in it.
     const std::vector<ComputeDevice> gpus = gpu_devices();
     const bool cards_say = std::any_of(gpus.begin(), gpus.end(),
                                        [](const ComputeDevice& gpu) { return gpu.memory_free > 0; });
-    if (cards_say
-        && !vram_shortfall(params.path, params, resident_bytes(), "the models in use").empty()) {
-        // A model with a sliding window is loaded with the window cache when
-        // the whole one does not fit (see load), so it fits when that does.
-        ModelParams windowed = requested;
-        windowed.window_cache = true;
-        windowed = placed(windowed, role);
-        if (!window_could_help(params, gpus)
-            || !vram_shortfall(windowed.path, windowed, resident_bytes(), "the models in use").empty()) {
-            return false;
-        }
+    const auto place = [this, role](const ModelParams& params) { return placed(params, role); };
+    if (cards_say && fits_on(gpus, requested, gpu_, place) == Fit::No) {
+        return false;
     }
 
     // The machine's memory, where the cards share it or do not say. A model
@@ -1380,7 +1533,7 @@ bool ModelHost::fits_beside(const ModelParams& requested, Role role, bool beside
     // gigabytes -- is not loaded beside another: the desktop and everything
     // else on it live there too, and a machine paging its model weights is
     // slower than one that waited for the other model to finish.
-    return !in_system_memory(gpus) || memory_holds(params);
+    return !in_system_memory(gpus) || memory_holds(requested);
 }
 
 bool ModelHost::in_system_memory(const std::vector<ComputeDevice>& gpus) {
@@ -1457,23 +1610,25 @@ std::vector<std::string> ModelHost::devices() {
 
 ModelParams ModelHost::placed_delegator(const ModelParams& requested) const {
     ModelParams params = requested;
+    params.sequences   = 1 + scoring_branches(requested);
+    const ModelParams asked = params;
     place_delegator(params, gpu_);
-    const std::vector<int> cards = delegator_cards(gpu_, requested);
-    if (cards.empty() || vram_shortfall(params.path, params, 0, {}).empty()) {
+    const std::vector<int> cards = delegator_cards(gpu_, asked);
+    if (cards.empty() || shortfall(gpu_devices(), params).empty()) {
         return params;  // the mode leaves it alone, or the card it was given holds it
     }
     // The card place_delegator chose is too small for this delegator. Another
     // one may not be: the first that holds it gets it whole.
     for (const int card : cards) {
-        ModelParams there = requested;
+        ModelParams there = asked;
         pin_to_card(there, card);
-        if (vram_shortfall(there.path, there, 0, {}).empty()) {
+        if (shortfall(gpu_devices(), there).empty()) {
             return there;
         }
     }
     // No one card holds it, so it is divided the way an expert would be --
     // which in "one card only" leaves it where it was, and the refusal stands.
-    ModelParams divided = requested;
+    ModelParams divided = asked;
     if (refresh_gpu_split(divided, gpu_).empty()) {
         return params;
     }
@@ -1528,8 +1683,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     const std::vector<ComputeDevice> cards = asked.on_processor ? std::vector<ComputeDevice>{} : gpu_devices();
 
     // What llama.cpp says `params` puts on each card, once a dry run of it has
-    // been made. Made only where the header's figures are not enough to go
-    // on, and a quarter of a second for a 33 GB model when it is.
+    // been made: where the header leaves something open. See shortfall.
     std::vector<CardNeed> need;
 
     // The cache. llama.cpp keeps the whole context on every layer, sliding-
@@ -1537,18 +1691,14 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     // rewound past it, and reuse_prefix rewinds it every turn. So the whole
     // cache it is, unless that does not fit and the model has a window: then
     // the window cache, 2 GB less on flint at 32K, which reuse_prefix rewinds
-    // only as far as it can. Not fitting is asked of the header first and of
-    // a dry run before believing it, as the refusal below is.
-    if (window_could_help(params, cards) && !vram_shortfall(params.path, params, 0, {}).empty()) {
-        need = measured_need(params, cards);
-        if (!need.empty() && !measured_shortfall(need, cards, 0, {}).empty()) {
-            ModelParams windowed = asked;
-            windowed.window_cache = true;
-            params = placed(windowed, role);
-            need.clear();
-            note(std::filesystem::path(params.path).filename().string() + ": the whole cache does not fit at "
-                 + std::to_string(params.n_ctx) + " tokens, so the sliding-window layers keep their window only");
-        }
+    // only as far as it can.
+    if (window_could_help(params, cards) && !holds(cards, params, gpu_, need)) {
+        ModelParams windowed = asked;
+        windowed.window_cache = true;
+        params = placed(windowed, role);
+        need.clear();
+        note(std::filesystem::path(params.path).filename().string() + ": the whole cache does not fit at "
+             + std::to_string(params.n_ctx) + " tokens, so the sliding-window layers keep their window only");
     }
 
     // Layers left to the program, and the processor allowed some: when the
@@ -1556,13 +1706,13 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     // fit go on them and the rest on the processor. Without this every layer
     // was asked for, and a model a little larger than the card did not load
     // at all, though Models had said it would run partly on the processor.
-    // A layer count at a time, halving: a dry run is a quarter of a second.
+    // A layer count at a time, halving.
     if (!params.gpu_only && params.n_gpu_layers < 0 && !cards.empty()) {
         if (need.empty()) {
             need = measured_need(params, cards);
         }
         const int layers = static_cast<int>(read_model_shape(params.path).layers);
-        if (layers > 0 && !need.empty() && !measured_shortfall(need, cards, 0, {}).empty()) {
+        if (layers > 0 && !need.empty() && !measured_shortfall(need, cards, params).empty()) {
             // Each count tried is divided over the cards afresh, as the
             // layers it puts there and no others: llama.cpp gives the cards
             // the last of them, and shares those out by the split. The split
@@ -1592,21 +1742,21 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
                     trial = planned_on(trial, gpu_, cards, &part);
                 }
                 std::vector<CardNeed> got = measured_need(trial, cards);
-                bool holds = !got.empty() && measured_shortfall(got, cards, 0, {}).empty();
-                if (!holds && planning && desktop) {
+                bool held = !got.empty() && measured_shortfall(got, cards, trial).empty();
+                if (!held && planning && desktop) {
                     ModelParams bare = planned_on(trial, gpu_, without_room(cards), &part);
                     if (bare.tensor_split != trial.tensor_split) {
                         got   = measured_need(bare, cards);
-                        holds = !got.empty() && measured_shortfall(got, cards, 0, {}).empty();
+                        held  = !got.empty() && measured_shortfall(got, cards, bare).empty();
                         trial = std::move(bare);
                     }
                 }
-                if (holds) {
+                if (held) {
                     fits   = count;
                     best   = std::move(got);
                     chosen = std::move(trial);
                 }
-                return holds;
+                return held;
             };
             while (over - fits > 1) {
                 const int count = (fits + over) / 2;
@@ -1645,38 +1795,23 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
         }
     }
 
-    // Packed to llama.cpp's own figures. The split above is planned from the
-    // header, which knows the weights and the cache and sets 512 MiB aside on
-    // every card for the rest -- buffers a dry run of flint put at 194 MiB on
-    // a card without the output. Planned again from what a dry run measured,
-    // the split packs the cards first in the order closer to full. It is used
-    // only when a dry run of it fits every card with the margins the refusal
-    // below keeps, so no card is handed more than it holds. A model only
-    // partly on the cards was planned from a dry run as its layers were
-    // counted, above.
-    if (divided(params, gpu_) && params.n_gpu_layers < 0) {
-        const ModelFit fit = model_fit(params);
-        if (!fit.units.empty() && need.empty()) {
+    // Packed to llama.cpp's own figures: see repacked. A model only partly on
+    // the cards was planned from a dry run as its layers were counted, above.
+    if (params.n_gpu_layers < 0 && divided(params, gpu_)) {
+        if (need.empty()) {
             need = measured_need(params, cards);
         }
-        if (!fit.units.empty() && !need.empty()) {
-            const ModelFit measured = calibrated_fit(fit, llama_layer_assignment(params.tensor_split, fit.units.size()),
-                                                     need, runtime_allowance(cards));
-            ModelParams packed = planned_on(params, gpu_, cards, &measured);
-            if (packed.tensor_split != params.tensor_split) {
-                std::vector<CardNeed> checked = measured_need(packed, cards);
-                if (!checked.empty() && measured_shortfall(checked, cards, 0, {}).empty()) {
-                    params = std::move(packed);
-                    need   = std::move(checked);
-                }
-            }
-        }
+        repacked(params, need, cards, gpu_);
     }
 
-    // Refuse before allocating anything, when asked to. A driver handed more
-    // than the card holds does not fail -- it spills into system RAM and runs
-    // on at a crawl -- so this is the only point at which saying no is cheap.
-    if (params.vram_only && !params.on_processor) {
+    // Refuse before allocating anything, which is the only point at which
+    // saying no is cheap. Asked to, for any card: most drivers handed more
+    // than theirs holds do not fail, they spill into system RAM and run on at
+    // a crawl. And always for one that refuses: there it is the load that
+    // fails, minutes in, or, with everything of the model's on the card and
+    // no room for what the card computes in, the first answer, which took the
+    // program with it.
+    if (!params.on_processor) {
         // What is already on the cards, and what it is. Loading an expert
         // frees every expert nobody is using first, so what is resident then
         // is the delegator and the experts in use -- and loading the delegator
@@ -1685,32 +1820,31 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
         const std::string   holder =
             role == Role::Expert ? (experts_.empty() ? "the delegator" : "the models in use")
                                  : "the resident experts";
-        std::string shortfall = vram_shortfall(params.path, params, held, holder);
-        if (!shortfall.empty()) {
-            // The estimate allows wide for what the header cannot say, and on a
-            // model that only just fits that is the difference: it set 512 MiB
-            // aside on every card for buffers a dry run put at 130 to 180 MB,
-            // and refused a 33 GB model that three cards held with half a
-            // gigabyte to spare on each. So before saying no, ask llama.cpp.
-            if (need.empty()) {
-                need = measured_need(params, cards);
-            }
-            if (!need.empty()) {
-                shortfall = measured_shortfall(need, cards, held, holder);
-            }
+        std::vector<ComputeDevice> strict;
+        std::copy_if(cards.begin(), cards.end(), std::back_inserter(strict), refuses_when_full);
+        std::string reason;
+        if (params.vram_only || !strict.empty()) {
+            reason = shortfall(cards, params, held, holder, &need);
         }
-        if (!shortfall.empty()) {
-            error = std::filesystem::path(params.path).filename().string() + " " + shortfall;
+        if (!reason.empty() && !params.vram_only) {
+            // With the least a card has been seen to need beside the buffers,
+            // and no margin: nobody asked for one, and a no to a model that
+            // would have run is worse than a load that fails.
+            reason = measured_shortfall(need, strict, params, held, holder,
+                                        [](const ComputeDevice&) { return std::uint64_t{128} << 20; });
+        }
+        if (!reason.empty()) {
+            error = std::filesystem::path(params.path).filename().string() + " " + reason;
             return nullptr;
         }
     }
 
     ProgressBridge bridge{&progress, &cancel, -1.0F, false};
 
-    // `split` has to outlive the load call: the parameters point into it.
-    const std::vector<ComputeDevice> gpus = gpu_devices();
-    std::vector<float>               split;
-    llama_model_params model_params = model_params_for(params, gpus, split);
+    // Divided over the cards as they were when it was judged: see shares_on.
+    const std::vector<ComputeDevice> gpus = params.on_processor ? gpu_devices() : cards;
+    LoadParams          load_params  = load_params_for(params, gpus);
+    llama_model_params& model_params = load_params.model;
     model_params.progress_callback = progress_trampoline;
     model_params.progress_callback_user_data = &bridge;
 
@@ -1747,7 +1881,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
     }
 
     const auto loading = std::chrono::steady_clock::now();
-    t_errors.clear();
+    reported_errors().clear();
     // Until its context is made and its projector read: see runtime/trial.hpp.
     const trial::Step step("loading " + std::filesystem::path(params.path).filename().string());
     llama_model* model = llama_model_load_from_file(params.path.c_str(), model_params);
@@ -1763,7 +1897,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
             own.reset();
             sent.clear();
             model_params.load_mode = llama_model_default_params().load_mode;
-            t_errors.clear();
+            reported_errors().clear();
             model = llama_model_load_from_file(params.path.c_str(), model_params);
         }
     }
@@ -1924,6 +2058,9 @@ LoadedModel* ModelHost::acquire_router(const ModelParams& params,
     }
     // Kept for an expert's context to leave it room: see with_room.
     router_asked_ = params;
+    if (router_ && !router_->failed().empty()) {
+        router_.reset();   // a card gave up on it: read again, if there is room
+    }
     if (router_ && router_->path() == params.path) {
         return router_.get();
     }
@@ -1969,7 +2106,7 @@ LoadedModel* ModelHost::acquire_router(const ModelParams& params,
     const ModelParams planned = placed_delegator(params);
     const bool        system  = in_system_memory(gpu_devices());
     const auto        no_room = [&] {
-        return !vram_shortfall(planned.path, planned, 0, {}).empty() || (system && !memory_holds(params));
+        return !shortfall(gpu_devices(), planned).empty() || (system && !memory_holds(params));
     };
     std::function<void()> unused_mlx = idle_mlx;
     while ((!experts_.empty() || unused_mlx) && no_room()) {
@@ -2019,6 +2156,9 @@ LoadedModel* ModelHost::router_for_serving(int n_ctx) {
         return nullptr;
     }
     LoadedModel& router = *router_;
+    if (router.serving_ && !router.serving_->failed().empty()) {
+        release_router_serving();
+    }
     if (n_ctx <= router.context_size()) {
         return &router;
     }
@@ -2041,14 +2181,17 @@ LoadedModel* ModelHost::router_for_serving(int n_ctx) {
             held += router.on_cards_[static_cast<std::size_t>(card.index)];
         }
     }
+    const int copies = input_copies(static_cast<std::size_t>(std::count_if(router.on_cards_.begin(), router.on_cards_.end(),
+                                                                          [](std::uint64_t bytes) { return bytes > 0; })),
+                                    true);
     const auto fits = [&](int tokens) {
         if (!shape.known) {
             return true;   // nothing to judge by: the context's own allocation says
         }
-        const std::uint64_t cache = shape.kv_bytes(tokens, shape.sliding_cells(tokens, loaded.n_batch,
-                                                                               loaded.window_cache))
-                                  + shape.state_bytes();
-        const std::uint64_t compute = shape.compute_bytes(loaded.n_batch);
+        const std::uint64_t sliding = shape.sliding_cells(tokens, loaded.n_batch, loaded.window_cache);
+        const std::uint64_t cache   = shape.kv_bytes(tokens, sliding) + shape.state_bytes();
+        const std::uint64_t compute = shape.working_bytes(tokens, loaded.n_batch, sliding, loaded.flash_attn, copies)
+                                    + shape.logit_bytes(1);
         if (held == 0) {
             std::uint64_t used  = 0;
             std::uint64_t total = 0;
@@ -2135,8 +2278,7 @@ bool ModelHost::routes_off_cards(const ModelParams& params, const Keep& keep) co
     if (experts_.empty() || !processor_may_hold(params)) {
         return false;
     }
-    const ModelParams planned = placed_delegator(params);
-    if (vram_shortfall(planned.path, planned, 0, {}).empty()) {
+    if (shortfall(gpu_devices(), placed_delegator(params)).empty()) {
         return false;   // room on the cards beside the experts
     }
     const bool all_in_use = std::all_of(experts_.begin(), experts_.end(), [&keep](const Resident& resident) {
@@ -2161,7 +2303,6 @@ bool ModelHost::fits_now(const ModelParams& params) const {
     if (std::none_of(cards.begin(), cards.end(), [](const ComputeDevice& card) { return card.memory_total > 0; })) {
         return true;   // no cards to judge by
     }
-    const RuntimeRegistry::Reading reading;   // the dry runs walk ggml's device lists; see load
     return fits_on(cards, params, gpu_) != Fit::No;
 }
 
@@ -2203,7 +2344,6 @@ bool ModelHost::needs_router_room(const ModelParams& params, const Keep& keep) c
             }
         }
     }
-    const RuntimeRegistry::Reading reading;
     return fits_on(cards, params, gpu_) == Fit::No;
 }
 
@@ -2250,9 +2390,7 @@ ModelParams ModelHost::with_room(const ModelParams& asked) const {
     // asked for: the cache grows into memory nobody would have used, rather
     // than into the delegator's, which would send routing to keywords.
     if (!router_ && !router_asked_.path.empty()) {
-        ModelParams delegator = router_asked_;
-        delegator.sequences = 1 + scoring_branches(delegator);
-        const std::vector<ComputeDevice> spared = less_delegator(cards, placed_delegator(delegator));
+        const std::vector<ComputeDevice> spared = less_delegator(cards, placed_delegator(router_asked_));
         if (fits_on(spared, asked, gpu_) != Fit::No) {
             cards = spared;
         }
@@ -2287,9 +2425,6 @@ bool ModelHost::could_hold(const ModelParams& params, bool delegator_stays) cons
     if (shape.weights == 0 || (params.n_gpu_layers >= 0 && params.n_gpu_layers < static_cast<int>(shape.layers))) {
         return true;   // no header to judge by, or set to run partly on the processor: the load says
     }
-    // The dry runs below walk ggml's device lists as a load does, and are
-    // asked from outside one: held still for them the same way. See load.
-    const RuntimeRegistry::Reading reading;
     std::vector<ComputeDevice> cards = gpu_devices();
     if (std::none_of(cards.begin(), cards.end(), [](const ComputeDevice& card) { return card.memory_total > 0; })) {
         return true;
@@ -2350,7 +2485,7 @@ std::optional<std::size_t> ModelHost::reusable(const ExpertId& id, const ModelPa
         const bool roomier = params.n_ctx_most > resident.params.n_ctx_most
                           && !(keep && keep(resident.params.path));
         if (resident.params.path == params.path && (resident.id == id || same_load(resident.params, params))
-            && !roomier) {
+            && !roomier && resident.model->failed().empty()) {
             return at;
         }
     }

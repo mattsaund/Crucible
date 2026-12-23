@@ -576,35 +576,6 @@ TEST(a_model_with_no_readable_attention_shape_claims_no_cache) {
     CHECK_EQ(shape.kv_bytes(8192), std::uint64_t{0});
 }
 
-TEST(the_compute_allowance_follows_the_vocabulary_and_the_batch) {
-    // The logits buffer is the large part, and it is vocabulary times batch.
-    ModelShape small;
-    small.vocab = 32000;
-    ModelShape large;
-    large.vocab = 151936;
-
-    CHECK(large.compute_bytes(512) > small.compute_bytes(512));
-    CHECK(small.compute_bytes(1024) > small.compute_bytes(512));
-    // A batch of zero is not a reason to return nothing: there is still a
-    // graph to run.
-    CHECK(small.compute_bytes(0) > 0);
-}
-
-TEST(the_total_is_the_weights_plus_the_cache_plus_the_compute) {
-    ModelShape shape;
-    shape.known        = true;
-    shape.weights      = 8ULL * 1024 * 1024 * 1024;
-    shape.layers       = 32;
-    shape.vocab        = 32000;
-    shape.kv_per_token = 2048;
-
-    CHECK_EQ(shape.resident_bytes(4096), shape.weights + shape.kv_bytes(4096));
-    CHECK_EQ(shape.total_bytes(4096, 512),
-             shape.resident_bytes(4096) + shape.compute_bytes(512));
-    // The split divides what follows the layers; the compute buffers do not.
-    CHECK(shape.total_bytes(4096, 512) > shape.resident_bytes(4096));
-}
-
 TEST(a_file_that_is_not_a_gguf_reports_its_size_and_nothing_else) {
     TempDir dir;
     const std::filesystem::path file = dir.path() / "not-a-model.gguf";

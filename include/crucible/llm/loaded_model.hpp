@@ -139,6 +139,12 @@ public:
 
     // --- and what only a local model can do --------------------------------
 
+    /// Why a card gave up in the middle of what this model was doing, or
+    /// nothing. Such a model answers nothing more, with this as the reason,
+    /// and ModelHost reads its file again for the next one who asks. See
+    /// on_card in llm/decode.hpp.
+    std::string failed() const;
+
     /// Render `messages` through the model's own chat template, falling back to
     /// ChatML for GGUFs that ship without one.
     std::string format_chat(const std::vector<ChatMessage>& messages,
@@ -275,16 +281,11 @@ private:
     /// turn_end.hpp.
     const TurnEnd& turn_end() const;
 
-    /// generate(), stopped at `end` as well.
-    GenerationStats generate_until(const std::string& prompt, const ModelParams& params,
-                                   const TokenCallback& on_token, const CancelCallback& cancel,
-                                   const std::string& grammar, const ProgressCallback& on_reading,
-                                   const TurnEnd& end);
-
     /// The answer, sampled from whatever the context holds now, up to `end`:
-    /// the second half of generate(), shared with chat_with_pictures.
-    void sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
-                const std::string& grammar, const TurnEnd& end, GenerationStats& stats);
+    /// the second half of generate(), shared with the chats. Why a card gave
+    /// up in the middle of it, or nothing.
+    std::string sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
+                       const std::string& grammar, const TurnEnd& end, GenerationStats& stats);
 
     /// generate()'s first half: `prompt` read into the cache from where the
     /// cache already holds it. False when there is nothing to sample from --

@@ -326,6 +326,25 @@ private:
     std::string                          router_key_;   ///< the loaded delegator's
 };
 
+namespace detail {
+
+/// What a model's header says of the cards it would land on.
+struct HeaderSays {
+    std::string shortfall;      ///< why it does not fit, or nothing when it does
+    bool        sure = false;   ///< a dry run would say the same, so none is asked
+};
+
+/// Whether `params` would fit on `gpus` by its model's header alone. `held`
+/// bytes of them are Crucible's own already, in `holder`.
+HeaderSays header_says(const std::vector<ComputeDevice>& gpus, const ModelParams& params,
+                       std::uint64_t held = 0, const std::string& holder = {});
+
+/// What llama.cpp itself says a load of `params` would put on each of `gpus`,
+/// by ggml device index, from a dry run that allocates nothing.
+std::vector<CardNeed> dry_run(const ModelParams& params, const std::vector<ComputeDevice>& gpus);
+
+}  // namespace detail
+
 /// Whether `wanted` bytes fit in a machine's memory of `total` bytes, `used`
 /// of them in use, beside `resident` bytes of models that stay and once
 /// `going` bytes of models are let go, with a tenth of the memory -- never

@@ -325,7 +325,7 @@ bool measure_importance(const std::filesystem::path& model, const std::string& t
     if (wanted <= 0
         || llama_tokenize(vocab, text.data(), static_cast<std::int32_t>(text.size()), tokens.data(),
                           static_cast<std::int32_t>(tokens.size()), false, false) < 0) {
-        llama_free(context);
+        free_context(context);
         llama_model_free(loaded_model);
         error = "could not read the sample text";
         return false;
@@ -338,7 +338,7 @@ bool measure_importance(const std::filesystem::path& model, const std::string& t
     const bool bos   = llama_vocab_get_add_bos(vocab);
     const int  body  = chunk_tokens - (bos ? 1 : 0);
     const int  total = std::min(max_chunks, static_cast<int>(tokens.size()) / body);
-    Batch      batch(context);
+    Batch      batch(context, chunk_tokens);
     int        done = 0;
     for (; done < total; ++done) {
         if (cancel && cancel()) {
@@ -352,7 +352,8 @@ bool measure_importance(const std::filesystem::path& model, const std::string& t
         }
         llama_memory_clear(llama_get_memory(context), true);
         if (batch.read() != 0) {
-            error = "llama.cpp could not run " + model.filename().string() + " over the sample text";
+            const std::string why = gave_up(context);
+            error = !why.empty() ? why : "llama.cpp could not run " + model.filename().string() + " over the sample text";
             break;
         }
         if (collector.failed) {
@@ -363,7 +364,7 @@ bool measure_importance(const std::filesystem::path& model, const std::string& t
             progress(done + 1, total);
         }
     }
-    llama_free(context);
+    free_context(context);
     llama_model_free(loaded_model);
     if (!error.empty()) {
         return false;

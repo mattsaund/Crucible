@@ -335,7 +335,8 @@ void BatchChat::run() {
                 if (slot.busy) {
                     slot.result.stats.canceled = all_stopped;
                     if (!all_stopped) {
-                        slot.result.error = "the model could not read the batch it was given";
+                        const std::string why = model_.failed();
+                        slot.result.error = why.empty() ? "the model could not read the batch it was given" : why;
                     }
                     finish(slot);
                 }

@@ -504,6 +504,10 @@ int llama_main_gpu(const std::vector<ComputeDevice>& gpus, int main_gpu) {
     return 0;
 }
 
+int input_copies(std::size_t cards, bool whole) {
+    return cards > 1 && whole ? 4 : 1;   // GGML_SCHED_MAX_COPIES
+}
+
 std::string_view gpu_split_mode_id(GpuSplitMode mode) {
     switch (mode) {
         case GpuSplitMode::Auto:     return "auto";

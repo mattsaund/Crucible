@@ -24,6 +24,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <utility>
 
 #include <common/chat.h>
 #include <llama.h>
@@ -658,7 +659,8 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         }
         passing_ = request.passing;
         if (!read_tokens(std::move(tokens), request.params, sink.cancel, result.stats, sink.on_reading)) {
-            if (!result.stats.canceled) {
+            result.error = this->failed();   // a card that gave up, if one did
+            if (result.error.empty() && !result.stats.canceled) {
                 result.error = "the model could not read the prompt";
             }
             return result;
@@ -1025,7 +1027,8 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
         }
         batch.follow(&token, 1);
         if (batch.read() != 0) {
-            stats.canceled = cancel && cancel();
+            ended          = failed();
+            stats.canceled = ended.empty() && cancel && cancel();
             keep_what_was_read();
             break;
         }
@@ -1072,10 +1075,7 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
     // only for a longer one. A whole text in one batch: a model that reads
     // both ways reads all of it at once or not at all.
     if (embedder_ == nullptr || embedder_ctx_ < static_cast<int>(longest)) {
-        if (embedder_ != nullptr) {
-            llama_free(embedder_);
-            embedder_ = nullptr;
-        }
+        free_context(std::exchange(embedder_, nullptr));
         int n_ctx = 512;
         while (n_ctx < static_cast<int>(longest)) {
             n_ctx *= 2;
@@ -1096,7 +1096,7 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
         if (embedder_ != nullptr && llama_pooling_type(embedder_) == LLAMA_POOLING_TYPE_NONE) {
             // A model that names no pooling -- a chat model, not an
             // embedding model -- has its hidden states averaged over the text.
-            llama_free(embedder_);
+            free_context(embedder_);
             made.pooling_type = LLAMA_POOLING_TYPE_MEAN;
             embedder_         = llama_init_from_model(model_, made);
         }
@@ -1113,7 +1113,7 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
 
     const int n_embd = llama_model_n_embd_out(model_) > 0 ? llama_model_n_embd_out(model_) : llama_model_n_embd(model_);
     const std::size_t at_once = std::max<std::size_t>(1, llama_n_seq_max(embedder_));
-    Batch                  batch(embedder_);
+    Batch                  batch(embedder_, embedder_ctx_);   // every token of every text is an output
     const detail::Aborting aborting(embedder_, cancel);
 
     out.vectors.resize(texts.size());
@@ -1140,7 +1140,8 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
         }
         if (batch.read() != 0) {
             out.vectors.clear();
-            out.error = cancel && cancel() ? "stopped" : "The model could not read the input";
+            const std::string why = failed();
+            out.error = !why.empty() ? why : cancel && cancel() ? "stopped" : "The model could not read the input";
             return out;
         }
         for (std::size_t i = first; i < next; ++i) {

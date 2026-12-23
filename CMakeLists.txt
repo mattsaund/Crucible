@@ -529,6 +529,7 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_devices.cpp
         tests/test_runtime.cpp
         tests/test_trial.cpp
+        tests/test_model_fit.cpp
         tests/test_weights.cpp
         tests/test_session.cpp
         tests/test_transcript_edits.cpp

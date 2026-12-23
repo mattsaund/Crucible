@@ -51,9 +51,16 @@ std::string refresh_gpu_split(ModelParams& params, const GpuConfig& gpu);
 /// calibrated by a dry run of the load. See calibrated_fit.
 std::string refresh_gpu_split(ModelParams& params, const GpuConfig& gpu, const ModelFit& fit);
 
-/// What a load of `params` asks of the cards by its model's header: the
+/// What a load of `params` asks of `cards` cards by its model's header: the
 /// figures refresh_gpu_split plans from, sliding window and all.
-ModelFit model_fit(const ModelParams& params);
+ModelFit model_fit(const ModelParams& params, std::size_t cards = 1);
+
+/// How `params` is divided over `gpus` in `mode`, planned from its model's
+/// header. What each card works in is more over several of them than on one
+/// (input_copies), so a model is planned for one card first, and kept there
+/// when it fits.
+GpuPlan plan_from_header(GpuSplitMode mode, const std::vector<ComputeDevice>& gpus, const std::vector<int>& order,
+                         int main_gpu, const ModelParams& params);
 
 /// How a model is divided over `gpus`: the mode it is planned in and the
 /// order of cards a priority plan fills.

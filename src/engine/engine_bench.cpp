@@ -383,12 +383,14 @@ int Engine::bench_at_once(const ModelParams& model, int context) {
             }
         }
     }
-    // Less the weights, the buffers every card keeps (the host's own margin
-    // for a desktop that moves and the backend's pools), and a twentieth
-    // more for those pools growing with the batch. A tenth left gpt-oss-20b
-    // at 13.8 GB one at a time on a 16 GB card with room for more.
-    const std::uint64_t weights = shape.weights - shape.host_weights;
-    const std::uint64_t buffers = shape.compute_bytes(model.n_batch) + cards * (384ULL << 20) + free / 20;
+    // Less the weights, what every card works in and the host's own margin on
+    // each for a desktop that moves, and a twentieth more for the backend's
+    // pools growing with the batch. A tenth left gpt-oss-20b at 13.8 GB one
+    // at a time on a 16 GB card with room for more.
+    const std::uint64_t weights = shape.card_weights();
+    const std::uint64_t each    = shape.working_bytes(context, model.n_batch, shape.sliding_cells(context, model.n_batch, true),
+                                                      model.flash_attn, input_copies(cards, true));
+    const std::uint64_t buffers = cards * (each + kMeasuredHeadroom) + shape.logit_bytes(kMostAtOnce) + free / 20;
     const std::uint64_t room    = free > weights + buffers ? free - weights - buffers : 0;
     return detail::side_by_side(shape, room, context, model.n_batch, kMostAtOnce);
 }

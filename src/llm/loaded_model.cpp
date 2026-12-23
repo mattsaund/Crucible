@@ -123,21 +123,22 @@ LoadedModel::LoadedModel(llama_model* model, llama_context* ctx, std::string pat
 
 LoadedModel::~LoadedModel() {
     serving_.reset();   // its context reads these weights
-    if (embedder_ != nullptr) {
-        llama_free(embedder_);
-    }
+    free_context(embedder_);
 #if defined(CRUCIBLE_HAS_MTMD)
     if (vision_ != nullptr) {
         mtmd_free(vision_);
     }
 #endif
-    if (ctx_ != nullptr) {
-        llama_free(ctx_);
-    }
+    free_context(ctx_);
     if (model_ != nullptr && owns_model_) {
         llama_model_free(model_);
         util::give_back_memory();
     }
+}
+
+std::string LoadedModel::failed() const {
+    const std::string why = gave_up(ctx_);
+    return why.empty() && embedder_ != nullptr ? gave_up(embedder_) : why;
 }
 
 int LoadedModel::count_tokens(const std::string& text) const {
@@ -177,10 +178,16 @@ ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
                        [](const ChatMessage& m) { return !m.images.empty(); })) {
         return chat_with_pictures(request, sink);
     }
-    ChatResult result;
-    passing_     = request.passing;
-    result.stats = generate_until(format_chat(request.messages, /*add_assistant_prefix=*/true), request.params,
-                                  sink.on_text, sink.cancel, {}, sink.on_reading, turn_end());
+    ChatResult             result;
+    const TurnEnd&         end = turn_end();
+    const detail::Aborting aborting(ctx_, sink.cancel);
+    passing_ = request.passing;
+    if (read_prompt(format_chat(request.messages, /*add_assistant_prefix=*/true), request.params, sink.cancel,
+                    result.stats, sink.on_reading)) {
+        result.error = sample(request.params, sink.on_text, sink.cancel, {}, end, result.stats);
+    } else if (result.error = failed(); result.error.empty() && !result.stats.canceled) {
+        result.error = "the model could not read the prompt";
+    }
     return result;
 }
 
@@ -486,6 +493,10 @@ void LoadedModel::forget() {
 }
 
 void LoadedModel::keep_what_was_read() {
+    if (!failed().empty()) {
+        forget();   // nothing on the card is to be trusted, nor touched
+        return;
+    }
     if (!llama_model_is_recurrent(model_) && !llama_model_is_hybrid(model_)) {
         // llama.cpp takes the positions of a micro-batch it did not finish
         // back out of the cache itself; this cut makes sure of it, and of the
@@ -652,7 +663,13 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
         // token -- eight an order on gpt-oss, which was most of a route once
         // the prompt was kept. The prompt's own sequence is never touched, so
         // nothing has to be put back after.
-        const int batch_size = std::max(1, static_cast<int>(llama_n_batch(ctx_)));
+        // Every token of them asks for an output, so a pass takes no more of
+        // them than it has room for: a roster of longer names takes two. A
+        // name longer than all of that room is scored on what fits in it.
+        const auto most = static_cast<std::size_t>(
+            std::max(1, std::min(static_cast<int>(llama_n_batch(ctx_)),
+                                 outputs_at_once(static_cast<int>(llama_n_seq_max(ctx_))))));
+        const auto rest = [&](std::size_t label) { return std::min(labels[label].size() - 1, most); };
         Batch       batch(ctx_);
         std::size_t next = 0;
         while (next < longer.size()) {
@@ -660,14 +677,10 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
                 return false;   // nothing half scored is handed back
             }
             std::vector<std::size_t> group;
-            int count = 0;
-            while (next < longer.size() && group.size() < branches
-                   && count + static_cast<int>(labels[longer[next]].size()) - 1 <= batch_size) {
-                count += static_cast<int>(labels[longer[next]].size()) - 1;
+            std::size_t              count = 0;
+            while (next < longer.size() && group.size() < branches && count + rest(longer[next]) <= most) {
+                count += rest(longer[next]);
                 group.push_back(longer[next++]);
-            }
-            if (group.empty()) {
-                return false;   // a label longer than a batch
             }
 
             batch.clear();
@@ -675,7 +688,7 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
                 const auto branch = static_cast<llama_seq_id>(g + 1);
                 llama_memory_seq_cp(memory, 0, branch, -1, -1);
                 const std::vector<llama_token>& label = labels[group[g]];
-                for (std::size_t t = 0; t + 1 < label.size(); ++t) {
+                for (std::size_t t = 0; t < rest(group[g]); ++t) {
                     batch.add(label[t], static_cast<std::size_t>(end) + t, branch, true);
                 }
             }
@@ -683,7 +696,7 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
             int  at   = 0;
             for (std::size_t g = 0; g < group.size(); ++g) {
                 const std::vector<llama_token>& label = labels[group[g]];
-                for (std::size_t t = 0; read && t + 1 < label.size(); ++t, ++at) {
+                for (std::size_t t = 0; read && t < rest(group[g]); ++t, ++at) {
                     const float* logits = llama_get_logits_ith(ctx_, at);
                     read = logits != nullptr;
                     if (read) {
@@ -741,18 +754,11 @@ GenerationStats LoadedModel::generate(const std::string& prompt,
                                       const CancelCallback& cancel,
                                       const std::string& grammar,
                                       const ProgressCallback& on_reading) {
-    return generate_until(prompt, params, on_token, cancel, grammar, on_reading, {});
-}
-
-GenerationStats LoadedModel::generate_until(const std::string& prompt, const ModelParams& params,
-                                            const TokenCallback& on_token, const CancelCallback& cancel,
-                                            const std::string& grammar, const ProgressCallback& on_reading,
-                                            const TurnEnd& end) {
     const std::lock_guard<std::recursive_mutex> lock(use_);
     GenerationStats stats;
     const detail::Aborting aborting(ctx_, cancel);
     if (read_prompt(prompt, params, cancel, stats, on_reading)) {
-        sample(params, on_token, cancel, grammar, end, stats);
+        sample(params, on_token, cancel, grammar, {}, stats);
     }
     return stats;
 }
@@ -876,8 +882,9 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
     return true;
 }
 
-void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
-                         const std::string& grammar, const TurnEnd& end, GenerationStats& stats) {
+std::string LoadedModel::sample(const ModelParams& params, const TokenCallback& on_token,
+                                const CancelCallback& cancel, const std::string& grammar, const TurnEnd& end,
+                                GenerationStats& stats) {
     const llama_vocab* vocab = llama_model_get_vocab(model_);
     const int context_size = static_cast<int>(llama_n_ctx(ctx_));
     llama_sampler* chain = llm::build_sampler_chain(vocab, params, grammar);
@@ -889,8 +896,9 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
     // --- token generation --------------------------------------------------
     const auto output_start = Clock::now();
     const int limit = params.max_tokens > 0 ? params.max_tokens : context_size;
-    ReplyText text(end);
-    Batch     batch(ctx_);
+    ReplyText   text(end);
+    Batch       batch(ctx_);
+    std::string why;
 
     for (int produced = 0; produced < limit; ++produced) {
         if (cancel && cancel()) {
@@ -921,7 +929,8 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
 
         batch.follow(&token, 1);
         if (batch.read() != 0) {
-            stats.canceled = cancel && cancel();
+            why            = failed();
+            stats.canceled = why.empty() && cancel && cancel();
             keep_what_was_read();
             break;
         }
@@ -934,6 +943,7 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
         on_token(left);
     }
     stats.output_ms = ms_since(output_start);
+    return why;
 }
 
 ChatResult LoadedModel::chat_with_pictures(const ChatRequest& request, const ChatSink& sink) {
@@ -976,7 +986,7 @@ ChatResult LoadedModel::chat_with_pictures(const ChatRequest& request, const Cha
     if (!result.error.empty() || result.stats.canceled) {
         return result;
     }
-    sample(request.params, sink.on_text, sink.cancel, {}, turn_end(), result.stats);
+    result.error = sample(request.params, sink.on_text, sink.cancel, {}, turn_end(), result.stats);
     // What the context now holds starts with pictures, which no later prompt
     // of text can share: the next turn starts over too.
     forget();
@@ -1095,10 +1105,13 @@ std::string LoadedModel::read_pictures(const std::vector<std::string>& blobs, co
     const auto prompt_start = Clock::now();
     stats.prompt_tokens = static_cast<int>(mtmd_helper_get_n_tokens(chunks.get()));
     llama_pos past = 0;
-    if (mtmd_helper_eval_chunks(vision_, ctx_, chunks.get(), 0, 0, batch_size,
-                                /*logits_last=*/true, &past) != 0) {
-        stats.canceled = cancel && cancel();
-        return stats.canceled ? std::string() : std::string("the model could not read the pictures");
+    const std::int32_t read = on_card(ctx_, [&] {
+        return mtmd_helper_eval_chunks(vision_, ctx_, chunks.get(), 0, 0, batch_size, /*logits_last=*/true, &past);
+    });
+    if (read != 0) {
+        const std::string why = failed();
+        stats.canceled        = why.empty() && cancel && cancel();
+        return !why.empty() ? why : stats.canceled ? std::string() : std::string("the model could not read the pictures");
     }
     stats.prompt_ms = ms_since(prompt_start);
     return {};
