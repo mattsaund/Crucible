@@ -400,6 +400,7 @@ struct State {
     std::atomic<bool>                        stop{false};       ///< the one under way is to stop
     int                                      checking = 0;      ///< looks under way
     std::set<std::string, std::less<>>       removing;   ///< to be deleted, or being
+    std::set<std::string, std::less<>>       again;      ///< of those, the ones to be installed once they are gone
     int                                      deleting = 0;   ///< threads at it
     std::map<std::string, Note, std::less<>> notes;
 };
@@ -657,7 +658,8 @@ Status status(const Runner& runner) {
     const std::lock_guard<std::mutex> lock(s.mutex);
     out.working  = s.working == runner.id;
     out.removing = s.removing.count(runner.id) != 0;
-    out.waiting = std::find(s.line.begin(), s.line.end(), runner.id) != s.line.end();
+    out.waiting  = s.again.count(runner.id) != 0
+               || std::find(s.line.begin(), s.line.end(), runner.id) != s.line.end();
     if (const auto found = s.notes.find(runner.id); found != s.notes.end()) {
         out.said  = found->second.said;
         out.part  = found->second.part;
@@ -738,6 +740,10 @@ bool start_install(std::string_view id, std::string& error) {
         error = std::string(runner->name) + " is on its way";
         return false;
     }
+    if (s.removing.count(id) != 0) {
+        s.again.emplace(id);   // now it would be found here, and then deleted
+        return true;
+    }
     s.notes.erase(std::string(id));
     s.line.emplace_back(id);
     if (!s.running) {
@@ -753,6 +759,7 @@ void cancel(std::string_view id) {
     State&                            s = state();
     const std::lock_guard<std::mutex> lock(s.mutex);
     s.line.erase(std::remove(s.line.begin(), s.line.end(), id), s.line.end());
+    s.again.erase(std::string(id));
     if (s.working == id) {
         s.stop.store(true);
     }
@@ -762,6 +769,7 @@ void mark_removing(std::string_view id) {
     State&                            s = state();
     const std::lock_guard<std::mutex> lock(s.mutex);
     s.removing.emplace(id);
+    s.again.erase(std::string(id));   // whatever was asked for last is what is meant
     s.notes.erase(std::string(id));
 }
 
@@ -769,12 +777,17 @@ bool remove(std::string_view id, std::string& error) {
     State&        s      = state();
     const Runner* runner = find(id);
     const auto    ended  = [&](std::string why) {
-        const std::lock_guard<std::mutex> lock(s.mutex);
-        if (const auto marked = s.removing.find(id); marked != s.removing.end()) {
-            s.removing.erase(marked);
+        bool again = false;
+        {
+            const std::lock_guard<std::mutex> lock(s.mutex);
+            s.removing.erase(std::string(id));
+            again = s.again.erase(std::string(id)) != 0;
+            if (!why.empty()) {
+                s.notes[std::string(id)] = {{}, -1, why};
+            }
         }
-        if (!why.empty()) {
-            s.notes[std::string(id)] = {{}, -1, why};
+        if (std::string refused; again && !start_install(id, refused)) {
+            note(id, {{}, -1, refused});
         }
         error = std::move(why);
         return error.empty();
@@ -843,7 +856,11 @@ void update_all(const Stop& stop) {
     }
     for (const std::string& id : here) {
         std::string ignored;
-        if (const Runner* runner = find(id); !said_stop(stop) && runner != nullptr && status(*runner).update) {
+        const Runner* runner = find(id);
+        if (runner == nullptr || said_stop(stop)) {
+            continue;
+        }
+        if (const Status now = status(*runner); now.update && !now.removing) {
             start_install(id, ignored);
         }
     }

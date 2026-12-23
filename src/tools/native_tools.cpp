@@ -507,6 +507,27 @@ std::string function_named(std::string_view name) {
     return std::string(name);
 }
 
+constexpr std::string_view kFunctionOpen   = "<function=";
+constexpr std::string_view kFunctionClose  = "</function>";
+constexpr std::string_view kParameterOpen  = "<parameter=";
+constexpr std::string_view kParameterClose = "</parameter>";
+
+/// Past the tag that closes the function `at` is in, and past what its
+/// arguments hold, which may have such a tag in it. npos when none does.
+std::size_t function_end(std::string_view text, std::size_t at) {
+    for (;;) {
+        const std::size_t close    = text.find(kFunctionClose, at);
+        const std::size_t argument = text.find(kParameterOpen, at);
+        if (argument == std::string_view::npos || close < argument) {
+            return close == std::string_view::npos ? close : close + kFunctionClose.size();
+        }
+        at = text.find(kParameterClose, argument);
+        if (at == std::string_view::npos) {
+            return at;
+        }
+    }
+}
+
 /// The call inside a <tool_call> block, as a name and arguments.
 std::optional<ToolCall> call_in_block(std::string_view body) {
     body = trimmed(body);
@@ -522,21 +543,24 @@ std::optional<ToolCall> call_in_block(std::string_view body) {
                                 arguments.is_string() ? arguments.get<std::string>() : arguments.dump(), why);
     }
     // Qwen: <function=read_file><parameter=path>app.js</parameter></function>
-    if (const std::size_t named = body.find("<function="); named != std::string_view::npos) {
+    if (const std::size_t named = body.find(kFunctionOpen); named != std::string_view::npos) {
+        body = body.substr(0, function_end(body, named));   // another one after it has arguments of its own
         const std::size_t close = body.find('>', named);
         if (close == std::string_view::npos) {
             return std::nullopt;
         }
-        const std::string_view name = body.substr(named + 10, close - named - 10);
+        const std::size_t      from = named + kFunctionOpen.size();
+        const std::string_view name = body.substr(from, close - from);
         json                   arguments = json::object();
-        for (std::size_t at = body.find("<parameter=", close); at != std::string_view::npos;
-             at = body.find("<parameter=", at)) {
+        for (std::size_t at = body.find(kParameterOpen, close); at != std::string_view::npos;
+             at = body.find(kParameterOpen, at)) {
+            const std::size_t key     = at + kParameterOpen.size();
             const std::size_t key_end = body.find('>', at);
-            const std::size_t end     = key_end == std::string_view::npos ? key_end : body.find("</parameter>", key_end);
+            const std::size_t end     = key_end == std::string_view::npos ? key_end : body.find(kParameterClose, key_end);
             if (end == std::string_view::npos) {
                 return std::nullopt;
             }
-            arguments[std::string(body.substr(at + 11, key_end - at - 11))] =
+            arguments[std::string(body.substr(key, key_end - key))] =
                 std::string(unwrapped(body.substr(key_end + 1, end - key_end - 1)));
             at = end;
         }
@@ -732,6 +756,51 @@ std::vector<Block> blocks_from(std::string_view text, const std::vector<FenceLin
     return blocks;
 }
 
+/// Add the call after `call` to it: the first that does anything is the one,
+/// and the one after it is named in its `unrun`, as parse_tool_call takes the
+/// lines of a reply.
+void take(std::optional<ToolCall>& call, std::optional<ToolCall> one) {
+    if (!one || (call && one->kind == ToolKind::Note)) {
+        return;
+    }
+    if (!call || call->kind == ToolKind::Note) {
+        call = std::move(one);
+    } else if (call->unrun.empty()) {
+        std::string verb(tool_kind_name(one->kind));
+        for (char& c : verb) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        call->unrun = std::string(trimmed(verb + ": " + one->argument));
+    }
+}
+
+/// `text` past the space it starts with and any <tool_call> or </tool_call>.
+std::string_view past_block_tags(std::string_view text) {
+    for (text = trimmed(text);; text = trimmed(text)) {
+        const std::string_view tag = text.substr(0, kBlockOpen.size()) == kBlockOpen ? kBlockOpen : kBlockClose;
+        if (text.substr(0, tag.size()) != tag) {
+            return text;
+        }
+        text.remove_prefix(tag.size());
+    }
+}
+
+/// The call the functions from the one at `at` ask for, each of them closed
+/// and nothing but the tags of a block round them to the end of the reply.
+std::optional<ToolCall> call_in_functions(std::string_view text, std::size_t at) {
+    std::optional<ToolCall> call;
+    for (std::string_view rest = text.substr(at); !rest.empty();) {
+        const std::size_t end = rest.substr(0, kFunctionOpen.size()) == kFunctionOpen ? function_end(rest, 0) : std::string_view::npos;
+        std::optional<ToolCall> one = end == std::string_view::npos ? std::nullopt : call_in_block(rest.substr(0, end));
+        if (!one) {
+            return std::nullopt;
+        }
+        take(call, std::move(one));
+        rest = past_block_tags(rest.substr(end));
+    }
+    return call;
+}
+
 /// Whether nothing is said after the last tag in `block`.
 bool ends_with_its_tags(std::string_view block) {
     const std::string_view text = trimmed(block);
@@ -740,9 +809,7 @@ bool ends_with_its_tags(std::string_view block) {
            });
 }
 
-/// The call the blocks from the one at `at` ask for: the first that does
-/// anything, with the one after it named in `unrun`, as parse_tool_call takes
-/// the lines of a reply.
+/// The call the blocks from the one at `at` ask for.
 ///
 /// A function in the model's own format is a call only when the reply ends on
 /// one, since a reply may show one while explaining it. A line of the
@@ -755,20 +822,6 @@ std::optional<ToolCall> call_in_blocks(std::string_view text, const std::vector<
     const bool begins = said == std::string_view::npos || std::string_view("\n.!?").find(text[said]) != std::string_view::npos;
     const bool ends   = ends_with_its_tags(blocks.back().text);
     std::optional<ToolCall> call;
-    const auto take = [&call](std::optional<ToolCall> one) {
-        if (!one || (call && one->kind == ToolKind::Note)) {
-            return;
-        }
-        if (!call || call->kind == ToolKind::Note) {
-            call = std::move(one);
-        } else if (call->unrun.empty()) {
-            std::string verb(tool_kind_name(one->kind));
-            for (char& c : verb) {
-                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            }
-            call->unrun = std::string(trimmed(verb + ": " + one->argument));
-        }
-    };
     for (const Block& block : blocks) {
         const bool whole = ends && ends_with_its_tags(block.text);
         std::optional<ToolCall> one;
@@ -784,8 +837,8 @@ std::optional<ToolCall> call_in_blocks(std::string_view text, const std::vector<
         if (!one && !call && !without_closing_tags(block.text).empty()) {
             return std::nullopt;
         }
-        take(std::move(one));
-        take(parse_tool_call(block.after, {}));
+        take(call, std::move(one));
+        take(call, parse_tool_call(block.after, {}));
     }
     return call;
 }
@@ -811,11 +864,24 @@ std::optional<CallInText> call_in_text(std::string_view answer) {
         }
     }
 
+    const std::vector<FenceLine> fences = fence_lines(text);
+    std::size_t                  block  = text.find(kBlockOpen);
+
+    // Qwen without the tag it goes in: <function=read_file>...</function>, and
+    // then nothing or the closing tag alone. Its coders leave it off now and
+    // then, and whatever looks for the tag passes the call on as words.
+    for (std::size_t at = text.find(kFunctionOpen); at < block; at = text.find(kFunctionOpen, at + 1)) {
+        const std::size_t said = text.substr(0, at).find_last_not_of(" \t");
+        if ((said == std::string_view::npos || text[said] == '\n') && !in_a_fence(fences, 0, at)) {
+            if (std::optional<ToolCall> call = call_in_functions(text, at)) {
+                return CallInText{std::move(*call), std::string(trimmed(text.substr(0, at)))};
+            }
+        }
+    }
+
     // Qwen, flint and Hermes: <tool_call>...</tool_call>. A reply may write
     // about the tag before it makes a call, a few times at most.
-    constexpr int                kMentions = 8;
-    const std::vector<FenceLine> fences    = fence_lines(text);
-    std::size_t                  block     = text.find(kBlockOpen);
+    constexpr int kMentions = 8;
     for (int tried = 0; tried < kMentions && block != std::string_view::npos; ++tried) {
         if (std::optional<ToolCall> call = call_in_blocks(text, fences, block)) {
             return CallInText{std::move(*call), std::string(trimmed(text.substr(0, block)))};

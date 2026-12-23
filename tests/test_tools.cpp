@@ -947,11 +947,51 @@ TEST(a_path_written_from_the_top_of_the_project_is_in_the_project) {
 #if !defined(_WIN32)
     CHECK(!at("/usr").has_value());   // a folder here, and no such thing on Windows
 #endif
-    // And a made-up folder for a file it does not have is not made in it.
-    CHECK(!at("/home/nobody-here/project/new.txt").has_value());
+    // And a made-up place for the project is the project, not a folder in it.
+    CHECK(at("/home/nobody-here/project/new.txt") == root / "new.txt");
+    CHECK(at("/home/nobody-here/new.txt") == root / "new.txt");
+    CHECK(at("/path/to/project/src/new.txt") == root / "src" / "new.txt");
+    CHECK(at("/no-such-folder/new.txt") == root / "no-such-folder" / "new.txt");
+    CHECK(at("/home/nobody-here/project") == root);
+    // One that is really there is not.
+    const std::string real = root.parent_path().generic_string();
+    CHECK(!at((real + "/new.txt").c_str()).has_value());
+    CHECK(!at((real + "/no-such-folder/new.txt").c_str()).has_value());
+    // The whole path of a new file is that file, also when there is another of
+    // its name at the top of the project.
+    CHECK(at((real + "/budget/notes/README.md").c_str()) == root / "notes" / "README.md");
     // Climbing out is climbing out, however it is written.
     CHECK(!at("/src/../../outside.txt").has_value());
     CHECK(!at("../outside.txt").has_value());
+}
+
+TEST(a_path_outside_the_project_is_answered_with_the_one_inside_it_that_may_be_meant) {
+    TempDir                 dir;
+    tools::WorkshopSettings settings;
+    const std::string       real = std::filesystem::weakly_canonical(dir.path()).generic_string();
+    settings.enabled = true;
+    settings.root    = std::filesystem::path(real) / "budget";
+    std::filesystem::create_directories(settings.root / "src");
+    const auto told = [&settings](tools::ToolKind kind, const std::string& path) {
+        tools::ToolCall call;
+        call.kind     = kind;
+        call.argument = path;
+        call.content  = "text\n";
+        const tools::ToolResult result = tools::run_tool(call, settings, {}, {});
+        CHECK(!result.ok);
+        const std::string outside = path + " is outside the project";
+        CHECK_EQ(result.summary.substr(0, outside.size()), outside);
+        const std::size_t at = result.summary.find("write ");
+        return at == std::string::npos ? std::string() : result.summary.substr(at + 6, result.summary.rfind(", not ") - at - 6);
+    };
+    using tools::ToolKind;
+    CHECK_EQ(told(ToolKind::Write, real + "/facts.txt"), std::string("facts.txt"));
+    CHECK_EQ(told(ToolKind::Read, real + "/other/facts.txt"), std::string("facts.txt"));
+    CHECK_EQ(told(ToolKind::List, real + "/other"), std::string("."));
+    CHECK_EQ(told(ToolKind::List, "/"), std::string("."));
+    // What is there, or climbs out, was not meant to be in the project.
+    CHECK_EQ(told(ToolKind::Write, "../facts.txt"), std::string());
+    CHECK_EQ(told(ToolKind::List, real), std::string());
 }
 
 TEST(a_call_a_model_spelled_out_in_its_own_format_is_still_the_call) {
@@ -985,6 +1025,13 @@ TEST(a_call_a_model_spelled_out_in_its_own_format_is_still_the_call) {
     // Hermes.
     is(R"(<tool_call>{"name": "run_command", "arguments": {"command": "npm test"}}</tool_call>)", ToolKind::Run,
        "npm test", "", "");
+    // Qwen without the tag it goes in, as its coders write one now and then,
+    // with only the one that closes it or with none.
+    for (const char* const close : {"", "\n", "\n</tool_call>", "</tool_call>\n"}) {
+        is(std::string("Writing it.\n\n<function=write_file>\n<parameter=path>\na.txt\n</parameter>\n"
+                       "<parameter=content>\nline one\n<function=not_this>\n</function>\n</parameter>\n</function>") + close,
+           ToolKind::Write, "a.txt", "line one\n<function=not_this>\n</function>", "Writing it.");
+    }
     // gpt-oss.
     is(R"(Next.<|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{"path":"a.js"}<|call|>)",
        ToolKind::Read, "a.js", "", "Next.");
@@ -998,6 +1045,34 @@ TEST(a_call_a_model_spelled_out_in_its_own_format_is_still_the_call) {
     CHECK(!call_in_text("<tool_call>read_file<arg_key>path</arg_key>").has_value());
     CHECK(!call_in_text("Models write <tool_call>read_file</tool_call> like this, in their own format.").has_value());
     CHECK(!call_in_text("<|tool_call_start|>[write_file(path='a.txt', content='never clo").has_value());
+    const std::string bare = "<function=read_file>\n<parameter=path>\na.js\n</parameter>\n</function>";
+    CHECK(!call_in_text(bare + "\nis how one is written.").has_value());
+    CHECK(!call_in_text("It writes " + bare).has_value());
+    CHECK(!call_in_text("```\n" + bare + "\n```").has_value());
+    CHECK(!call_in_text("<function=read_file>\n<parameter=path>\na.js\n</parameter>").has_value());
+    CHECK(!call_in_text("<function=delete_everything>\n</function>").has_value());
+}
+
+TEST(the_second_of_two_calls_a_model_spelled_out_keeps_its_arguments_to_itself) {
+    using tools::ToolKind;
+    using tools::call_in_text;
+    const std::string first  = "<function=read_file>\n<parameter=path>\na.js\n</parameter>\n</function>";
+    const std::string second = "<function=write_file>\n<parameter=path>\nb.js\n</parameter>\n<parameter=content>\nx\n</parameter>\n</function>";
+    for (const std::string& text : {first + "\n" + second, first + "\n</tool_call>\n<tool_call>\n" + second + "\n</tool_call>",
+                                    "<tool_call>\n" + first + "\n</tool_call>\n<tool_call>\n" + second + "\n</tool_call>",
+                                    first + "\n</tool_call>\n" + second}) {
+        const auto found = call_in_text(text);
+        CHECK(found.has_value());
+        if (found) {
+            CHECK(found->call.kind == ToolKind::Read);
+            CHECK_EQ(found->call.argument, std::string("a.js"));
+            CHECK_EQ(found->call.unrun, std::string("WRITE: b.js"));
+            CHECK_EQ(found->prose, std::string());
+        }
+    }
+    // Both in one block: the first is the call.
+    const auto found = call_in_text("<tool_call>\n" + first + "\n" + second + "\n</tool_call>");
+    CHECK(found.has_value() && found->call.kind == ToolKind::Read && found->call.argument == "a.js");
 }
 
 TEST(a_line_of_the_workshops_inside_a_models_own_tags_is_the_call_it_is_without_them) {

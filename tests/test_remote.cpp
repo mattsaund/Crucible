@@ -284,6 +284,16 @@ TEST(a_picture_counts_toward_the_token_estimate) {
     const int without = wire::estimate_tokens(messages);
     messages.back().images = {{"image/png", "x"}};
     CHECK(wire::estimate_tokens(messages) >= without + 1500);
+
+    // As a picture, and not as the text it is sent as.
+    OpenChat asked;
+    asked.messages = json::array({json{{"role", "user"}, {"content", "What is this?"}}});
+    const int plain = wire::estimate_offered(asked);
+    asked.messages[0]["content"] =
+        json::array({json{{"type", "text"}, {"text", "What is this?"}},
+                     json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + std::string(300000, 'A')}}}}});
+    CHECK(wire::estimate_offered(asked) >= plain + 1500);
+    CHECK(wire::estimate_offered(asked) <= plain + 2000);
 }
 
 TEST(a_chat_completions_request_keeps_the_system_message_in_line) {
@@ -870,9 +880,32 @@ TEST(a_models_facts_are_asked_of_whoever_says_them) {
 TEST(a_token_estimate_errs_high) {
     // Dropping history that would have fit costs a little context. Sending
     // more than fits costs the whole request.
-    const std::vector<ChatMessage> messages = {{"user", std::string(3000, 'a')}};
-    CHECK(wire::estimate_tokens(messages) >= 1000);
+    struct Text {
+        const char* once;
+        int         least, most;   // what the tokenizers of Qwen 3, Gemma 4, LFM2.5, Llama 3.2 and ERNIE 4.5 make of it said a hundred times
+    };
+    const Text texts[] = {
+        {"The river runs past the old mill and on to the sea. ", 1301, 1301},
+        {"    for (std::size_t i = 0; i < words.size(); ++i) {\n        total += words[i].length();\n    }\n", 3100, 3700},
+        {"{\"path\": \"src/app.js\", \"line\": 12, \"text\": \"const total = 0;\"}\n", 2500, 2900},
+        {"123.45,678.90\n", 800, 1401},
+        {"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n", 4400, 6001},
+        {"Der Fluss flie\xC3\x9Ft an der alten M\xC3\xBChle vorbei und weiter bis zum Meer. ", 1601, 2201},
+        {"\xE6\xB2\xB3\xE6\xB0\xB4\xE6\xB5\x81\xE8\xBF\x87\xE6\x97\xA7\xE7\xA3\xA8\xE5\x9D\x8A\xEF\xBC\x8C"
+         "\xE4\xB8\x80\xE7\x9B\xB4\xE6\xB5\x81\xE5\x90\x91\xE5\xA4\xA7\xE6\xB5\xB7\xE3\x80\x82", 1100, 1500},
+    };
+    for (const Text& text : texts) {
+        std::string often;
+        for (int i = 0; i < 100; ++i) {
+            often += text.once;
+        }
+        const int guess = wire::estimate_text(often);
+        CHECK(guess >= std::max(text.least, text.most * 9 / 10));
+        CHECK(guess <= text.most * 5 / 4);
+    }
+    CHECK(wire::estimate_tokens({{"user", std::string(3000, 'a')}}) >= 600);
     CHECK(wire::estimate_tokens({}) > 0);
+    CHECK_EQ(wire::estimate_text(""), 0);
 }
 
 // --- the hub ---------------------------------------------------------------

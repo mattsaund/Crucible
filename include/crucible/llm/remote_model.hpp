@@ -338,6 +338,11 @@ bool over_context(std::string_view message);
 /// takes no tools at all, rather than what was wrong with the ones offered.
 bool takes_no_tools(std::string_view message);
 
+/// The function whose call a server found cut off when it came to read what
+/// the call was given, by what it said of that, or empty. Ollama says so
+/// rather than that the reply was cut short.
+std::string unfinished_call(std::string_view message);
+
 /// The largest number in `message`. In a refusal that says a prompt does not
 /// fit that is how long it is: the other one said is the context's.
 int largest_number(std::string_view message);
@@ -363,8 +368,11 @@ ModelFacts facts_from_model(std::string_view body);
 /// The ids out of a model listing, either provider's.
 std::vector<std::string> model_ids(std::string_view body);
 
-/// A token count for a model whose tokenizer is somewhere else. High rather
-/// than low; see ChatModel::prompt_tokens.
+/// About how many tokens a tokenizer that is somewhere else makes of `text`.
+/// High rather than low; see ChatModel::prompt_tokens.
+int estimate_text(std::string_view text);
+
+/// The same for a prompt.
 int estimate_tokens(const std::vector<ChatMessage>& messages);
 
 /// The same for a prompt with tools on offer, which are in none of its messages.

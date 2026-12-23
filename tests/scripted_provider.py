@@ -11,8 +11,7 @@ what the expert was sent, round by round, and with which key.
     scripted_provider.py <script.json> <log.jsonl>
 
 The script is {"replies": [...], "results": [...], "models": {...}}, and may
-have "counts": [...]. A reply
-is any of
+have "counts": [...] and "store": "...". A reply is any of
 
     {"content": "...", "reasoning": "...", "finish": "stop", "pieces": 3,
      "pause": 0.2, "status": 200, "error": "...", "refusal": "...",
@@ -40,6 +39,10 @@ A POST to .../tokencount, where KoboldCpp says how long the prompt of a request
 is, is answered with the next of the script's "counts" and takes no reply. The
 last of them is the answer from then on.
 
+A POST to .../api/create is Ollama being told of a model that is linked into
+its store, the folder "store" names. Like Ollama it gives the file the date of
+now, refuses when it cannot, and takes no reply.
+
 A request past the end of the script is answered "(out of script)". A GET of a
 model's own entry, .../models/<id>, is answered with the script's models[id]
 when it has one, and any other GET with a listing that lists nothing. An entry
@@ -52,6 +55,7 @@ closes: the test ends it by closing that.
 
 import http.server
 import json
+import os
 import socketserver
 import sys
 import threading
@@ -120,6 +124,18 @@ def main():
                     value = (counts.pop(0) if len(counts) > 1 else counts[0]) if counts else -1
                 record({"count": body, "path": self.path})
                 self.send_json(200 if value >= 0 else 400, {"value": value})
+                return
+            if self.path == "/api/create":
+                # Ollama making a model of files in its store: each of them has
+                # to be there, and gets the date of now.
+                record({"create": body})
+                try:
+                    for digest in body["files"].values():
+                        os.utime(os.path.join(script["store"], "blobs", digest.replace(":", "-")))
+                except OSError as error:
+                    self.send_json(500, {"error": "chtimes %s: %s" % (error.filename, error.strerror)})
+                    return
+                self.send_json(200, {"status": "success"})
                 return
             with lock:
                 reply = replies.pop(0) if replies else {"content": "(out of script)"}

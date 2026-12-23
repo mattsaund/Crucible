@@ -122,11 +122,30 @@ bool tell_of(const std::string& base, const fs::path& store, const fs::path& mod
     ask.timeout_seconds = 600;
     ask.body = json{{"model", name}, {"files", {{model.filename().string(), "sha256:" + digest}}}, {"stream", false}}
                    .dump(-1, ' ', false, json::error_handler_t::replace);
-    const util::http::Response said = util::http::send(ask, cancel);
+    // It gives every file it is told of the date of now, and that is somebody's
+    // model: its own is put back. It is also what says that the file has not
+    // changed, or all of it would be read again for its hash each time.
+    std::error_code            unread;
+    const fs::file_time_type   dated = fs::last_write_time(model, unread);
+    const util::http::Response said  = util::http::send(ask, cancel);
+    std::error_code            ec;
+    if (!unread && fs::last_write_time(model, ec) != dated && !ec) {
+        fs::last_write_time(model, dated, ec);
+    }
     if (said.ok()) {
         return true;
     }
-    error = cancel && cancel() ? "stopped" : "Ollama would not take " + model.filename().string() + ": " + said.reason();
+    if (cancel && cancel()) {
+        error = "stopped";
+        return false;
+    }
+    const json  told = json::parse(said.body, nullptr, /*allow_exceptions=*/false);
+    std::string why  = told.is_object() && told.contains("error") && told["error"].is_string() ? told["error"].get<std::string>()
+                                                                                              : said.reason();
+    if (why.find("chtimes") != std::string::npos) {
+        why = "it has to set the file's date, and is not allowed to";   // another person's file, or a disk that is only read
+    }
+    error = "Ollama would not take " + model.filename().string() + ": " + why;
     return false;
 }
 

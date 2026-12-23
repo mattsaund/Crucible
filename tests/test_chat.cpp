@@ -31,6 +31,7 @@
 #include "crucible/lab/pyenv.hpp"
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/llm/spend.hpp"
+#include "crucible/runner/ollama.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/http.hpp"
 #include "crucible/util/subprocess.hpp"
@@ -431,6 +432,15 @@ json script(std::initializer_list<json> replies) {
         out.push_back(one);
     }
     return json{{"replies", out}};
+}
+
+/// So many words, which is about as many tokens to any tokenizer.
+std::string so_many_words(int count) {
+    std::string out;
+    for (int i = 0; i < count; ++i) {
+        out += "word ";
+    }
+    return out;
 }
 
 /// The text of a message as a request carried it: its content, or the text
@@ -1603,20 +1613,20 @@ TEST(what_a_server_here_counts_puts_the_estimate_of_a_prompt_right) {
     served.tools          = true;
     ChatModel* model      = hub.local_server(served);
 
-    // Three bytes a token to begin with: a thousand of what was said, and as
+    // About a token a word to begin with: a thousand of what was said, and as
     // many of the tools.
-    const std::vector<ChatMessage> words{{"user", std::string(3000, 'x')}};
+    const std::vector<ChatMessage> words{{"user", so_many_words(900)}};
     const int                      guess = model->prompt_tokens(words);
     CHECK(guess > 1000 && guess < 1050);
     OpenChat open;
     open.messages   = json::array({json{{"role", "user"}, {"content", words[0].content}}});
-    open.tools_text = R"([{"type":"function","function":{"name":"look","description":")" + std::string(2900, 'x')
+    open.tools_text = R"([{"type":"function","function":{"name":"look","description":")" + so_many_words(860)
                     + R"(","parameters":{"type":"object","properties":{}}}}])";
     // By its own count both came to 1,500. Next time it counts only what it
     // had not read before, which says nothing.
     CHECK_EQ(model->open_chat(open, {}).error, std::string());
     const int put_right = model->prompt_tokens(words);
-    CHECK(put_right > 740 && put_right < 780);
+    CHECK(put_right > 730 && put_right < 790);
     CHECK_EQ(model->open_chat(open, {}).error, std::string());
     CHECK_EQ(model->prompt_tokens(words), put_right);
     // Asked in words, it is the same.
@@ -1631,8 +1641,8 @@ TEST(a_prompt_a_server_turns_down_is_at_least_as_long_as_it_says) {
         return;
     }
     // In llama.cpp's words, in SmaLLM's, which give no number, and in vLLM's,
-    // which give the first that is too many. A quarter of the context by our
-    // estimate, and then as much again as the refusal says.
+    // which give the first that is too many. Half the context by our estimate,
+    // and then as much as the refusal says.
     TempDir        dir;
     ScriptedServer server(
         dir.path(),
@@ -1655,7 +1665,7 @@ TEST(a_prompt_a_server_turns_down_is_at_least_as_long_as_it_says) {
     served.model          = folder;
     served.context_tokens = 2048;
     ChatModel*                     model = hub.local_server(served);
-    const std::vector<ChatMessage> words{{"user", std::string(3000, 'x')}};
+    const std::vector<ChatMessage> words{{"user", so_many_words(900)}};
     ModelParams                    params;
     params.max_tokens = -1;
     std::string shown;
@@ -1693,7 +1703,12 @@ TEST(a_reply_that_comes_to_the_end_of_the_context_is_cut_short_and_not_an_error)
     ScriptedServer server(dir.path(),
                           script({json{{"content", "One, two, thr"}, {"error", over}}, json{{"error", over}},
                                   json{{"error", "Sequence 4 with 4599 tokens exceeds the total KV cache capacity of "
-                                                 "4096 tokens."}}}),
+                                                 "4096 tokens."}},
+                                  json{{"content", "I will look."},
+                                       {"error", R"(llama-server returned invalid tool call arguments for "look": unexpected end of JSON input)"}},
+                                  json{{"status", 500},
+                                       {"error", R"(llama-server returned invalid tool call arguments for "look": unexpected end of JSON input)"}},
+                                  json{{"error", R"(llama-server returned invalid tool call arguments for "look": invalid character 'a')"}}}),
                           python);
     if (!server.ok()) {
         skipped();
@@ -1732,6 +1747,70 @@ TEST(a_reply_that_comes_to_the_end_of_the_context_is_cut_short_and_not_an_error)
     const OpenChatResult refused = model->open_chat(open, sink);
     CHECK_EQ(refused.too_long, 4599);
     CHECK(!refused.stats.hit_limit);
+
+    // Ollama says it of a call that was cut off, by the longest reply here:
+    // in the stream, or as its status when nothing was said before the call.
+    open.params.max_tokens = 300;
+    for (const char* wrote : {"I will look.", ""}) {
+        shown.clear();
+        const OpenChatResult half = model->open_chat(open, sink);
+        CHECK_EQ(half.error, std::string());
+        CHECK_EQ(shown, std::string(wrote));
+        CHECK(half.stats.hit_limit);
+        CHECK(!half.refused);
+        CHECK_EQ(half.stats.output_tokens, 300);
+        CHECK_EQ(half.calls.size(), std::size_t{1});
+        CHECK(!half.calls.empty() && half.calls[0].name == "look" && half.calls[0].arguments == "{");
+    }
+    // One that is wrong is still an error.
+    CHECK(has(model->open_chat(open, sink).error, "invalid character"));
+}
+
+TEST(a_model_that_ollama_is_told_of_stays_as_it_was) {
+    // Ollama gives every file it is told of the date of now, through the link
+    // to it in its store. That is somebody's model, and its date is how it is
+    // known that all of it need not be read again for its hash.
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir                     dir;
+    const std::filesystem::path store = dir.path() / "store";
+    const std::filesystem::path model = dir.path() / "models" / "tiny.gguf";
+    write_file(model, "GGUF one");
+    std::filesystem::last_write_time(model, std::filesystem::last_write_time(model) - std::chrono::hours(48));
+    const auto dated = std::filesystem::last_write_time(model);
+    json       told  = script({});
+    told["store"]    = store.generic_string();
+    ScriptedServer server(dir.path(), told, python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    std::string error;
+    CHECK(runner::ollama::tell_of(server.url(), store, model, "crucible", {}, error));
+    CHECK_EQ(error, std::string());
+    CHECK(std::filesystem::last_write_time(model) == dated);
+    const std::string digest = runner::ollama::detail::digest_of(model, store, {});
+    CHECK_EQ(digest.size(), std::size_t{64});
+    write_file(model, "GGUF two");
+    std::filesystem::last_write_time(model, dated);
+    CHECK_EQ(runner::ollama::detail::digest_of(model, store, {}), digest);   // not read again
+    std::filesystem::last_write_time(model, dated + std::chrono::hours(1));
+    CHECK(runner::ollama::detail::digest_of(model, store, {}) != digest);
+    const std::vector<json> asked = server.log();
+    CHECK_EQ(asked.size(), std::size_t{1});
+    CHECK_EQ(asked.at(0).at("create"),
+             (json{{"model", "crucible"}, {"files", {{"tiny.gguf", "sha256:" + digest}}}, {"stream", false}}));
+
+    // One it may not touch, which here is one that is not in its store.
+    told["store"] = (dir.path() / "elsewhere").generic_string();
+    const std::filesystem::path other = dir.path() / "other";
+    std::filesystem::create_directories(other);
+    ScriptedServer refuses(other, told, python);
+    CHECK(!runner::ollama::tell_of(refuses.url(), store, model, "crucible", {}, error));
+    CHECK_EQ(error, std::string("Ollama would not take tiny.gguf: it has to set the file's date, and is not allowed to"));
 }
 
 TEST(a_server_that_would_drop_the_start_of_a_prompt_is_asked_how_long_it_is_first) {
@@ -2351,7 +2430,7 @@ TEST(a_conversation_too_long_for_the_context_is_trimmed_or_refused_as_set) {
     const auto history = [] {
         std::vector<ChatMessage> out;
         for (int i = 0; i < 3; ++i) {
-            out.push_back({"user", "question " + std::to_string(i) + " " + std::string(150000, 'x')});
+            out.push_back({"user", "question " + std::to_string(i) + " " + so_many_words(45000)});
             out.push_back({"assistant", "answer " + std::to_string(i)});
         }
         return out;

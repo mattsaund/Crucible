@@ -705,21 +705,68 @@ ToolResult failure(std::string message) {
     return result;
 }
 
-/// Why `path` cannot be used, and how to write it so it can when it was
-/// written from the top of the disk: "/index.html" is how a small model writes
-/// a file at the top of the project. Told only that it was outside the
-/// project, LFM2.5 said it had made the file anyway.
-std::string outside(const std::string& path) {
-    std::string said = path + " is outside the project";
-    if (!path.empty() && (path.front() == '/' || path.front() == '\\')) {
-        const std::size_t from = path.find_first_not_of("/\\");
-        if (from != std::string::npos) {
-            said += ". Paths are relative to the project: write " + path.substr(from) + ", not " + path;
+/// The part of `written`, a path from the top of the disk, that is a path in
+/// the project at `base`. A small model thinks of the project as the top of
+/// the disk and writes /index.html, /src/app.js or /budget/app.js for it, or
+/// makes up a place for it, /project/app.js or /home/user/app.js, every time,
+/// however often it is told. Empty when it is the project itself. `made_up`
+/// says whether the disk has no such place.
+std::filesystem::path below_project(const std::filesystem::path& base, const std::filesystem::path& written,
+                                    bool& made_up) {
+    std::vector<std::filesystem::path> parts;
+    for (const std::filesystem::path& part : written.relative_path()) {
+        if (!part.empty()) {
+            parts.push_back(part);
         }
     }
-    return said;
+    const auto is_one_of = [](const std::filesystem::path& part, std::initializer_list<const char*> names) {
+        return std::find(names.begin(), names.end(), part) != names.end();
+    };
+    std::error_code   ec;
+    std::size_t       at   = 0;
+    const std::size_t home = parts.size() > 2 && is_one_of(parts[0], {"home", "Users", "mnt", "path"}) ? 2 : 0;
+    made_up                = !parts.empty()
+           && !std::filesystem::exists(home > 0 ? written.root_path() / parts[0] / parts[1] : written.root_path() / parts[0], ec);
+    while (at < parts.size() && !std::filesystem::is_directory(base / parts[at], ec)) {
+        if (at == 0 && home > 0) {
+            at = home;
+        } else if (parts[at] == base.filename() || is_one_of(parts[at], {"project", "workspace", "repo"})) {
+            ++at;
+        } else {
+            break;
+        }
+    }
+    std::filesystem::path below;
+    for (; at < parts.size(); ++at) {
+        below /= parts[at];
+    }
+    return below;
 }
 
+/// Why `path` cannot be used, and how to write it so it can when it was
+/// written from the top of a disk that has no such thing. Told only that it was
+/// outside the project, LFM2.5 said it had made the file anyway. `folder` says
+/// that it was to be one.
+std::string outside(const std::filesystem::path& root, const std::string& path, bool folder = false) {
+    const std::string           said = path + " is outside the project";
+    const std::filesystem::path written(path);
+    std::error_code             ec;
+    const bool                  top = written == written.root_path();
+    if (!written.has_root_directory() || (!top && std::filesystem::exists(written, ec))) {
+        return said;
+    }
+    bool                  made_up = false;
+    std::filesystem::path below   = below_project(root, written, made_up);
+    if (!below.empty() && !made_up && !std::filesystem::is_directory(root / *below.begin(), ec)) {
+        below = folder ? std::filesystem::path() : below.filename();   // a real place, which the project has no part of
+    }
+    if (below.empty() && folder) {
+        below = ".";
+    }
+    return below.empty() || !resolve_in_root(root, below.generic_string())
+             ? said
+             : said + ". Paths are relative to the project: write " + below.generic_string() + ", not " + path;
+}
 
 /// Run `argv` in `cwd` and keep what it printed, with a deadline and a Stop
 /// (util::run). `timed_out` and `stopped` say which of the two ended it.
@@ -827,7 +874,7 @@ ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
     const std::optional<std::filesystem::path> dir =
         resolve_argument(settings.root, target, target);
     if (!dir) {
-        return failure(outside(target));
+        return failure(outside(settings.root, target, /*folder=*/true));
     }
 
     std::error_code ec;
@@ -975,7 +1022,7 @@ ToolResult do_read(const ToolCall& call, const WorkshopSettings& settings) {
     const std::optional<std::filesystem::path> file =
         resolve_argument(settings.root, target, target);
     if (!file) {
-        return failure(outside(target));
+        return failure(outside(settings.root, target));
     }
     std::error_code ec;
     if (std::filesystem::is_directory(*file, ec)) {
@@ -1079,7 +1126,7 @@ ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     const std::optional<std::filesystem::path> file =
         resolve_in_root(settings.root, call.argument);
     if (!file) {
-        return failure(outside(call.argument));
+        return failure(outside(settings.root, call.argument));
     }
     if (call.content.empty()) {
         // Refused rather than obeyed. A WRITE whose body did not parse looks
@@ -1408,7 +1455,7 @@ ToolResult do_render(const ToolCall& call, const WorkshopSettings& settings) {
     }
     const std::optional<std::filesystem::path> out = resolve_in_root(settings.root, to);
     if (!out) {
-        return failure(outside(to));
+        return failure(outside(settings.root, to));
     }
     // A page of the project, or one on the web when the web is switched on.
     std::string page;
@@ -3279,7 +3326,7 @@ std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopS
     }
     const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
     if (!file) {
-        error = call.argument + " is outside the project";
+        error = outside(settings.root, call.argument);
         return std::nullopt;
     }
     const std::optional<std::string> before = read_file(*file);
@@ -3391,51 +3438,6 @@ std::optional<std::filesystem::path> resolve_in_root(const std::filesystem::path
         return std::nullopt;
     }
 
-    std::filesystem::path candidate(relative);
-    if (candidate.has_root_directory()) {
-        // An absolute path inside the root is fine and is what a model produces
-        // after reading its own file listing. One outside is not, and falls out
-        // of the containment check below, with one exception. A small model
-        // thinks of the project as the top of the disk and writes /index.html,
-        // /src/app.js or /budget/app.js for it, or makes up a home folder
-        // around a file it has just read, every time, however often it is
-        // told. Where nothing on the disk has that name, what it means is
-        // inside: one name, a path from a folder the project has or from the
-        // project's own name, or a file the project has at its top.
-        const std::filesystem::path written = candidate;
-        candidate = std::filesystem::weakly_canonical(candidate, ec);
-        if (ec) {
-            return std::nullopt;
-        }
-        std::error_code missing;
-        if (!std::filesystem::exists(candidate, missing) && !written.has_root_name()) {
-            std::filesystem::path below = written.relative_path();
-            const auto parts = std::distance(below.begin(), below.end());
-            bool meant = parts == 1;
-            if (parts > 1 && *below.begin() == base.filename()) {
-                below = below.lexically_relative(*below.begin());
-                meant = true;
-            } else if (parts > 1 && std::filesystem::is_directory(base / *below.begin(), missing)) {
-                meant = true;
-            } else if (parts > 1 && std::filesystem::is_regular_file(base / below.filename(), missing)) {
-                below = below.filename();
-                meant = true;
-            }
-            if (meant) {
-                const std::filesystem::path there = std::filesystem::weakly_canonical(base / below, ec);
-                if (!ec) {
-                    candidate = there;
-                }
-                ec.clear();
-            }
-        }
-    } else {
-        candidate = std::filesystem::weakly_canonical(base / candidate, ec);
-    }
-    if (ec) {
-        return std::nullopt;
-    }
-
     // Compared component by component rather than as strings: "/home/matt/proj"
     // is a prefix of "/home/matt/project-two" as text and is not a parent of it
     // as a path, and that difference is the whole containment guarantee.
@@ -3449,7 +3451,40 @@ std::optional<std::filesystem::path> resolve_in_root(const std::filesystem::path
         }
         return true;
     };
-    if (!inside(candidate)) {
+
+    std::filesystem::path candidate(relative);
+    if (candidate.has_root_directory()) {
+        // An absolute path inside the root is fine and is what a model produces
+        // after reading its own file listing. One outside is not, and falls out
+        // of the containment check below, unless nothing on the disk has that
+        // name and it is the project that was meant: see below_project.
+        const std::filesystem::path written = candidate;
+        candidate = std::filesystem::weakly_canonical(candidate, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+        std::error_code missing;
+        if (!inside(candidate) && !std::filesystem::exists(candidate, missing) && !written.has_root_name()) {
+            bool                  made_up = false;
+            std::filesystem::path below   = below_project(base, written, made_up);
+            bool meant = made_up || below.empty() || std::filesystem::is_directory(base / *below.begin(), missing);
+            if (!std::filesystem::exists(base / below, missing)
+                && std::filesystem::is_regular_file(base / below.filename(), missing)) {
+                below = below.filename();   // a file it has at its top, with a folder made up round it
+                meant = true;
+            }
+            if (meant) {
+                const std::filesystem::path there = std::filesystem::weakly_canonical(base / below, ec);
+                if (!ec) {
+                    candidate = there;
+                }
+                ec.clear();
+            }
+        }
+    } else {
+        candidate = std::filesystem::weakly_canonical(base / candidate, ec);
+    }
+    if (ec || !inside(candidate)) {
         return std::nullopt;
     }
 

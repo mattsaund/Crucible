@@ -82,8 +82,9 @@ void check(const std::vector<std::string>& ids, const std::function<bool()>& can
 /// True while somebody is.
 bool checking();
 
-/// Fetch the newest version of `id`, after whatever is being fetched now.
-/// False with `error` when it does not run here or is on its way already.
+/// Fetch the newest version of `id`, after whatever is being fetched now, and
+/// after it has been deleted when it is about to be. False with `error` when it
+/// does not run here or is on its way already.
 bool start_install(std::string_view id, std::string& error);
 
 /// Stop fetching it, or take it out of the line.

@@ -929,6 +929,16 @@ bool takes_no_tools(std::string_view message) {
             || contains(said, "requires --") || contains(said, "with --") || contains(said, "tool-call-parser"));
 }
 
+std::string unfinished_call(std::string_view message) {
+    constexpr std::string_view kSaid = "invalid tool call arguments for \"";
+    const std::size_t          at    = message.find(kSaid);
+    if (at == std::string_view::npos || !contains(message, "unexpected end of JSON input")) {
+        return {};
+    }
+    const std::string_view name = message.substr(at + kSaid.size());
+    return std::string(name.substr(0, name.find('"')));
+}
+
 int largest_number(std::string_view message) {
     constexpr int kMost = 1'000'000'000;   // more is no count of tokens
     int           most  = 0;
@@ -1230,29 +1240,84 @@ int known_context(std::string_view model) {
     return 0;
 }
 
-int estimate_tokens(const std::vector<ChatMessage>& messages) {
-    // Three bytes a token is on the heavy side for English and about right
-    // for code; a few more per message for the role and the separators.
-    // A picture is about as many tokens as its pixels over 750, which for one
-    // the window has shrunk to fit is at most about sixteen hundred.
-    std::size_t bytes = 0;
-    std::size_t images = 0;
-    for (const ChatMessage& message : messages) {
-        bytes += message.content.size();
-        images += message.images.size();
+int estimate_text(std::string_view text) {
+    // Fitted to what eight tokenizers made of prose, code, data and logs, and
+    // of text in nine languages. By its bytes alone a table of numbers was a
+    // third of what it is, since most of them take a digit at a time.
+    enum class Kind { Letter, Digit, Space, Mark, Other };
+    const auto kind_of = [](char at) {
+        const auto c = static_cast<unsigned char>(at);
+        return c >= 0x80                                            ? Kind::Other
+             : (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')     ? Kind::Letter
+             : c >= '0' && c <= '9'                                 ? Kind::Digit
+             : c == ' ' || c == '\n' || c == '\t' || c == '\r'      ? Kind::Space
+                                                                    : Kind::Mark;
+    };
+    std::size_t tenths = 0;
+    for (std::size_t at = 0; at < text.size();) {
+        const Kind  kind = kind_of(text[at]);
+        const auto  c    = static_cast<unsigned char>(text[at]);
+        std::size_t run  = 1;
+        while (kind != Kind::Other && at + run < text.size() && kind_of(text[at + run]) == kind) {
+            ++run;
+        }
+        switch (kind) {
+            case Kind::Letter: tenths += 10 * (1 + (run - 1) / 5); break;        // a word, or a part of a long one
+            case Kind::Digit:  tenths += 10 * run; break;
+            case Kind::Space:  tenths += run == 1 && c == ' ' ? 0 : 8; break;    // a single one goes with its word
+            case Kind::Mark:   tenths += 8 + 3 * (run - 1); break;               // "});" is one as often as not
+            case Kind::Other:
+                tenths += c >= 0xF0 ? 25    // an emoji
+                        : c >= 0xE0 ? 10    // Chinese, Japanese, Korean, Hindi, Thai
+                        : c >= 0xD6 ? 7     // Arabic, Hebrew
+                        : c >= 0xC0 ? 5     // Cyrillic, Greek, letters with accents
+                                    : 0;    // the rest of a character
+                break;
+        }
+        at += run;
     }
-    return static_cast<int>(bytes / 3 + messages.size() * 8 + images * 1600 + 16);
+    return static_cast<int>(tenths * 11 / 100);   // and a tenth more, to err high
+}
+
+namespace {
+
+/// A picture is about as many tokens as its pixels over 750, which for one the
+/// window has shrunk to fit is at most about this many.
+constexpr int kPicture = 1600;
+/// The role of a message and what separates it from the next.
+constexpr int kMessage = 8;
+
+int estimate_content(const json& content) {
+    if (content.is_string()) {
+        return estimate_text(content.get_ref<const std::string&>());
+    }
+    int tokens = 0;
+    if (content.is_array()) {
+        for (const json& part : content) {
+            const json& text = child(part, "text");
+            tokens += text.is_string() ? estimate_text(text.get_ref<const std::string&>()) : kPicture;
+        }
+    }
+    return tokens;
+}
+
+}  // namespace
+
+int estimate_tokens(const std::vector<ChatMessage>& messages) {
+    int tokens = 2 * kMessage;
+    for (const ChatMessage& message : messages) {
+        tokens += kMessage + estimate_text(message.content) + static_cast<int>(message.images.size()) * kPicture;
+    }
+    return tokens;
 }
 
 int estimate_offered(const OpenChat& asked) {
-    std::size_t bytes = asked.tools_text.size();
+    int tokens = 2 * kMessage + estimate_text(asked.tools_text);
     for (const json& message : asked.messages) {
-        const json& content = child(message, "content");
-        const json& calls   = child(message, "tool_calls");
-        bytes += content.is_string() ? content.get_ref<const std::string&>().size() : content.is_array() ? content.dump().size() : 0;
-        bytes += calls.is_array() ? calls.dump().size() : 0;
+        const json& calls = child(message, "tool_calls");
+        tokens += kMessage + estimate_content(child(message, "content")) + (calls.is_array() ? estimate_text(calls.dump()) : 0);
     }
-    return static_cast<int>(bytes / 3 + asked.messages.size() * 8 + 16);
+    return tokens;
 }
 
 }  // namespace detail
@@ -1521,7 +1586,7 @@ private:
     /// A server on this machine counted a prompt at `length` that we took for
     /// `guess`. One that counts only what it had not read before is no
     /// measure, nor is a short prompt, much of which its template puts around
-    /// it. No byte is more than a token, and we count three of them as one.
+    /// it.
     void learn_length(int length, int guess) {
         constexpr int kEnough = 200;
         const double  counted = static_cast<double>(length) / std::max(guess, 1);
@@ -1849,7 +1914,7 @@ private:
         stats.prompt_ms     += whole - wrote;
         stats.output_ms     += wrote;
         const int guess      = guessed(request, offered);
-        stats.prompt_tokens  = input_tokens >= 0 ? input_tokens : guess;
+        stats.prompt_tokens  = input_tokens >= 0 ? input_tokens : put_right(guess);
         learn_length(input_tokens, guess);
         // A provider that would not say gets the same rough arithmetic the
         // prompt did, the other way up: four bytes a token for prose.
@@ -1867,19 +1932,29 @@ private:
             return false;
         }
         // mistral.rs calls a reply that came to the end of the context an
-        // error, one token over it. It is the end of the reply, whether or not
-        // any of it was shown: a call is not until it is whole.
-        if (serial_ && response.status < 400 && detail::over_context(stream_error)
-            && (any_piece || detail::largest_number(stream_error) == context_known(facts) + 1)) {
-            stream_error.clear();
+        // error, one token over it, and Ollama one that came to its end in the
+        // middle of a call. It is the end of the reply, whether or not any of
+        // it was shown: a call is not until it is whole.
+        std::string said = !stream_error.empty()   ? stream_error
+                         : response.status >= 400 ? detail::error_message(unframed)
+                                                  : std::string();
+        const std::string unfinished = serial_ ? detail::unfinished_call(said) : std::string();
+        const bool        filled     = serial_ && response.status < 400 && detail::over_context(said)
+                         && (any_piece || detail::largest_number(said) == context_known(facts) + 1);
+        const bool cut_short = filled || !unfinished.empty();
+        if (cut_short) {
+            said.clear();
             stop = "length";
             if (output_tokens < 0) {
-                stats.output_tokens += std::max(0, context_known(facts) - stats.prompt_tokens - written);
+                const int left = context_known(facts) - stats.prompt_tokens;
+                const int most = !filled && request.params.max_tokens > 0 ? std::min(left, request.params.max_tokens) : left;
+                stats.output_tokens += std::max(0, most - written);
+            }
+            if (!unfinished.empty() && offered != nullptr && offered->calls.empty()) {
+                offered->calls.push_back(ToolCall{{}, unfinished, "{"});
             }
         }
-        if (response.status >= 400 || !stream_error.empty()) {
-            const std::string said = !stream_error.empty() ? stream_error
-                                                           : detail::error_message(unframed);
+        if (!cut_short && (response.status >= 400 || !stream_error.empty())) {
             // Only a 400, and only before anything was shown. A reshaped
             // request after half an answer would start the answer again
             // underneath the half already on screen.

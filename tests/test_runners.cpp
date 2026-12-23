@@ -1101,6 +1101,67 @@ TEST(a_runtime_is_installed_updated_and_deleted_by_itself) {
     CHECK_EQ(left, std::size_t{0});
 }
 
+TEST(what_was_asked_for_last_is_what_becomes_of_a_runtime) {
+    // It is deleted once the model on it has been let go. Until then it is
+    // still here, and an install then would find nothing to do.
+    const TempDir        dir;
+    const ScopedDataHome home(dir.path() / "data");
+    Published            published(dir.path() / "published");
+    if (!published.release("0.8.3")) {
+        std::printf("      skipped: tar would not pack an archive\n");
+        return;
+    }
+    const runner::Runner& smallm = *runner::find("smallm");
+    std::string           error;
+    CHECK(runner::start_install("smallm", error));
+    runner::detail::settle();
+    const std::filesystem::path old = runner::folder_of("smallm") / "0.8.3" / "of the old one";
+    write(old, "");
+
+    runner::mark_removing("smallm");
+    CHECK(runner::start_install("smallm", error));
+    runner::detail::settle();
+    CHECK(runner::status(smallm).removing);
+    CHECK(runner::status(smallm).waiting);
+    CHECK(std::filesystem::exists(old));
+    CHECK(runner::remove("smallm", error));
+    runner::detail::settle();
+    CHECK_EQ(in_use(), std::string("0.8.3"));
+    CHECK(!std::filesystem::exists(old));
+    CHECK(!runner::status(smallm).removing);
+    CHECK(!runner::status(smallm).waiting);
+
+    // Called off again, by a second delete or by a cancel, it stays deleted.
+    for (const bool deleted : {true, false}) {
+        CHECK(runner::start_install("smallm", error));
+        runner::detail::settle();
+        runner::mark_removing("smallm");
+        CHECK(runner::start_install("smallm", error));
+        if (deleted) {
+            runner::mark_removing("smallm");
+        } else {
+            runner::cancel("smallm");
+        }
+        CHECK(!runner::status(smallm).waiting);
+        CHECK(runner::remove("smallm", error));
+        runner::detail::settle();
+        CHECK_EQ(in_use(), std::string());
+    }
+
+    // The daily update leaves one alone that is about to go.
+    CHECK(runner::start_install("smallm", error));
+    runner::detail::settle();
+    CHECK(published.release("0.8.10"));
+    runner::check({"smallm"});
+    CHECK(runner::status(smallm).update);
+    runner::mark_removing("smallm");
+    runner::update_all();
+    CHECK(!runner::status(smallm).waiting);
+    CHECK(runner::remove("smallm", error));
+    runner::detail::settle();
+    CHECK_EQ(in_use(), std::string());
+}
+
 TEST(an_install_waits_for_what_was_deleted_a_moment_ago_and_is_not_refused_for_it) {
     // What a deleted Python runtime leaves in uv's cache goes after it, under
     // the lock a fetch takes. That is no other Crucible fetching one.

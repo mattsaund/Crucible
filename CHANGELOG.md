@@ -81,6 +81,11 @@ choose from, and the terminal brought up to the app.
   line that reads or writes a file, and none of those calls were run.
 - **Two files in one reply are two files.** The second was written into the end
   of the first.
+- **A new file goes where its path says.** One that an expert named by its whole
+  path, like `/home/you/site/blog/index.html`, was taken for the file of that
+  name at the top of the project, and written over it. A path that starts at the
+  top of a disk that has no such place, like `/project/notes.txt`, is taken as
+  one in the project.
 - **A provider that cannot be asked passes the prompt on** to the next best
   expert, and the reply says why. A prompt you sent to one expert by name stays
   with it.
@@ -138,6 +143,9 @@ choose from, and the terminal brought up to the app.
   was left out of the count, and a chat could come to where every prompt was
   refused. Now what was said first makes room, and does so for the work under
   way as well.
+- **Numbers count for what they are.** Crucible has to estimate how long a prompt
+  is for a provider, and it took tables, logs and lock files for a third to a
+  half of their length. A chat full of them could be refused as too long.
 - **A file made on Windows keeps its line ends** when an expert writes it again,
   as it did when an expert edited it.
 - **What fits a card is asked of llama.cpp.** Where a model's file leaves open
