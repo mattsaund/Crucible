@@ -30,6 +30,37 @@ or in whichever installed one is named in **Settings → General**.
 Dear ImGui and GLFW were here until the interface moved to the platform's own
 webview. Neither is linked any more and both are gone from the build.
 
+## Compiled into cruciblecli
+
+The terminal download carries the engine, which is built from the table above,
+and `cruciblecli`, a Rust program of its own in `cli/`. These are the crates it
+asks for. `cli/Cargo.lock` pins them, and all that they need in turn, to exact
+versions. Nearly everything there is MIT or Apache-2.0.
+
+`cruciblecli --licenses` prints the notices of every crate in that file, and
+the download has the same text in `NOTICES.txt`. `packaging/cli/notices.py`
+writes it from the license files the crates ship, and a test fails when the two
+no longer name the same ones.
+
+| crate | license | what it does here |
+|---|---|---|
+| [ratatui](https://github.com/ratatui/ratatui), on [crossterm](https://github.com/crossterm-rs/crossterm) | MIT | draws the screen, and reads the keys and the mouse |
+| [pulldown-cmark](https://github.com/raphlinus/pulldown-cmark) | MIT | reads the Markdown of a reply |
+| [syntect](https://github.com/trishume/syntect) | MIT | colors code, with the syntax definitions of [Sublime Text's packages](https://github.com/sublimehq/Packages) |
+| [similar](https://github.com/mitsuhiko/similar) | Apache-2.0 | finds the lines an edit changed |
+| [image](https://github.com/image-rs/image) | MIT or Apache-2.0 | makes an attached picture smaller before it is sent |
+| [base64](https://github.com/marshallpierce/rust-base64) | MIT or Apache-2.0 | carries files over the engine's pipe |
+| [serde_json](https://github.com/serde-rs/json) | MIT or Apache-2.0 | the JSON it speaks with the engine |
+| [unicode-segmentation](https://github.com/unicode-rs/unicode-segmentation) and [unicode-width](https://github.com/unicode-rs/unicode-width) | MIT or Apache-2.0 | where a character ends, and how many columns it takes |
+| [libc](https://github.com/rust-lang/libc) | MIT or Apache-2.0 | process groups and signals, on Linux and macOS |
+
+On Linux the download has one more file in it that is not Crucible's:
+`libgomp.so.1`, the OpenMP runtime of [GCC](https://gcc.gnu.org), copied as it
+is from the machine the download is built on. llama.cpp needs it and a minimal
+server does not have it. It is GPL-3.0 with the
+[GCC Runtime Library Exception](https://www.gnu.org/licenses/gcc-exception-3.1.html),
+which lets it go along with a program under another license.
+
 ## The window itself
 
 The table above is what Crucible *carries*. The window it opens is the

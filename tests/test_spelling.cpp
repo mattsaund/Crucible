@@ -64,6 +64,11 @@ std::vector<std::filesystem::path> project_files() {
         if (name == "test_spelling.cpp") {
             continue;
         }
+        // Nor the license notices: they are other people's words, quoted as
+        // they wrote them, which is what the licenses ask for.
+        if (name == "NOTICES.txt") {
+            continue;
+        }
         const std::string extension = path.extension().string();
         const bool wanted =
             std::find(kExtensions.begin(), kExtensions.end(), extension) != kExtensions.end()

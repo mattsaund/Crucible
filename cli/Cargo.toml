@@ -10,11 +10,14 @@ name = "cruciblecli"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 pulldown-cmark = "0.13.6"
 ratatui = "0.30.2"
 serde_json = "1.0.154"
 similar = "3.2.1"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+unicode-segmentation = "1.13"
 unicode-width = "0.2.3"
 
 [profile.release]

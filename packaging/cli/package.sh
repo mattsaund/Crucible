@@ -19,6 +19,8 @@ STAGE="$WORK/cruciblecli"
 
 cmake --install "$BUILD" --config Release --component cli --prefix "$STAGE" >/dev/null
 install -m 755 "$CLI" "$STAGE/bin/cruciblecli"
+# The licenses of the crates it is built from, which go wherever it does.
+install -m 644 "$(dirname "$0")/../../cli/NOTICES.txt" "$STAGE/NOTICES.txt"
 
 case "$(uname -s)" in
     Linux)
