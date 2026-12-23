@@ -9,11 +9,14 @@ tests/test_chat.cpp walks the same turns through the real core.
 """
 
 import json
+import ntpath
 import os
 import re
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -784,6 +787,17 @@ class TheCheckBeforeItEnds(unittest.TestCase):
             known.ran({"kind": "python", "argument": ""}, {"ok": True, "changed": ["c.txt"]})
             self.assertEqual(known.unseen(write("c.txt")), "")
             self.assertEqual(chat.steps.Known("").unseen(write("c.txt")), "")
+
+    def test_a_file_named_by_its_whole_path_is_the_projects_on_windows_too(self):
+        steps = chat.steps
+        self.assertEqual([steps.project_path(p, "/home/me/p/") for p in ("/home/me/p/src/a.py", "./src/a.py", "src/a.py", "/home/me/other/a.py")],
+                         ["src/a.py", "src/a.py", "src/a.py", "/home/me/other/a.py"])
+        self.assertEqual(steps.project_path(".\\a.py", "/p"), ".\\a.py")   # a name like any other here
+        with mock.patch.object(steps, "os", types.SimpleNamespace(path=ntpath, sep="\\")):
+            for root in ("C:\\Users\\me\\p", "C:/Users/me/p", "c:/users/me/p/"):
+                self.assertEqual([steps.project_path(p, root) for p in
+                                  ("C:\\Users\\me\\p\\src\\a.py", "C:/Users/me/p/src/a.py", ".\\src\\a.py", "C:\\Users\\me\\pp\\a.py")],
+                                 ["src\\a.py", "src/a.py", "src\\a.py", "C:\\Users\\me\\pp\\a.py"], root)
 
     def test_which_files_a_request_names(self):
         named = chat.steps.files_named

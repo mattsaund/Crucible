@@ -68,7 +68,7 @@ fn me(app: &mut App) -> Option<&mut Settings> {
 /// All of it at once. The pages share most of it, and none waits for another.
 pub fn entering(app: &mut App) {
     for method in [
-        "models", "providers", "runtimes", "devices", "trainer", "trainer.flavors", "about", "llama.versions", "mlx.versions",
+        "models", "providers", "runtimes", "devices", "trainer", "trainer.flavors", "about", "llama.versions", "mlx.versions", "runners.list",
         "runtime.progress", "trainer.progress", "processes", "kit.status", "mcp.status", "self.source",
     ] {
         app.fetch(method);
@@ -93,6 +93,9 @@ fn going(app: &App) -> Vec<&'static str> {
     }
     if on("mlx.versions", "updating") {
         out.push("mlx.versions");
+    }
+    if known(app, "runners.list", "runners").iter().any(|r| b(r, "working") || b(r, "waiting") || b(r, "removing")) {
+        out.push("runners.list");
     }
     if on("self.source", "rebuilding") {
         out.push("self.source");
@@ -138,6 +141,7 @@ pub fn follow(app: &mut App) {
             for changed in match name {
                 "runtime.progress" | "llama.versions" => &["runtimes", "devices"][..],
                 "trainer.progress" => &["trainer", "mlx.versions"],
+                "runners.list" => &["models"],
                 _ => &[],
             } {
                 app.fetch(changed);
@@ -233,6 +237,7 @@ fn doing_then_follow(app: &mut App, method: &str, params: Value, name: &'static 
         "trainer.progress" => &["trainer.progress", "trainer"],
         "llama.versions" => &["llama.versions"],
         "mlx.versions" => &["mlx.versions"],
+        "runners.list" => &["runners.list"],
         _ => &["self.source"],
     });
 }
@@ -257,6 +262,12 @@ fn change(app: &mut App, id: &str, value: Value) {
             one["enabled"] = value;
         }
         return set_mcp(app, servers);
+    }
+    if let Some(format) = id.strip_prefix("runs-on:") {
+        // The first there is runs them where nothing is chosen.
+        let usual = pages::able(app, format).first().is_some_and(|r| r.0 == typed);
+        let named = if usual { String::new() } else { typed };
+        return doing(app, "runners.use", json!({"format": format, "id": named}), &["runners.list", "models"]);
     }
     match id {
         "models_dir" => set_models_dir(app, typed.trim()),
@@ -285,15 +296,15 @@ fn check_updates(app: &mut App) {
     });
 }
 
-/// Both at once, each answering for itself: MLX's takes pip a few seconds.
+/// All at once, each answering for itself: MLX's takes pip a few seconds.
 fn check_runtimes(app: &mut App) {
-    app.data.insert("checking".into(), json!(1));
     let mlx = app.data.get("mlx.versions").is_some_and(|m| b(m, "present"));
+    app.data.insert("checking".into(), json!(if mlx { 3 } else { 2 }));
     if mlx {
-        app.data.insert("checking".into(), json!(2));
         ask_newest(app, "mlx.check", "mlx.versions");
     }
     ask_newest(app, "llama.check", "llama.versions");
+    ask_newest(app, "runners.check", "runners.list");
 }
 
 fn ask_newest(app: &mut App, method: &str, name: &'static str) {
@@ -323,15 +334,27 @@ fn split_model(value: &str) -> (&str, &str) {
     value.split_once('|').unwrap_or(("", value))
 }
 
-fn file_item(m: &Value, chosen: &str) -> Item {
-    let mlx = s(m, "format") == "mlx";
-    Item::new(&s(m, "name"), &s(m, "name")).hint(&format!("{}{}", if mlx { "MLX, " } else { "" }, bytes(n(m, "bytes")))).on(s(m, "name") == chosen)
+/// One of the models folder's. Of a format nothing here runs, it is there to
+/// be seen, with what is in the way.
+fn file_item(app: &App, m: &Value, chosen: &str) -> Item {
+    let (name, format) = (s(m, "name"), s(m, "format"));
+    let size = bytes(n(m, "bytes"));
+    let hint = if pages::is_gguf(m) {
+        size
+    } else if pages::cannot_run(app, &format).is_empty() {
+        format!("{}, {size}", pages::format_name(&format))
+    } else if format == "mlx" {
+        "MLX, cannot run here".into()
+    } else {
+        format!("{}, needs a runtime", pages::format_name(&format))
+    };
+    let off = !pages::is_gguf(m) && !pages::cannot_run(app, &format).is_empty();
+    Item::new(&name, &name).hint(&hint).on(name == chosen).off(off)
 }
 
-/// The models folder's, without the MLX ones where MLX does not run.
+/// The models folder's.
 fn file_items(app: &App, chosen: &str, gguf_only: bool) -> Vec<Item> {
-    let no_mlx = gguf_only || app.data.get("models").is_some_and(|m| !s(m, "mlx_unavailable").is_empty());
-    known(app, "models", "models").iter().filter(|m| s(m, "format") != "mlx" || !no_mlx || s(m, "name") == chosen).map(|m| file_item(m, chosen)).collect()
+    known(app, "models", "models").iter().filter(|m| pages::is_gguf(m) || !gguf_only || s(m, "name") == chosen).map(|m| file_item(app, m, chosen)).collect()
 }
 
 fn provider_items(app: &App, chosen: &str, said: &str) -> Vec<Item> {
@@ -352,10 +375,38 @@ fn provider_items(app: &App, chosen: &str, said: &str) -> Vec<Item> {
 fn seat_items(app: &App, chosen: &str, local: bool) -> Vec<Item> {
     let mut items = vec![Item::new("(none)", "").on(chosen.is_empty())];
     items.extend(file_items(app, chosen, false));
-    if !local {
+    if local {
+        // The delegator is llama.cpp's or MLX's.
+        let routes = |name: &str| known(app, "models", "models").iter().any(|m| s(m, "name") == name && (pages::is_gguf(m) || s(m, "format") == "mlx"));
+        items.retain(|x| x.value.is_empty() || x.value == chosen || routes(&x.value));
+    } else {
         items.extend(provider_items(app, chosen, ", leaves this machine"));
     }
     items
+}
+
+/// What an expert's model runs on: what its format's models do, or a runtime
+/// of its own.
+fn choose_expert_runtime(app: &mut App, id: String) {
+    let own = seat_of(app, &id).map(|x| s(x, "runtime")).unwrap_or_default();
+    let format = pages::format_of(app, &id).unwrap_or_else(|| "gguf".into());
+    let usual = pages::usual(app, &format).map(|r| r.1).unwrap_or_default();
+    let mut items = vec![Item::new("Default", "").hint(&usual).on(own.is_empty())];
+    let able = pages::able(app, &format);
+    items.extend(able.iter().map(|(id, name)| Item::new(name, id).on(*id == own)));
+    if !own.is_empty() && !able.iter().any(|r| r.0 == own) {
+        items.push(Item::new(&pages::runner_name(app, &own), &own).hint("not here").on(true));
+    }
+    let title = format!("Runtime for {}", app.state.expert_name(&id));
+    app.pick(&title, items, move |app, item| doing(app, "expert.runtime", json!({"id": id, "runtime": item.value}), &[]));
+}
+
+/// Install a runtime, or the newer one there is of it.
+fn install_runner(app: &mut App, id: &str) {
+    let Some(r) = known(app, "runners.list", "runners").iter().find(|r| s(r, "id") == id) else { return };
+    if s(r, "installed").is_empty() || b(r, "update") {
+        doing_then_follow(app, "runners.install", json!({"id": id}), "runners.list");
+    }
 }
 
 fn choose_expert_model(app: &mut App, id: String) {
@@ -772,6 +823,7 @@ fn act(app: &mut App, id: &str) {
         // Experts
         "expert" => choose_expert_model(app, arg),
         "expert-edit" => edit_expert(app, arg),
+        "expert-runtime" => choose_expert_runtime(app, arg),
         "expert-remove" => {
             let title = format!("Eject {}?", app.state.expert_name(&arg));
             sure(app, &title, "The model file stays.", "Eject", "expert.remove", json!({"id": arg}), &["providers"]);
@@ -793,6 +845,12 @@ fn act(app: &mut App, id: &str) {
         "llama-remove" => {
             let title = format!("Delete llama.cpp {arg}?");
             sure(app, &title, "Its files are deleted.", "Delete", "llama.remove", json!({"tag": arg}), &["llama.versions", "runtimes"]);
+        }
+        "runner" => install_runner(app, &arg),
+        "runner-stop" => doing_then_follow(app, "runners.cancel", json!({"id": arg}), "runners.list"),
+        "runner-remove" => {
+            let title = format!("Delete {}?", pages::runner_name(app, &arg));
+            sure(app, &title, "Its files are deleted. Your models stay.", "Delete", "runners.remove", json!({"id": arg}), &["runners.list", "models"]);
         }
         "@mlx-update" => doing_then_follow(app, "mlx.update", json!({}), "mlx.versions"),
         "runtime" => doing_then_follow(app, "runtime.build", json!({"backend": arg}), "runtime.progress"),
@@ -1044,6 +1102,21 @@ mod tests {
             app.handle(Msg::Reply(app.engine.run, id, reply));
             assert_eq!(said(&app), after);
         }
+    }
+
+    #[test]
+    fn a_model_nothing_here_runs_is_listed_and_cannot_be_chosen() {
+        let mut app = app("experts");
+        let model = |name: &str, format: &str| json!({"name": name, "format": format, "bytes": 5});
+        app.data.insert("models".into(), json!({
+            "models": [model("a.gguf", "gguf"), model("b", "safetensors"), model("c", "exl3"), model("d", "mlx")],
+            "runtimes": [{"id": "vllm", "name": "vLLM", "formats": ["safetensors"]}],
+            "cannot": {"exl3": "Needs a runtime for EXL3", "mlx": "Apple silicon only"}}));
+        let items: Vec<(String, String, bool)> = file_items(&app, "", false).into_iter().map(|x| (x.label, x.hint, x.off)).collect();
+        let row = |name: &str, hint: &str, off: bool| (name.to_string(), hint.to_string(), off);
+        assert_eq!(items, vec![row("a.gguf", "5 B", false), row("b", "Safetensors, 5 B", false), row("c", "EXL3, needs a runtime", true), row("d", "MLX, cannot run here", true)]);
+        // Embeddings are llama.cpp's alone.
+        assert_eq!(file_items(&app, "", true).len(), 1);
     }
 
     #[test]

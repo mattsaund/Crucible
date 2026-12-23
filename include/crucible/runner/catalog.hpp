@@ -125,6 +125,9 @@ struct Runner {
     /// Thinking is switched off by an effort of "none", not through the
     /// model's template.
     bool off_is_none = false;
+    /// It compiles for the card the first time it runs, a minute or two of
+    /// it, and keeps what it made.
+    bool slow_first = false;
 
     bool reads_format(Format format) const;
 };
@@ -156,6 +159,10 @@ std::uint64_t context_bytes_per_token(const std::filesystem::path& folder);
 /// the weights, the context, and room to work in, and never more than is
 /// free. Between 0.05 and 0.92.
 double share_of_card(const Launch& launch);
+
+/// The same for one that wants the share of what is free once the weights are
+/// in, for the context alone.
+double share_of_rest(const Launch& launch);
 
 /// The numbers `smallm devices` gives `cards`, "2" or "1,2", out of what it
 /// printed. Empty when one of them is not in it.

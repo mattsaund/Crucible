@@ -169,6 +169,32 @@ on a data folder the way the last release left it:
 
 `crucible --install-runtimes` does the same without a window.
 
+## Before a release: the other runtimes
+
+Settings, Runtimes, on a machine with a card. SmaLLM is 5 MB and up in seconds,
+so it stands for the ones that are a program. Transformers stands for the ones
+that are Python, and takes a few gigabytes.
+
+1. **Install** SmaLLM. Its row counts up and then says its version. "Models run
+   on" appears with GGUF on llama.cpp.
+2. **Choose it** for GGUF and ask something. The seat says it is loading, the
+   answer comes, and `nvidia-smi` shows `smallm` with the model on the card.
+3. **One expert back** on llama.cpp, from Settings, Experts. Each answers on its
+   own runtime, one after the other.
+4. **Tools and embeddings** through the API server still answer: llama.cpp does
+   those.
+5. **Install Transformers** with a folder of Safetensors in the models folder.
+   Its experts can be chosen now, where they were gray before.
+6. **Delete** one while its model is loaded. The answer that is being written
+   is finished first, the model goes back to llama.cpp, and the folder under
+   `runtimes/runners` is gone.
+7. **An update.** `CRUCIBLE_RUNNERS_URL=file:///a/folder` reads releases from a
+   folder in place of GitHub and PyPI, laid out as `tests/test_runners.cpp`
+   does it.
+
+The ones that compile for the card (KoboldCpp, llamafile, Ollama, vLLM, SGLang)
+take one to two and a half minutes the first time, and say so.
+
 ## Where to look when something goes wrong
 
 | what | where |
@@ -176,6 +202,7 @@ on a data folder the way the last release left it:
 | a conversation, turn by turn | `~/.local/share/crucible/projects/<project>/sessions/*.json` |
 | what a failed EDIT tried | its action above the reply, opened |
 | logs | `~/.local/share/crucible/crucible.log`, `crucible.previous.log` (the run before), `crash.log` |
+| what another runtime printed | `~/.local/share/crucible/runtimes/runners/<runtime>/server.log` |
 | what each round of a prompt was sent and said | the file `CRUCIBLE_TRACE` names, a line of JSON a round |
 | chats' folders | `~/.crucible/Scratchpad` |
 | settings | `~/.config/crucible/config.json` |

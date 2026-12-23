@@ -5,16 +5,18 @@
 
 #include "crucible/lab/python.hpp"
 
-#include "crucible/llm/mlx_model.hpp"
-
 #include <algorithm>
 #include <fstream>
 #include <mutex>
+#include <set>
 
 #include "crucible/app/self_source.hpp"
 #include "crucible/config/paths.hpp"
 #include "crucible/config/trust.hpp"
 #include "crucible/llm/model_catalog.hpp"
+#include "crucible/runner/catalog.hpp"
+#include "crucible/runner/format.hpp"
+#include "crucible/runner/server.hpp"
 #include "crucible/runtime/devices.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/fonts.hpp"
@@ -163,13 +165,13 @@ Reply config_set(const json& params, Host& host) {
 Reply models(const json&, const Scene& scene) {
     const std::filesystem::path dir = scene.config.resolved_models_dir();
     json files = json::array();
-    bool any_mlx = false;
+    std::set<runner::Format> formats;
     for (const ModelFile& file : scan_models(dir)) {
         files.push_back(json{{"name", file.name},
                              {"path", file.path.string()},
                              {"bytes", file.bytes},
                              {"format", file.format}});
-        any_mlx = any_mlx || file.format == "mlx";
+        formats.insert(runner::format_from_id(file.format));
     }
     json out{{"directory", dir.string()},
              {"display", format::short_path(dir)},
@@ -179,10 +181,38 @@ Reply models(const json&, const Scene& scene) {
             out["problem"] = std::move(problem);
         }
     }
-    // Asked only when there is one to ask about: it starts Python.
-    if (any_mlx) {
-        out["mlx_unavailable"] = mlx::unavailable();
+    // What they can run on here, the usual one first, and for each format
+    // nothing here runs, why not.
+    json runtimes = json::array();
+    json cannot   = json::object();
+    for (const runner::Format format : formats) {
+        cannot[std::string(runner::format_id(format))] =
+            "Needs a runtime for " + std::string(runner::format_name(format)) + ". They are in Settings, Runtimes";
     }
+    for (const runner::Runner& one : runner::catalog()) {
+        // MLX only when there is a model for it: asking it starts Python.
+        const bool mlx = one.source == runner::Source::Trainer;
+        if (mlx && std::none_of(formats.begin(), formats.end(),
+                                [&one](runner::Format format) { return one.reads_format(format); })) {
+            continue;
+        }
+        const std::string why   = runner::unavailable(one);
+        json              reads = json::array();
+        for (const runner::Format format : one.reads) {
+            const std::string id(runner::format_id(format));
+            reads.push_back(id);
+            if (why.empty()) {
+                cannot.erase(id);
+            } else if (mlx && format == runner::Format::Mlx && cannot.contains(id)) {
+                cannot[id] = why;
+            }
+        }
+        if (why.empty()) {
+            runtimes.push_back(json{{"id", one.id}, {"name", one.name}, {"formats", std::move(reads)}});
+        }
+    }
+    out["runtimes"] = std::move(runtimes);
+    out["cannot"]   = std::move(cannot);
     return good(std::move(out));
 }
 

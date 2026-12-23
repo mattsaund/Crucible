@@ -112,7 +112,7 @@ function pageGeneral(c) {
       </div>
       <div class="hint">${here === null ? 'Looking...'
         : models.problem ? `<span class="bad">${escape(models.problem)}</span>`
-        : `${count(here, 'model')}, GGUF or MLX`}</div>
+        : count(here, 'model')}</div>
       <div class="row" style="margin-top:.6rem">
         <button class="action" data-act="models-rescan">Rescan</button>
         <button class="action" data-act="models-reset">Reset to default</button></div></div>
@@ -120,7 +120,7 @@ function pageGeneral(c) {
     <h2 style="margin-top:1.8rem">DELEGATOR</h2>
     <div class="field"><label for="router-model">Delegator model</label>
       ${delegatorPicker(c)}
-      <div class="hint">Picks the expert. GGUF only.</div></div>
+      <div class="hint">Picks the expert.</div></div>
     ${setting('routing.keep_delegator_loaded', 'Always keep loaded', 'bool', 'Uses more memory.')}
     ${setting('routing.min_confidence', 'Confidence floor', 'slider',
       'Below this, the default expert answers.', { min: 0, max: 1, step: 0.01 })}
@@ -184,9 +184,8 @@ function delegatorBetter(chosen) {
 function delegatorPicker(c) {
   const chosen = c.router ? c.router.model : '';
   const select = modelSelect(chosen, '', { id: 'router-model', 'data-change': 'router-model' }, true);
-  const mlx = state.models && !state.models.mlx_unavailable;
   const none = state.models && !state.models.problem
-    && !state.models.models.some((m) => m.format !== 'mlx' || mlx);
+    && !state.models.models.some((m) => isGguf(m) || (m.format === 'mlx' && !cannotRun(m)));
   if (none) return `<div class="row">${select}<button class="action" data-act="delegator-get">Get one</button></div>`;
   const better = delegatorBetter(chosen);
   return better ? `<div class="row">${select}<span class="status">${escape(better.name)} routes better</span>
@@ -194,9 +193,10 @@ function delegatorPicker(c) {
 }
 /// The model in the folder that is `wanted`: its own file, else any file
 /// `known` reads as it (another quantization, or another person's upload).
-/// Never an MLX copy, whose name can match too, since the list's are GGUF.
+/// Never an MLX copy or the original, whose names can match too, since the
+/// list's are GGUF.
 function delegatorInFolder(wanted) {
-  const files = (state.models ? state.models.models : []).filter((m) => m.format !== 'mlx');
+  const files = (state.models ? state.models.models : []).filter(isGguf);
   return files.find((m) => fileName(m.name) === wanted.file)
       || files.find((m) => wanted.known.test(fileName(m.name))) || null;
 }
@@ -235,6 +235,29 @@ actions['models-reset'] = () => setModelsDir('');
 
 // --- Experts --------------------------------------------------------------------------
 
+/// What an expert's model runs on, where more than one runtime here can: the
+/// one its format's models run on, or one of its own.
+function runtimeSelect(expert, seat) {
+  const file = seat.provider ? null : inFolder(seat.model);
+  if (!file) return '';
+  const able = (state.models.runtimes || []).filter((r) => r.formats.includes(file.format || 'gguf'));
+  const own = seat.runtime || '';
+  if (able.length < 2 && !own) return '';
+  const standing = (state.config.runtimes || {})[file.format || 'gguf'];
+  const usual = able.find((r) => r.id === standing) || able[0];
+  const known = able.some((r) => r.id === own);
+  return `<div class="row expert-runtime"><label for="runtime-${escape(expert.id)}">Runtime</label>
+      <select id="runtime-${escape(expert.id)}" data-change="expert-runtime" data-id="${escape(expert.id)}">
+        <option value=""${own ? '' : ' selected'}>Default${usual ? ` (${escape(usual.name)})` : ''}</option>
+        ${able.map((r) => `<option value="${escape(r.id)}"${r.id === own ? ' selected' : ''}>${escape(r.name)}</option>`).join('')}
+        ${own && !known ? `<option value="${escape(own)}" selected>${escape(runnerName(own))} (not here)</option>` : ''}
+      </select></div>`;
+}
+actions['expert-runtime'] = (e) => guard(async () => {
+  await call('expert.runtime', { id: e.dataset.id, runtime: e.value });
+  await reloadConfig();
+});
+
 function pageExperts(c) {
   const roster = state.snapshot.experts || [];
   const rows = roster.map((e) => {
@@ -252,6 +275,7 @@ function pageExperts(c) {
         <div class="hint" style="margin:.2rem 0 .6rem">${escape(e.blurb)}</div>
         ${modelSelect(seat.model || '', seat.provider || '',
             { 'data-change': 'expert-model', 'data-id': e.id, 'aria-label': `Model for ${e.name}` })}
+        ${runtimeSelect(e, seat)}
       </div>`;
   }).join('') || '<p class="lede">No experts yet.</p>';
 
@@ -673,11 +697,138 @@ function llamaView() {
     ${l.error ? `<div class="hint bad">${escape(l.error)}</div>` : ''}`;
 }
 
-/// Keeping llama.cpp and MLX current: once a day on its own, or now.
+/// What a runtime is called, by its id.
+function runnerName(id) {
+  const all = state.runners ? state.runners.runners : (state.models && state.models.runtimes) || [];
+  const one = all.find((r) => r.id === id);
+  return one ? one.name : id;
+}
+
+/// One of the runtimes there are besides llama.cpp and MLX: what it is, what
+/// it runs, and what can be done with it now.
+function runnerRow(r) {
+  const busy = r.working || r.waiting;
+  const tags = r.runs.map((format) => `<span class="tag ok">runs ${escape(formatName(format))}</span>`).join(' ');
+  const facts = apart(r.installed ? escape(r.installed) : '', escape(r.formats.map(formatName).join(', ')),
+                      r.installed ? bytes(r.bytes) : r.download ? `${bytes(r.download)} to download` : '');
+  let buttons = '';
+  if (r.removing) {
+    buttons = `<span class="llama-step">${ring(-1)}<span class="status">Deleting</span></span>`;
+  } else if (busy) {
+    buttons = `<span class="llama-step">${ring(r.part)}<span class="status">${escape(r.waiting ? 'Waiting' : r.said || 'Starting')}</span></span>
+      <button class="action" data-act="runner-stop" data-id="${escape(r.id)}">Stop</button>`;
+  } else {
+    if (!r.installed) {
+      buttons += `<button class="action" data-act="runner-install" data-id="${escape(r.id)}">Install</button>`;
+    } else if (r.update) {
+      buttons += `<button class="action" data-act="runner-install" data-id="${escape(r.id)}">Update to ${escape(r.latest)}</button>`;
+    }
+    if (r.installed) {
+      buttons += `<button class="action" data-act="runner-delete" data-id="${escape(r.id)}" data-name="${escape(r.name)}">Delete</button>`;
+    }
+  }
+  return `<div class="order-row llama-row">
+      <span class="order-name"><strong title="${escape(`${r.page}\n${r.terms}`)}">${escape(r.name)}</strong> ${tags}
+        <span class="status">${facts}</span>
+        <span class="hint runner-about">${escape(r.about)}</span>
+        ${r.installed && r.needs ? `<span class="hint bad runner-about">${escape(r.needs)}</span>` : ''}
+        ${r.error ? `<span class="hint bad runner-about">${escape(r.error)}</span>` : ''}</span>
+      ${buttons}</div>`;
+}
+
+/// The other runtimes, each with a version, a download and a Delete of its
+/// own, and by name the ones that do not run here, under what they need.
+function runnersView() {
+  if (!state.runners) return '';
+  const others = state.runners.runners.filter((r) => !r.built_in);
+  const here = others.filter((r) => !r.needs || r.installed);
+  const missing = new Map();
+  for (const r of others) {
+    if (r.needs && !r.installed) missing.set(r.needs, [...(missing.get(r.needs) || []), r.name]);
+  }
+  return `<h2 style="margin-top:1.6rem">MORE RUNTIMES</h2>
+    <div class="order">${here.map(runnerRow).join('')}</div>
+    ${missing.size ? `<div class="hint runner-missing">${
+      [...missing].map(([needs, names]) => `${escape(needs)}: ${escape(names.join(', '))}`).join('<br>')}</div>` : ''}`;
+}
+
+/// Which runtime runs the models of a format, for each that more than one
+/// here can run. An expert may have one of its own (see runtimeSelect).
+function defaultsView() {
+  if (!state.runners) return '';
+  const rows = state.runners.formats.map((f) => {
+    const able = state.runners.runners.filter((r) => r.formats.includes(f.id) && r.installed && !r.needs && !r.removing);
+    if (able.length < 2) return '';
+    const chosen = able.find((r) => r.id === f.runtime) || able[0];
+    return `<div class="field runner-default"><label for="runs-${escape(f.id)}">${escape(f.name)}</label>
+        <select id="runs-${escape(f.id)}" data-change="runner-use" data-format="${escape(f.id)}">${able.map((r, i) =>
+          `<option value="${i ? escape(r.id) : ''}"${r === chosen ? ' selected' : ''}>${escape(r.name)}</option>`).join('')}</select></div>`;
+  }).join('');
+  return rows ? `<h2 style="margin-top:1.6rem">MODELS RUN ON</h2>${rows}` : '';
+}
+
+/// Read again, with everything that depends on what is installed.
+async function reloadRunners() {
+  state.runners = await call('runners.list');
+  await reloadConfig();
+  need('models', 'models', true);
+  followRunners();
+}
+actions['runner-install'] = (e) => guard(async () => {
+  await call('runners.install', { id: e.dataset.id });
+  state.runners = await call('runners.list');
+  followRunners();
+});
+actions['runner-stop'] = (e) => guard(async () => {
+  await call('runners.cancel', { id: e.dataset.id });
+  state.runners = await call('runners.list');
+});
+actions['runner-delete'] = async (e) => {
+  const sure = await confirmIt({ title: `Delete ${e.dataset.name}?`,
+    body: 'Its files are deleted. Your models stay.', yes: 'Delete', no: 'Keep' });
+  if (sure) await guard(async () => {
+    await call('runners.remove', { id: e.dataset.id });
+    await reloadRunners();
+  });
+};
+actions['runner-use'] = (e) => guard(async () => {
+  try { await call('runners.use', { format: e.dataset.format, id: e.value }); }
+  finally { await reloadRunners(); }
+});
+
+/// What the newest of each is, and how much there is to download, asked when
+/// that was last heard more than a day ago and Auto-update may ask.
+async function lookForRunners() {
+  const day = Date.now() / 1000 - 24 * 3600;
+  const old = state.runners.runners.some((r) => !r.built_in && !r.needs && (r.checked_at || 0) < day);
+  if (!old || state.runners.checking || !at(state.config, 'ui.runtime_updates')) return;
+  state.runners = await call('runners.check');
+  render();
+}
+
+/// Asked again while one is being fetched or deleted, which nothing else
+/// wakes the page for.
+let followingRunners = false;
+function followRunners() {
+  const busy = (all) => !!all && all.runners.some((r) => r.working || r.waiting || r.removing);
+  if (followingRunners || !busy(state.runners)) return;
+  followingRunners = true;
+  setTimeout(async () => {
+    try {
+      state.runners = await call('runners.list');
+      if (!busy(state.runners)) await reloadRunners();
+    } catch (e) { /* asked again below */ }
+    followingRunners = false;
+    render();
+    followRunners();
+  }, 700);
+}
+
+/// Keeping them all current: once a day on its own, or now.
 function updatesView() {
   const l = state.llama;
   const m = state.mlx;
-  const checking = (l && l.checking) || (m && m.checking);
+  const checking = (l && l.checking) || (m && m.checking) || (state.runners && state.runners.checking);
   const problem = (l && l.check_error) || (m && m.present && m.check_error);
   return `<div class="row llama-foot">
       ${setting('ui.runtime_updates', 'Auto-update', 'bool', '')}
@@ -733,14 +884,17 @@ function followLlama() {
   }, 700);
 }
 
-/// Both at once, each answering for itself: MLX's takes pip a few seconds.
+/// All at once, each answering for itself: MLX's takes pip a few seconds.
 actions['llama-check'] = async () => {
   if (state.llama) state.llama = { ...state.llama, checking: true };
   if (state.mlx) state.mlx = { ...state.mlx, checking: true };
+  if (state.runners) state.runners = { ...state.runners, checking: true };
   render();
   const mlxHere = state.mlx && state.mlx.present;
-  const [llama, mlx] = await Promise.allSettled([
-    call('llama.check'), mlxHere ? call('mlx.check') : Promise.resolve(null)]);
+  const [llama, mlx, runners] = await Promise.allSettled([
+    call('llama.check'), mlxHere ? call('mlx.check') : Promise.resolve(null), call('runners.check')]);
+  if (runners.status === 'fulfilled') state.runners = runners.value;
+  else if (state.runners) state.runners = { ...state.runners, checking: false };
   if (llama.status === 'fulfilled') state.llama = llama.value;
   else if (state.llama) state.llama = { ...state.llama, checking: false, check_error: llama.reason.message };
   if (mlx.status === 'fulfilled' && mlx.value) state.mlx = mlx.value;
@@ -785,7 +939,7 @@ function pageRuntimes() {
   const data = state.runtimes;
   if (!data) return '<h1>Runtimes</h1><p class="lede">Looking...</p>';
   if (!data.loadable) {
-    return '<h1>Runtimes</h1><p class="lede">Built into this build.</p>';
+    return `<h1>Runtimes</h1><p class="lede">llama.cpp is built into this build.</p>${runnersView()}${defaultsView()}`;
   }
   const building = state.build && state.build.running;
   const cards = data.runtimes.map((r) => {
@@ -825,11 +979,13 @@ function pageRuntimes() {
   return `<h1>Runtimes</h1>
     ${updatesView()}
     ${llamaView()}
-    <h2 style="margin-top:1.6rem">BACKENDS</h2>
+    ${mlxView()}
+    ${runnersView()}
+    ${defaultsView()}
+    <h2 style="margin-top:1.6rem">LLAMA.CPP BACKENDS</h2>
     ${progressView(state.build, 'Installing ' + ((state.build && state.build.backend) || ''),
                    'runtime-cancel', 'runtime-dismiss')}
     ${cards}
-    ${mlxView()}
     <p class="lede" style="margin-top:1.2rem">${apart(escape(data.directory), bytes(data.bytes))}</p>`;
 }
 
@@ -1117,8 +1273,7 @@ function serverModelSelect(c) {
   const names = {};
   for (const e of state.snapshot.experts || []) names[e.id] = e.name;
   const seats = (c.experts || []).filter((x) => x.model && !x.provider);
-  const files = (state.models ? state.models.models : [])
-    .filter((m) => m.format !== 'mlx' || !state.models.mlx_unavailable);
+  const files = (state.models ? state.models.models : []).filter((m) => !cannotRun(m));
   // The first option with the chosen value is the one shown: a model an
   // expert has is listed under the expert and again in the folder.
   let shown = false;
@@ -1160,7 +1315,7 @@ function serverModelSelect(c) {
 /// model served, or one from the folder, an embedding model as a rule.
 function serverEmbeddingsSelect(c) {
   const chosen = at(c, 'server.embeddings') || '';
-  const files = (state.models ? state.models.models : []).filter((m) => m.format !== 'mlx');
+  const files = (state.models ? state.models.models : []).filter(isGguf);
   const option = (value, label) =>
     `<option value="${escape(value)}"${value === chosen ? ' selected' : ''}>${escape(label)}</option>`;
   let html = option('', 'The model served');
@@ -1445,6 +1600,8 @@ entering.settings = () => {
   need('runtimes', 'runtimes', true);
   call('llama.versions').then((got) => { state.llama = got; render(); followLlama(); }).catch(() => {});
   call('mlx.versions').then((got) => { state.mlx = got; render(); followLlama(); }).catch(() => {});
+  call('runners.list').then((got) => { state.runners = got; render(); followRunners(); return lookForRunners(); })
+    .catch(() => {});
   need('devices', 'devices');
   need('trainer', 'trainer');
   need('flavors', 'trainer.flavors');

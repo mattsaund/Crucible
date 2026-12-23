@@ -2223,7 +2223,10 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
         // is, and a percentage that is not measuring anything is worse than
         // none.
         state_.set_seat(id, SeatPhase::Loading, -1.0F);
-        state_.set_mood(Mood::Loading, "starting " + name + " on " + what);
+        const std::optional<runner::Installed> here = runner::installed(runner.id);
+        const bool first = runner.slow_first && !ask.cards.empty() && here && !here->proven;
+        state_.set_mood(Mood::Loading, first ? "setting up " + what + " for this card, a minute or two"
+                                             : "starting " + name + " on " + what);
         if (wake_) {
             wake_();
         }

@@ -12,6 +12,7 @@
 // on this platform, so this is the interpreter that will actually run them.
 // The bytes are the embedded ones, not a copy: if the embed is stale, these
 // fail.
+#include <cctype>
 #include <JavaScriptCore/JavaScript.h>
 
 #include <cstring>
@@ -1707,15 +1708,59 @@ TEST(an_mlx_model_is_offered_to_an_expert_and_to_the_delegator_where_mlx_runs) {
     CHECK(delegator.find("small.gguf") != std::string::npos);
     // Where MLX cannot run, it is listed -- so it is plain it was found --
     // and not offered, with the reason on it.
-    const std::string here = with(", mlx_unavailable: 'MLX does not run on Windows'", "modelSelect('', '', {})");
+    const std::string here = with(", cannot: { mlx: 'MLX does not run on Windows' }", "modelSelect('', '', {})");
     CHECK(here.find("cannot run here") != std::string::npos);
     CHECK(here.find(" disabled") != std::string::npos);
     CHECK(here.find("MLX does not run on Windows") != std::string::npos);
     // And not to the delegator either, there.
     const std::string routing_here =
-        with(", mlx_unavailable: 'MLX does not run on Windows'", "modelSelect('', '', {}, true)");
+        with(", cannot: { mlx: 'MLX does not run on Windows' }", "modelSelect('', '', {}, true)");
     CHECK(routing_here.find("value=\"mlx-community/Qwen3-4B-4bit\" disabled") != std::string::npos);
     CHECK(routing_here.find("cannot run here") != std::string::npos);
+}
+
+TEST(a_model_no_runtime_here_reads_says_so_and_an_expert_can_have_a_runtime_of_its_own) {
+    const auto drawn = [](const std::string& runtimes, const std::string& cannot, const std::string& seat,
+                          const std::string& chosen) {
+        return page().eval(R"JS((() => {
+            const was = [state.models, state.config, state.settingsPage, state.snapshot.experts, state.runners];
+            state.runners = null;
+            state.models = { directory: '/m', display: '/m', cannot: )JS" + cannot + R"JS(, runtimes: )JS" + runtimes + R"JS(,
+              models: [{ name: 'small.gguf', path: '/m/small.gguf', bytes: 1000, format: 'gguf' },
+                       { name: 'Qwen/Qwen3-4B', path: '/m/Qwen/Qwen3-4B', bytes: 2000, format: 'safetensors' }] };
+            state.snapshot.experts = [{ id: 'math', name: 'Math', tag: 'MATH', blurb: '', phase: 'idle' }];
+            state.config = { ...state.config, runtimes: )JS" + chosen + R"JS(, experts: [{ id: 'math', name: 'Math', )JS" + seat + R"JS( }] };
+            state.settingsPage = 'experts';
+            const out = views.settings();
+            [state.models, state.config, state.settingsPage, state.snapshot.experts, state.runners] = was;
+            return out; })())JS");
+    };
+    const std::string llama = "{ id: 'llama.cpp', name: 'llama.cpp', formats: ['gguf'] }";
+    const std::string small = "{ id: 'smallm', name: 'SmaLLM', formats: ['gguf'] }";
+
+    // Listed, so that it is plain it was found, with what is missing on it.
+    const std::string alone = drawn("[" + llama + "]", "{ safetensors: 'Needs a runtime for Safetensors' }",
+                                    "model: 'small.gguf'", "{}");
+    CHECK(alone.find("Qwen/Qwen3-4B (Safetensors, 2.0 KB), needs a runtime") != std::string::npos);
+    CHECK(alone.find("value=\"Qwen/Qwen3-4B\" disabled title=\"Needs a runtime for Safetensors\"") != std::string::npos);
+    // With one runtime for GGUFs there is nothing to choose.
+    CHECK(alone.find("expert-runtime") == std::string::npos);
+
+    const std::string both = drawn("[" + llama + ", " + small + "]", "{}", "model: 'small.gguf'", "{}");
+    CHECK(both.find("data-change=\"expert-runtime\" data-id=\"math\"") != std::string::npos);
+    CHECK(both.find("<option value=\"\" selected>Default (llama.cpp)</option>") != std::string::npos);
+    CHECK(both.find("<option value=\"smallm\">SmaLLM</option>") != std::string::npos);
+    // The default is what is chosen for the format, and its own is its own.
+    const std::string own = drawn("[" + llama + ", " + small + "]", "{}", "model: 'small.gguf', runtime: 'llama.cpp'",
+                                  "{ gguf: 'smallm' }");
+    CHECK(own.find("<option value=\"\">Default (SmaLLM)</option>") != std::string::npos);
+    CHECK(own.find("<option value=\"llama.cpp\" selected>llama.cpp</option>") != std::string::npos);
+    // One it was given and that has been deleted since.
+    CHECK(drawn("[" + llama + "]", "{}", "model: 'small.gguf', runtime: 'smallm'", "{}")
+              .find("<option value=\"smallm\" selected>smallm (not here)</option>") != std::string::npos);
+    // A provider's model runs where the provider runs it.
+    CHECK(drawn("[" + llama + ", " + small + "]", "{}", "model: 'small.gguf', provider: 'openai'", "{}")
+              .find("expert-runtime") == std::string::npos);
 }
 
 TEST(a_seat_on_a_providers_model_shows_it_before_the_providers_are_read) {
@@ -1802,7 +1847,7 @@ TEST(a_folder_with_nothing_that_routes_here_gets_the_delegator_one_and_seats_it)
         "", "[]");
     CHECK_EQ(set, "set");
     CHECK(page().eval("views.settings()").find("data-act=\"delegator-get\"") == std::string::npos);
-    page().eval("state.models.mlx_unavailable = 'MLX does not run on Windows'");
+    page().eval("state.models.cannot = { mlx: 'MLX does not run on Windows' }");
     const std::string drawn = page().eval("views.settings()");
     CHECK(drawn.find("Qwen3-4B-4bit (MLX, ") != std::string::npos);
     CHECK(drawn.find("data-act=\"delegator-get\"") != std::string::npos);
@@ -5387,6 +5432,67 @@ TEST(a_llama_cpp_being_fetched_says_how_far_along_it_is) {
     CHECK(fetching.find("22 percent loaded") != std::string::npos);
     CHECK(fetching.find("downloading 4 MB") == std::string::npos);
     CHECK(fetching.find("data-act=\"llama-install\"") == std::string::npos);
+}
+
+TEST(the_other_runtimes_are_listed_each_with_what_can_be_done_with_it) {
+    const auto runtimes = [](const std::string& runners, const std::string& gguf) {
+        return page().eval(R"JS((() => {
+            const was = [state.runtimes, state.llama, state.mlx, state.runners];
+            const row = (id, name, more) => ({ id, name, about: `About ${name}`, page: 'https://example.com', terms: 'MIT',
+              formats: ['gguf'], runs: [], needs: '', installed: '', bytes: 0, latest: '', download: 0, update: false,
+              checked_at: 0, waiting: false, working: false, removing: false, said: '', part: -1, error: '', ...more });
+            state.runtimes = { loadable: true, runtimes: [], directory: '~/x', bytes: 0 };
+            state.llama = null; state.mlx = null;
+            state.runners = { checking: false, formats: [{ id: 'gguf', name: 'GGUF', runtime: ')JS" + gguf + R"JS(' },
+                                                         { id: 'safetensors', name: 'Safetensors', runtime: '' }],
+              runners: [row('llama.cpp', 'llama.cpp', { built_in: true, installed: 'b12721' }), )JS" + runners + R"JS(] };
+            state.settingsPage = 'runtimes';
+            const out = views.settings();
+            [state.runtimes, state.llama, state.mlx, state.runners] = was;
+            return out; })())JS");
+    };
+    const std::string listed = runtimes(R"JS(
+        row('smallm', 'SmaLLM', { installed: '0.8.2', latest: '0.8.3', update: true, bytes: 5000000, runs: ['gguf'] }),
+        row('ollama', 'Ollama', { latest: '0.40.25', download: 1500000000 }),
+        row('mistralrs', 'mistral.rs', { installed: '0.9.5', needs: 'Needs a card' }),
+        row('vllm', 'vLLM', { formats: ['safetensors'], needs: 'Linux only' }),
+        row('sglang', 'SGLang', { formats: ['safetensors'], needs: 'Needs g++ 15 or older' }),
+        row('lmdeploy', 'LMDeploy', { formats: ['safetensors'], needs: 'Linux only' }))JS", "smallm");
+    CHECK(listed.find("data-act=\"runner-install\" data-id=\"smallm\">Update to 0.8.3<") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-delete\" data-id=\"smallm\"") != std::string::npos);
+    CHECK(listed.find("runs GGUF") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-install\" data-id=\"ollama\">Install<") != std::string::npos);
+    CHECK(listed.find("1.4 GB to download") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-delete\" data-id=\"ollama\"") == std::string::npos);
+    // The ones that do not run here are named under what they need, with
+    // nothing to press. One that is installed says it in its row.
+    CHECK(listed.find("Linux only: vLLM, LMDeploy<br>Needs g++ 15 or older: SGLang<") != std::string::npos);
+    CHECK(listed.find("data-id=\"vllm\"") == std::string::npos);
+    CHECK(listed.find("runner-about\">Needs a card<") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-delete\" data-id=\"mistralrs\"") != std::string::npos);
+    // llama.cpp has a list of its own, and is in the choice of what runs GGUFs.
+    CHECK(listed.find("data-id=\"llama.cpp\"") == std::string::npos);
+    CHECK(listed.find("data-change=\"runner-use\" data-format=\"gguf\"") != std::string::npos);
+    CHECK(listed.find("<option value=\"\">llama.cpp</option>") != std::string::npos);
+    CHECK(listed.find("<option value=\"smallm\" selected>SmaLLM</option>") != std::string::npos);
+    CHECK(listed.find("data-format=\"safetensors\"") == std::string::npos);
+
+    // Under way: how far, and a way to stop it. Failed: what is said of it.
+    const std::string busy = runtimes(R"JS(
+        row('smallm', 'SmaLLM', { working: true, said: 'Downloading', part: 0.25 }),
+        row('ollama', 'Ollama', { waiting: true }),
+        row('koboldcpp', 'KoboldCpp', { installed: '1.127', removing: true }),
+        row('mistralrs', 'mistral.rs', { error: 'github.com: no <answer>' }))JS", "");
+    CHECK(busy.find("25 percent loaded") != std::string::npos);
+    CHECK(busy.find(">Downloading<") != std::string::npos);
+    CHECK(busy.find("data-act=\"runner-stop\" data-id=\"smallm\"") != std::string::npos);
+    CHECK(busy.find("data-act=\"runner-install\" data-id=\"smallm\"") == std::string::npos);
+    CHECK(busy.find(">Waiting<") != std::string::npos);
+    CHECK(busy.find(">Deleting<") != std::string::npos);
+    CHECK(busy.find("data-act=\"runner-delete\"") == std::string::npos);
+    CHECK(busy.find("no &lt;answer&gt;") != std::string::npos);
+    // With llama.cpp alone there is nothing to choose.
+    CHECK(busy.find("runner-use") == std::string::npos);
 }
 
 TEST(mlx_is_listed_where_it_runs_with_an_update_when_there_is_one) {

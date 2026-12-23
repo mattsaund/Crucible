@@ -70,6 +70,23 @@ function expertName(id) {
   return seat ? seat.name : id;
 }
 
+/// What a model's format is called, as Crucible names them.
+const FORMAT_NAMES = { gguf: 'GGUF', mlx: 'MLX', safetensors: 'Safetensors', exl3: 'EXL3', litert: 'LiteRT' };
+const formatName = (format) => FORMAT_NAMES[format || 'gguf'] || String(format).toUpperCase();
+const isGguf = (m) => (m.format || 'gguf') === 'gguf';
+/// Why nothing here runs that model, or nothing when something does.
+const cannotRun = (m) => (state.models && state.models.cannot && state.models.cannot[m.format || 'gguf']) || '';
+
+/// The model in the folder a seat names: by its name there, by its path, or
+/// by a bare file name the folder has in a subfolder, which is what the seat
+/// loads (config's resolve_model_ref looks for it).
+function inFolder(named) {
+  const files = state.models ? state.models.models : [];
+  if (!named) return null;
+  return files.find((m) => m.name === named || m.path === named)
+      || (!/[\\/]/.test(named) && files.find((m) => m.name.split('/').pop() === named)) || null;
+}
+
 /// A dropdown of everything a seat can be pointed at.
 ///
 /// The models folder, and then each provider's models. One folder on purpose:
@@ -81,30 +98,26 @@ function expertName(id) {
 /// otherwise, which `splitModel` takes apart again.
 function modelSelect(selected, provider, extra, localOnly) {
   const files = state.models ? state.models.models : [];
-  const known = new Set(files.flatMap((m) => [m.name, m.path]));
-  // A bare name the folder has in a subfolder is that file: what the seat
-  // loads (config's resolve_model_ref looks for it), so what it shows.
-  const moved = !provider && selected && !known.has(selected) && !/[\\/]/.test(selected)
-    ? files.find((m) => m.name.split('/').pop() === selected) : null;
-  const chosen = provider ? `${provider}|${selected}` : moved ? moved.name : (selected || '');
+  const here = provider ? null : inFolder(selected);
+  const chosen = provider ? `${provider}|${selected}` : here ? here.name : (selected || '');
   const option = (value, label, title) =>
     `<option value="${escape(value)}"${value === chosen ? ' selected' : ''}${
       title ? ` title="${escape(title)}"` : ''}>${escape(label)}</option>`;
 
   let html = option('', '(none)');
-  // An MLX model is offered wherever MLX runs, the delegator's menu included,
-  // since it routes in a helper of its own (src/llm/mlx_delegator.hpp). One
-  // this machine cannot run is listed all the same, so it is plain that it
-  // was found, and a Mac's folder of MLX models does not read as an empty one.
-  const mlxWhy = state.models ? state.models.mlx_unavailable || '' : '';
-  if (files.length) {
-    html += `<optgroup label="Models folder">${files.map((m) => {
-      if (m.format !== 'mlx') return option(m.name, `${m.name} (${bytes(m.bytes)})`);
-      const why = mlxWhy ? 'cannot run here' : '';
-      const usable = !why || m.name === chosen;
-      return `<option value="${escape(m.name)}"${m.name === chosen ? ' selected' : ''}${usable ? '' : ' disabled'}
-          title="${escape(mlxWhy || 'An MLX model, answered by MLX on this machine')}">${
-          escape(`${m.name} (MLX, ${bytes(m.bytes)})${why ? `, ${why}` : ''}`)}</option>`;
+  // One nothing here can run is listed all the same, so it is plain that it
+  // was found, and a folder of them does not read as an empty one. The
+  // delegator is llama.cpp's or MLX's (src/llm/mlx_delegator.hpp), and so its
+  // menu has what those read.
+  const offered = files.filter((m) => !localOnly || isGguf(m) || m.format === 'mlx' || m.name === chosen);
+  if (offered.length) {
+    html += `<optgroup label="Models folder">${offered.map((m) => {
+      if (isGguf(m)) return option(m.name, `${m.name} (${bytes(m.bytes)})`);
+      const why = cannotRun(m);
+      return `<option value="${escape(m.name)}"${m.name === chosen ? ' selected' : ''}${
+          !why || m.name === chosen ? '' : ' disabled'}${why ? ` title="${escape(why)}"` : ''}>${
+          escape(`${m.name} (${formatName(m.format)}, ${bytes(m.bytes)})${
+            why ? (m.format === 'mlx' ? ', cannot run here' : ', needs a runtime') : ''}`)}</option>`;
     }).join('')}</optgroup>`;
   }
   // `localOnly` is for the delegator, which has to be a model on this machine.
@@ -120,7 +133,7 @@ function modelSelect(selected, provider, extra, localOnly) {
   // one folder, or since moved. Still offered, so the dropdown shows what is
   // configured rather than quietly showing "(none)". Said to be missing only
   // once the folder has been read.
-  if (selected && !provider && !known.has(selected) && !moved) {
+  if (selected && !provider && !here) {
     html += option(selected, state.models ? `${fileName(selected)}  (not in the models folder)` : fileName(selected));
   }
   // The same for a provider's model while the providers are still being

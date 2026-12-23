@@ -263,20 +263,42 @@ Every model, local or not, gets the same tools in a trusted folder:
 
 ![The local server over HTTPS: its certificate's SHA-256, its addresses on this machine and the network, and the last requests](docs/images/server.png)
 
+### Runtimes
+
+- **Your models run on what you choose.** llama.cpp comes with Crucible and MLX
+  is there on Apple silicon. Settings, Runtimes has eleven more.
+
+| Runtime | Models | Runs on |
+|---|---|---|
+| [SmaLLM](https://github.com/mattsaund/SmaLLM) | GGUF | any graphics card, or the processor |
+| [llama.cpp's own server](https://github.com/ggml-org/llama.cpp) | GGUF | any graphics card, or the processor |
+| [KoboldCpp](https://github.com/LostRuins/koboldcpp) | GGUF | any graphics card, or the processor |
+| [llamafile](https://github.com/mozilla-ai/llamafile) | GGUF | any graphics card, or the processor |
+| [Ollama](https://github.com/ollama/ollama) | GGUF | any graphics card, or the processor |
+| [mistral.rs](https://github.com/EricLBuehler/mistral.rs) | GGUF, Safetensors | NVIDIA, Apple silicon, or the processor |
+| [Transformers](https://github.com/huggingface/transformers) | Safetensors | NVIDIA, Apple silicon, or the processor |
+| [vLLM](https://github.com/vllm-project/vllm) | Safetensors | NVIDIA on Linux |
+| [SGLang](https://github.com/sgl-project/sglang) | Safetensors | NVIDIA on Linux, with g++ 15 or older |
+| [LMDeploy](https://github.com/InternLM/lmdeploy) | Safetensors | NVIDIA on Linux |
+| [ExLlamaV3](https://github.com/theroyallab/tabbyAPI) | EXL3 | NVIDIA on Linux and Windows |
+
+- **Each updates on its own**, without a new Crucible. Install, update and
+  delete them one by one, or turn on Auto-update and Crucible keeps the ones you
+  have current, once a day.
+- One runtime runs every model of a format, and any expert can have another.
+- A new version that does not start gives its place back to the one before.
+- llama.cpp and MLX update from the same page. A newer llama.cpp takes over at
+  the next start, the way LM Studio keeps its runtimes current.
+
+![Runtimes: llama.cpp's version, the other runtimes with an install, an update or a delete each, and what runs which models](docs/images/runtimes.png)
+
 ### Hardware
 
-- Runtimes (CPU, CUDA, Metal, Vulkan) install from Settings, downloaded or
-  compiled. A downloaded CUDA runtime needs only the NVIDIA driver, 580 or
-  newer.
-- **A newer llama.cpp without a new Crucible.** Settings, Runtimes lists the
-  versions published for this Crucible, and Use restarts on one. With
-  Auto-update on, Crucible fetches the newest once a day and runs on it from
-  the next start, the way LM Studio keeps its runtimes current.
-- MLX, on Apple silicon, updates from the same page.
+- llama.cpp runs on the processor, CUDA, Metal and Vulkan. Settings installs
+  what it needs for each, downloaded or compiled. A downloaded CUDA needs only
+  the NVIDIA driver, 580 or newer.
 - Several GPUs work as one, split automatically, evenly, by priority, or kept
   to a single card.
-
-![Runtimes: llama.cpp's version, kept up to date, and CPU, CUDA and Vulkan, all three active](docs/images/runtimes.png)
 
 ### History
 

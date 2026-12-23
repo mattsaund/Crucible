@@ -423,16 +423,43 @@ TEST(each_machine_gets_the_build_that_was_made_for_it) {
                         "mistralrs-cuda132-sm121-aarch64-unknown-linux-gnu.tar.gz",
                         "mistralrs-cuda132-sm86-x86_64-unknown-linux-gnu.tar.gz",
                         "mistralrs-cuda132-sm89-x86_64-unknown-linux-gnu.tar.gz",
+                        "mistralrs-cuda133-sm90-x86_64-unknown-linux-gnu.tar.gz",
                         "mistralrs-metal-aarch64-apple-darwin.tar.gz"};
     CHECK(picked("mistralrs", linux_with(135, {120}), mistral)
           == Names{"mistralrs-cuda132-sm120-x86_64-unknown-linux-gnu.tar.gz"});
     CHECK(picked("mistralrs", linux_with(135, {89, 120, 86}), mistral)
           == Names{"mistralrs-cuda132-sm86-x86_64-unknown-linux-gnu.tar.gz"});
+    // The one for a data center's card is for no other, a newer one's either:
+    // its code would not compile on an RTX 5060 Ti.
+    CHECK(picked("mistralrs", linux_with(135, {90}), mistral)
+          == Names{"mistralrs-cuda133-sm90-x86_64-unknown-linux-gnu.tar.gz"});
     CHECK(picked("mistralrs", linux_with(128, {90}), mistral)
           == Names{"mistralrs-cuda128-sm89-x86_64-unknown-linux-gnu.tar.gz"});
     CHECK(picked("mistralrs", linux_with(130, {61}), mistral) == Names{"mistralrs-cpu-x86_64-unknown-linux-gnu.tar.gz"});
     CHECK(picked("mistralrs", some("windows", "x64"), mistral) == Names{"mistralrs-cpu-x86_64-pc-windows-msvc.zip"});
     CHECK(picked("mistralrs", some("macos", "arm64"), mistral) == Names{"mistralrs-metal-aarch64-apple-darwin.tar.gz"});
+}
+
+TEST(llama_cpps_cuda_libraries_are_put_where_it_finds_them) {
+    // They come in an archive of their own, which unpacks into a folder of
+    // its own, and the server then ran on the processor and said nothing.
+    TempDir                     temp;
+    const std::filesystem::path program = temp.path() / "llama-b1" / "llama-server";
+    const std::filesystem::path apart   = temp.path() / "cudart-llama-b1-bin-ubuntu-cuda-13.5-x64";
+    write(program, "a program");
+    write(apart / "libcudart.so.13", "NVIDIA's");
+    write(apart / "libcublas.so.13", "NVIDIA's");
+    std::string           error;
+    const runner::Runner* one = runner::find("llama-server");
+    CHECK(one != nullptr && one->settle != nullptr);
+    CHECK(one->settle(temp.path(), {}, error));
+    CHECK_EQ(error, std::string());
+    CHECK(std::filesystem::exists(temp.path() / "llama-b1" / "libcudart.so.13"));
+    CHECK(std::filesystem::exists(temp.path() / "llama-b1" / "libcublas.so.13"));
+    CHECK(!std::filesystem::exists(apart));
+    // Nothing to do where there is one archive.
+    CHECK(one->settle(temp.path(), {}, error));
+    CHECK(std::filesystem::exists(program));
 }
 
 TEST(a_release_is_read_as_github_describes_one) {
@@ -553,6 +580,36 @@ TEST(every_runtime_is_started_for_this_machine_alone_and_with_the_context_asked_
     }
 }
 
+TEST(a_runtime_that_takes_a_share_of_the_card_is_told_what_the_model_needs) {
+    // Left to themselves they take nine tenths of it, whatever the model.
+    const TempDir  dir;
+    runner::Launch launch;
+    launch.model   = dir.path() / "model";
+    launch.context = 8192;
+    write(launch.model / "config.json",
+          R"({"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128,"hidden_size":1024})");
+    write(launch.model / "model.safetensors", weights("pt") + std::string(1'000'000, 'x'));
+    constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+    // 28 layers, 8 heads of 128, a key and a value of two bytes: 114688 a token.
+    CHECK_EQ(runner::detail::context_bytes_per_token(launch.model), std::uint64_t{114688});
+    CHECK(runner::detail::share_of_card(launch) > 0.79);   // nothing is known of a card
+    CHECK(runner::detail::share_of_rest(launch) > 0.79);
+
+    launch.cards.push_back({"NVIDIA card", "GPU-x", "", 16 * kGiB, 15 * kGiB});
+    // About a gigabyte of context: three of sixteen in all, and a tenth of
+    // what is left beside the weights.
+    const double whole = runner::detail::share_of_card(launch);
+    const double rest  = runner::detail::share_of_rest(launch);
+    CHECK(whole > 0.15 && whole < 0.22);
+    CHECK(rest > 0.08 && rest < 0.14);
+    // Never more than is free, and never nothing.
+    launch.cards.front().free = 2 * kGiB;
+    CHECK(runner::detail::share_of_card(launch) < 0.10);
+    launch.cards.front().free = kGiB / 2;
+    CHECK(runner::detail::share_of_card(launch) >= 0.05);
+    CHECK(runner::detail::share_of_rest(launch) > 0 && runner::detail::share_of_rest(launch) <= 0.8);
+}
+
 TEST(a_model_goes_to_the_runtime_that_was_chosen_and_then_to_one_that_is_here) {
     const TempDir        dir;
     const ScopedDataHome home(dir.path());
@@ -574,6 +631,23 @@ TEST(a_model_goes_to_the_runtime_that_was_chosen_and_then_to_one_that_is_here) {
     CHECK_EQ(runner::choose(Format::Gguf, {}, {})->id, std::string_view("llama.cpp"));
     // One that does not read it, or is no runtime, is passed over.
     CHECK_EQ(runner::choose(Format::Mlx, "smallm", "nothing")->id, std::string_view("mlx"));
+}
+
+TEST(one_that_is_installed_and_runs_no_more_says_what_it_lacks) {
+    // The card was taken out, or g++ was updated past what it can use: the
+    // models of its format go to another one, and its row says why.
+    const TempDir               dir;
+    const ScopedDataHome        home(dir.path());
+    const runner::Runner&       vllm    = *runner::find("vllm");
+    const std::filesystem::path version = runner::folder_of("vllm") / "0.35.0";
+    write(version / "python", "a program");
+    write(version / "installed.json", json{{"version", "0.35.0"}, {"program", "python"}, {"bytes", 1000}}.dump());
+    write(runner::folder_of("vllm") / "active", "0.35.0\n");
+    const std::string lacks = vllm.needs(here());
+    CHECK_EQ(runner::status(vllm).installed, std::string("0.35.0"));
+    CHECK_EQ(runner::status(vllm).needs, lacks);
+    CHECK_EQ(runner::unavailable(vllm),
+             lacks.empty() ? std::string() : "vLLM does not run here now. " + lacks);
 }
 
 // ---------------------------------------------------------------------------
@@ -857,6 +931,12 @@ TEST(what_went_wrong_is_the_line_that_says_so) {
     CHECK_EQ(told({"ggml_vulkan: Device memory allocation of size 1 failed.", "vk::OutOfDeviceMemoryError: out of memory",
                    "shutting down"}),
              std::string("vk::OutOfDeviceMemoryError: out of memory"));
+    // As it would look on a screen, and never a byte the page cannot be told.
+    CHECK_EQ(told({"\x1b[1m\x1b[31mError\x1b[0m: the file ends early\x1b[0m"}), std::string("Error: the file ends early"));
+    CHECK_EQ(told({"Loading:   0%|          | 0/1\rLoading: 100%|####| 1/1\r"}), std::string("Loading: 100%|####| 1/1"));
+    CHECK_EQ(told({"\x1b]0;a title\aup", "\x1b["}), std::string("up"));
+    CHECK(crucible::detail::is_utf8(told({"error: \xff\xfe no such token \xe2\x82"})));
+    CHECK(told({"error: \xff\xfe no such token"}).find("no such token") != std::string::npos);
 }
 
 TEST(two_servers_are_never_given_one_port) {

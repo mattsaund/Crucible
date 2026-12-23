@@ -169,11 +169,44 @@ pub fn delegator_fits(app: &App) -> usize {
 }
 
 /// The model in the folder that is this one: its own file, else any that
-/// reads as it. Never an MLX copy, whose name can match too.
+/// reads as it. Never an MLX copy or the original, whose names can match too.
 pub fn delegator_here(app: &App, at: usize) -> Option<String> {
     let wanted = &DELEGATORS[at];
-    let files = || known(app, "models", "models").iter().filter(|m| s(m, "format") != "mlx").map(|m| s(m, "name"));
+    let files = || known(app, "models", "models").iter().filter(|m| is_gguf(m)).map(|m| s(m, "name"));
     files().find(|name| leaf(name) == wanted.file).or_else(|| files().find(|name| wanted.is(leaf(name))))
+}
+
+pub fn is_gguf(m: &Value) -> bool {
+    matches!(s(m, "format").as_str(), "" | "gguf")
+}
+
+/// What a model's format is called.
+pub fn format_name(format: &str) -> String {
+    match format {
+        "" | "gguf" => "GGUF".into(),
+        "safetensors" => "Safetensors".into(),
+        "litert" => "LiteRT".into(),
+        other => other.to_uppercase(),
+    }
+}
+
+/// Why nothing here runs the models of a format, or nothing when something
+/// does.
+pub fn cannot_run(app: &App, format: &str) -> String {
+    app.data.get("models").and_then(|m| m.get("cannot")).map(|c| s(c, format)).unwrap_or_default()
+}
+
+/// The runtimes here that run the models of a format, the usual one first.
+pub fn able(app: &App, format: &str) -> Vec<(String, String)> {
+    let format = if format.is_empty() { "gguf" } else { format };
+    known(app, "models", "runtimes").iter().filter(|r| words(r, "formats").iter().any(|f| f == format)).map(|r| (s(r, "id"), s(r, "name"))).collect()
+}
+
+/// The one that runs a format's models where an expert has none of its own.
+pub fn usual(app: &App, format: &str) -> Option<(String, String)> {
+    let chosen = conf(app, &format!("runtimes.{format}"));
+    let able = able(app, format);
+    able.iter().find(|r| r.0 == chosen).or(able.first()).cloned()
 }
 
 /// The way to one, when there is nothing here that can route, or when the
@@ -181,10 +214,10 @@ pub fn delegator_here(app: &App, at: usize) -> Option<String> {
 /// list does not know is not judged.
 fn delegator_offer(app: &App, chosen: &str) -> Option<Row> {
     let models = app.data.get("models")?;
-    let mlx = s(models, "mlx_unavailable").is_empty();
+    let mlx = cannot_run(app, "mlx").is_empty();
     let fits = delegator_fits(app);
     let name = DELEGATORS[fits].name;
-    if s(models, "problem").is_empty() && !list(models, "models").iter().any(|m| s(m, "format") != "mlx" || mlx) {
+    if s(models, "problem").is_empty() && !list(models, "models").iter().any(|m| is_gguf(m) || s(m, "format") == "mlx" && mlx) {
         return Some(Row::button("@delegator", &format!("Get {name}"), "Nothing here can route yet"));
     }
     let has = DELEGATORS.iter().position(|d| !chosen.is_empty() && d.is(leaf(chosen)))?;
@@ -197,7 +230,7 @@ fn general(app: &App) -> Vec<Row> {
     let many = models.map_or("Looking...".to_string(), |m| count(list(m, "models").len(), "model"));
     let mut rows = vec![
         Row::head("MODELS"),
-        Row::text("models_dir", "Models folder", &folder, "", "GGUF or MLX.")
+        Row::text("models_dir", "Models folder", &folder, "", "")
             .said(&models.map(|m| s(m, "display")).unwrap_or_default())
             .tag(&many, theme::dim())
             .also('b', "browse", "@models-browse")
@@ -210,7 +243,7 @@ fn general(app: &App) -> Vec<Row> {
     }
     let chosen = conf(app, "router.model");
     rows.push(Row::head("DELEGATOR"));
-    rows.push(Row::chosen("@router", "Delegator model", or_none(&chosen), "Picks the expert. GGUF only.").tag(absent(app, &chosen), theme::bad()));
+    rows.push(Row::chosen("@router", "Delegator model", or_none(&chosen), "Picks the expert.").tag(absent(app, &chosen), theme::bad()));
     rows.extend(delegator_offer(app, &chosen));
     rows.push(toggle(app, "routing.keep_delegator_loaded", "Always keep loaded", "Uses more memory."));
     rows.push(slider(app, "routing.min_confidence", "Confidence floor", (0.0, 1.0, 0.01), "Below this, the default expert answers."));
@@ -220,6 +253,24 @@ fn general(app: &App) -> Vec<Row> {
 }
 
 // --- Experts ------------------------------------------------------------------------
+
+/// The format of an expert's model, when that is a file in the folder.
+pub fn format_of(app: &App, id: &str) -> Option<String> {
+    let seat = seat_of(app, id)?;
+    let model = s(seat, "model");
+    if !s(seat, "provider").is_empty() || model.is_empty() {
+        return None;
+    }
+    let files = known(app, "models", "models");
+    let file = files.iter().find(|m| s(m, "name") == model || s(m, "path") == model).or_else(|| files.iter().find(|m| leaf(&s(m, "name")) == model))?;
+    Some(Some(s(file, "format")).filter(|f| !f.is_empty()).unwrap_or_else(|| "gguf".into()))
+}
+
+/// What a runtime is called, by its id.
+pub fn runner_name(app: &App, id: &str) -> String {
+    let of = |name, key| known(app, name, key).iter().find(|r| s(r, "id") == id).map(|r| s(r, "name"));
+    of("runners.list", "runners").or_else(|| of("models", "runtimes")).unwrap_or_else(|| id.to_string())
+}
 
 /// What the configuration has of an expert: its model, its words.
 pub fn seat_of<'a>(app: &'a App, id: &str) -> Option<&'a Value> {
@@ -243,7 +294,15 @@ fn expert_row(app: &App, e: &Expert) -> Row {
     if !e.tag.is_empty() {
         row = row.tag(&format!("[{}]", e.tag), theme::faint());
     }
-    row.also('e', "edit", &format!("expert-edit:{}", e.id)).also('x', "eject", &format!("expert-remove:{}", e.id))
+    let own = of("runtime");
+    if !own.is_empty() && provider.is_empty() {
+        row = row.tag(&runner_name(app, &own), theme::lit());
+    }
+    row = row.also('e', "edit", &format!("expert-edit:{}", e.id));
+    if !own.is_empty() || format_of(app, &e.id).is_some_and(|f| able(app, &f).len() > 1) {
+        row = row.also('r', "runtime", &format!("expert-runtime:{}", e.id));
+    }
+    row.also('x', "eject", &format!("expert-remove:{}", e.id))
 }
 
 fn experts(app: &App) -> Vec<Row> {
@@ -561,10 +620,101 @@ fn backend_rows(r: &Value, building: bool, open: bool, rows: &mut Vec<Row>) {
     }
 }
 
+/// The other runtimes, each with a version and a download of its own, and by
+/// name the ones that do not run here, under what they need.
+fn runner_rows(data: &Value, rows: &mut Vec<Row>) {
+    let others = || list(data, "runners").iter().filter(|r| !b(r, "built_in"));
+    let here = |r: &&Value| s(r, "needs").is_empty() || !s(r, "installed").is_empty();
+    rows.push(Row::head("MORE RUNTIMES"));
+    for r in others().filter(here) {
+        let id = s(r, "id");
+        let (installed, busy) = (s(r, "installed"), b(r, "working") || b(r, "waiting"));
+        let formats: Vec<String> = words(r, "formats").iter().map(|f| format_name(f)).collect();
+        let mut facts = vec![installed.clone(), formats.join(", ")];
+        if !installed.is_empty() {
+            facts.push(bytes(n(r, "bytes")));
+        } else if n(r, "download") > 0.0 {
+            facts.push(format!("{} to download", bytes(n(r, "download"))));
+        }
+        facts.retain(|x| !x.is_empty());
+        let enter = if busy || b(r, "removing") {
+            ""
+        } else if installed.is_empty() {
+            "install"
+        } else if b(r, "update") {
+            "update"
+        } else {
+            ""
+        };
+        let mut row = Row::thing(&format!("runner:{id}"), &s(r, "name"), &facts.join(", "), &s(r, "about")).enter(enter);
+        for f in words(r, "runs") {
+            row = row.tag(&format!("runs {}", format_name(&f)), theme::good());
+        }
+        if b(r, "update") && !busy {
+            row = row.tag(&format!("{} is out", s(r, "latest")), theme::lit());
+        }
+        if busy {
+            row = row.also('s', "stop", &format!("runner-stop:{id}"));
+        } else if !installed.is_empty() && !b(r, "removing") {
+            row = row.also('x', "delete", &format!("runner-remove:{id}"));
+        }
+        rows.push(row);
+        if b(r, "removing") {
+            rows.push(Row::note("Deleting"));
+        } else if busy {
+            let said = if b(r, "waiting") { "Waiting".to_string() } else { Some(s(r, "said")).filter(|x| !x.is_empty()).unwrap_or_else(|| "Starting".into()) };
+            let part = n(r, "part");
+            rows.push(if part >= 0.0 && !b(r, "waiting") { Row::bar(part, &format!("{}{}", crate::chrome::percent(part), said)) } else { Row::note(&said) });
+        }
+        for why in [s(r, "needs"), s(r, "error")].iter().filter(|x| !x.is_empty()) {
+            rows.push(Row::bad(why));
+        }
+    }
+    let mut missing: Vec<(String, Vec<String>)> = Vec::new();
+    for r in others().filter(|r| !here(r)) {
+        let (needs, name) = (s(r, "needs"), s(r, "name"));
+        match missing.iter_mut().find(|m| m.0 == needs) {
+            Some(m) => m.1.push(name),
+            None => missing.push((needs, vec![name])),
+        }
+    }
+    for (needs, names) in missing {
+        rows.push(Row::note(&format!("{needs}: {}", names.join(", "))));
+    }
+}
+
+/// Which runtime runs the models of a format, for each that more than one
+/// here can run.
+fn default_rows(data: &Value, rows: &mut Vec<Row>) {
+    let mut out = Vec::new();
+    for f in list(data, "formats") {
+        let id = s(f, "id");
+        let able: Vec<(String, String)> = list(data, "runners")
+            .iter()
+            .filter(|r| words(r, "formats").contains(&id) && !s(r, "installed").is_empty() && s(r, "needs").is_empty() && !b(r, "removing"))
+            .map(|r| (s(r, "id"), s(r, "name")))
+            .collect();
+        if able.len() > 1 {
+            let chosen = able.iter().find(|r| r.0 == s(f, "runtime")).unwrap_or(&able[0]).0.clone();
+            out.push(Row::picks(&format!("runs-on:{id}"), &s(f, "name"), &chosen, able, ""));
+        }
+    }
+    if !out.is_empty() {
+        rows.push(Row::head("MODELS RUN ON"));
+        rows.extend(out);
+    }
+}
+
 fn runtimes(app: &App) -> Vec<Row> {
     let Some(data) = app.data.get("runtimes") else { return vec![Row::note("Looking...")] };
+    let runners = app.data.get("runners.list");
     if !b(data, "loadable") {
-        return vec![Row::note("Built into this build")];
+        let mut rows = vec![Row::note("llama.cpp is built into this build")];
+        if let Some(r) = runners {
+            runner_rows(r, &mut rows);
+            default_rows(r, &mut rows);
+        }
+        return rows;
     }
     let (llama, mlx) = (app.data.get("llama.versions"), app.data.get("mlx.versions"));
     let said = |v: Option<&Value>, key: &str| v.map(|x| s(x, key)).unwrap_or_default();
@@ -572,23 +722,27 @@ fn runtimes(app: &App) -> Vec<Row> {
     let checked = llama.map_or(0.0, |l| n(l, "checked_at"));
     let checking = app.data.contains_key("checking");
     let when = if checking { "Checking".to_string() } else if checked > 0.0 && problem.is_none() { format!("Checked {}", ago(checked)) } else { String::new() };
-    let mut rows = vec![toggle(app, "ui.runtime_updates", "Auto-update", "llama.cpp and MLX, once a day."), Row::button("@runtimes-check", "Check now", &when).disabled(checking)];
+    let mut rows = vec![toggle(app, "ui.runtime_updates", "Auto-update", "Every runtime here, once a day."), Row::button("@runtimes-check", "Check now", &when).disabled(checking)];
     if let Some(problem) = problem.filter(|_| !checking) {
         rows.push(Row::bad(&problem));
     }
     if let Some(l) = llama {
         llama_rows(l, &mut rows);
     }
+    if let Some(m) = mlx {
+        mlx_rows(m, &mut rows);
+    }
+    if let Some(r) = runners {
+        runner_rows(r, &mut rows);
+        default_rows(r, &mut rows);
+    }
     let build = app.data.get("runtime.progress");
     let building = build.is_some_and(|x| b(x, "running"));
     install(build, &format!("Installing {}", said(build, "backend")), "@runtime-cancel", "@runtime-dismiss", &mut rows);
-    rows.push(Row::head("BACKENDS"));
+    rows.push(Row::head("LLAMA.CPP BACKENDS"));
     let open = app.data.get("runtime-open").and_then(Value::as_str).unwrap_or_default();
     for r in list(data, "runtimes") {
         backend_rows(r, building, open == s(r, "id"), &mut rows);
-    }
-    if let Some(m) = mlx {
-        mlx_rows(m, &mut rows);
     }
     rows.push(Row::head(""));
     rows.push(Row::note(&format!("{}, {}", s(data, "directory"), bytes(n(data, "bytes")))));
@@ -942,8 +1096,8 @@ mod tests {
         for page in 0..PAGES.len() {
             rows(&app, page);
         }
-        for name in ["models", "devices", "runtimes", "llama.versions", "mlx.versions", "runtime.progress", "trainer", "trainer.flavors", "trainer.progress", "processes", "kit.status", "mcp.status", "self.source", "about", "providers"] {
-            app.data.insert(name.into(), json!({"runtimes": 4, "loadable": true, "gpus": [{}], "versions": [null, {"running": true}], "phase": "failed", "log": "not a list", "present": true, "found": true}));
+        for name in ["models", "devices", "runtimes", "llama.versions", "mlx.versions", "runtime.progress", "trainer", "trainer.flavors", "trainer.progress", "processes", "kit.status", "mcp.status", "self.source", "about", "providers", "runners.list"] {
+            app.data.insert(name.into(), json!({"runtimes": 4, "loadable": true, "gpus": [{}], "versions": [null, {"running": true}], "phase": "failed", "log": "not a list", "present": true, "found": true, "runners": [null, {"formats": 3}, {"id": "x", "working": true}], "formats": [{}, 4], "models": [{}, 5], "cannot": []}));
         }
         app.config = json!({"tools": {"mcp": [{}, 4]}, "experts": "none"});
         for page in 0..PAGES.len() {
@@ -1009,6 +1163,55 @@ mod tests {
         llama_rows(&l, &mut rows);
         let does: Vec<(&str, &str, usize)> = rows.iter().filter(|r| r.can_land()).map(|r| (r.label.as_str(), r.enter, r.more.len())).collect();
         assert_eq!(does, vec![("b1", "", 0), ("b2", "use", 1), ("b3", "install", 0)]);
+    }
+
+    #[test]
+    fn a_runtime_does_what_there_is_left_to_do_with_it() {
+        let row = |id: &str, more: Value| {
+            let mut out = json!({"id": id, "name": id.to_uppercase(), "formats": ["gguf"], "runs": [], "needs": "", "installed": "", "part": -1.0});
+            crate::state::merge(&mut out, &more);
+            out
+        };
+        let data = json!({"runners": [
+            row("llama.cpp", json!({"built_in": true, "installed": "b1"})),
+            row("a", json!({"installed": "1", "latest": "2", "update": true, "bytes": 5, "runs": ["gguf"]})),
+            row("b", json!({"installed": "1", "latest": "1", "formats": ["gguf", "safetensors"]})),
+            row("c", json!({"download": 9})),
+            row("d", json!({"working": true, "said": "Downloading", "part": 0.5})),
+            row("e", json!({"needs": "Linux only", "formats": ["safetensors"]})),
+            row("f", json!({"needs": "Needs a card"})),
+            row("g", json!({"needs": "Linux only"}))],
+            "formats": [{"id": "gguf", "name": "GGUF", "runtime": "a"}, {"id": "safetensors", "name": "Safetensors", "runtime": ""}]});
+        let mut rows = Vec::new();
+        runner_rows(&data, &mut rows);
+        let does: Vec<(&str, &str, Vec<&str>)> = rows.iter().filter(|r| r.can_land()).map(|r| (r.label.as_str(), r.enter, r.more.iter().map(|m| m.1).collect())).collect();
+        assert_eq!(does, vec![("A", "update", vec!["delete"]), ("B", "", vec!["delete"]), ("C", "install", vec![]), ("D", "", vec!["stop"])]);
+        // The ones that do not run here, by name under what they need.
+        let notes: Vec<&str> = rows.iter().map(|r| r.label.as_str()).filter(|l| l.contains(": ")).collect();
+        assert_eq!(notes, vec!["Linux only: E, G", "Needs a card: F"]);
+        // A choice only where there are two to choose from, llama.cpp among them.
+        let mut rows = Vec::new();
+        default_rows(&data, &mut rows);
+        assert_eq!(ids(&rows).iter().filter(|x| !x.is_empty()).collect::<Vec<_>>(), vec![&"runs-on:gguf"]);
+        let crate::form::Kind::Choice { options, .. } = &rows[1].kind else { panic!() };
+        assert_eq!(options.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), vec!["llama.cpp", "a", "b"]);
+    }
+
+    #[test]
+    fn an_expert_can_have_a_runtime_of_its_own_where_there_are_two() {
+        let mut app = app();
+        let seat = Expert { id: "writing".into(), ..Default::default() };
+        let offered = |app: &App| expert_row(app, &seat).more.iter().any(|m| m.1 == "runtime");
+        let (llama, small) = (json!({"id": "llama.cpp", "name": "llama.cpp", "formats": ["gguf"]}), json!({"id": "smallm", "name": "SmaLLM", "formats": ["gguf"]}));
+        app.config = json!({"experts": [{"id": "writing", "model": "a.gguf"}]});
+        let models = json!([{"name": "someone/a.gguf", "format": "gguf"}]);
+        app.data.insert("models".into(), json!({"models": models, "runtimes": [llama]}));
+        assert!(!offered(&app));
+        app.data.insert("models".into(), json!({"models": models, "runtimes": [llama, small]}));
+        assert!(offered(&app));
+        assert_eq!(usual(&app, "gguf").unwrap().1, "llama.cpp");
+        app.config["runtimes"] = json!({"gguf": "smallm"});
+        assert_eq!(usual(&app, "gguf").unwrap().1, "SmaLLM");
     }
 
     #[test]

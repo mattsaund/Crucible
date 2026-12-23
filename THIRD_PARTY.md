@@ -186,6 +186,36 @@ for redistributable CUDA components; **Crucible does not carry them**, and a
 machine that already has them on its library path uses its own. Removing the
 CUDA runtime removes them too.
 
+## The runtimes you choose to install
+
+**Settings → Runtimes** lists runtimes besides llama.cpp and MLX. **Crucible
+carries none of them.** One is fetched when you press Install, from where its
+own project publishes it, into Crucible's data folder (`runtimes/runners/`). It
+runs as a program of its own, is asked over HTTP on this machine only, and is
+under its own license:
+
+| runtime | license | fetched from |
+|---|---|---|
+| [SmaLLM](https://github.com/mattsaund/SmaLLM) | MIT | its GitHub releases |
+| [llama.cpp's server](https://github.com/ggml-org/llama.cpp) | MIT, and NVIDIA's license for the CUDA libraries it comes with | its GitHub releases |
+| [KoboldCpp](https://github.com/LostRuins/koboldcpp) | AGPL-3.0 | its GitHub releases |
+| [llamafile](https://github.com/mozilla-ai/llamafile) | Apache-2.0 | its GitHub releases |
+| [Ollama](https://github.com/ollama/ollama) | MIT | its GitHub releases |
+| [mistral.rs](https://github.com/EricLBuehler/mistral.rs) | MIT | its GitHub releases |
+| [Transformers](https://github.com/huggingface/transformers) | Apache-2.0 | PyPI |
+| [vLLM](https://github.com/vllm-project/vllm) | Apache-2.0 | PyPI |
+| [SGLang](https://github.com/sgl-project/sglang) | Apache-2.0 | PyPI |
+| [LMDeploy](https://github.com/InternLM/lmdeploy) | Apache-2.0 | PyPI |
+| [ExLlamaV3](https://github.com/turboderp-org/exllamav3), served by [TabbyAPI](https://github.com/theroyallab/tabbyAPI) | MIT, AGPL-3.0 | PyPI and their GitHub repositories |
+
+The ones from PyPI are installed by [uv](https://github.com/astral-sh/uv) (MIT
+or Apache-2.0), fetched from its GitHub releases, into a Python of their own
+that uv fetches from
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone).
+They bring [PyTorch](https://pytorch.org) (BSD-3-Clause) and, for an NVIDIA
+card, NVIDIA's libraries under NVIDIA's license, from PyPI or PyTorch's own
+index. Delete takes away a runtime and everything it brought.
+
 ## Crucible's own Python
 
 Routing, the chat and the training environment run on a Python that

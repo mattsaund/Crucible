@@ -9,8 +9,8 @@ now installs it and keeps your config, models and history.
 ## Unreleased
 
 Models that load in half the time, a window that starts at once and does not
-freeze, experts that no longer go round in circles, a new llama.cpp as it comes
-out, and the terminal brought up to the app.
+freeze, experts that no longer go round in circles, eleven more runtimes to
+choose from, and the terminal brought up to the app.
 
 - **A model split over several cards loads to all of them at once.** They were
   filled one after another. gpt-oss 20B over two cards comes off a cold disk in
@@ -155,6 +155,19 @@ out, and the terminal brought up to the app.
 - **A new runtime is on trial until a model has answered on it.** If it takes
   Crucible down, the next start goes back to the one before and says so. Ones
   no longer used are deleted.
+- **Eleven more runtimes to choose from.** Settings, Runtimes has SmaLLM,
+  llama.cpp's own server, KoboldCpp, llamafile, Ollama, mistral.rs,
+  Transformers, vLLM, SGLang, LMDeploy and ExLlamaV3 beside llama.cpp and MLX.
+  Each has a version of its own and is installed, updated and deleted by itself.
+  None of them waits for a new Crucible. One that does not run on your machine
+  says what it needs.
+- **You say what a model runs on.** One runtime runs every model of a format,
+  and any expert can have another. Several of them compile for your card the
+  first time they start, which takes a minute or two and is said while it goes
+  on.
+- **Models from Hugging Face run as they are.** A folder of Safetensors runs on
+  mistral.rs, Transformers, vLLM, SGLang or LMDeploy, and an EXL3 model on
+  ExLlamaV3, with nothing to convert first.
 - **`cruciblecli` does what the app does.** Every page of Settings, Create with
   its recipes, Bench with its board and charts, files, git and a preview.
   `/shelf` lists what the experts made in a chat, to read there or to download.

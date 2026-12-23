@@ -607,8 +607,9 @@ std::optional<Installed> installed(std::string_view id) {
 Status status(const Runner& runner) {
     Status out;
     out.runner     = &runner;
-    out.needs      = runner.needs != nullptr ? runner.needs(machine_here()) : std::string();
-    out.download   = runner.download;
+    const std::string lacks = runner.needs != nullptr ? runner.needs(machine_here()) : std::string();
+    out.needs               = lacks;
+    out.download            = runner.download;
     const Heard last = last_heard(runner.id);
     out.latest     = last.version;
     out.checked_at = last.checked_at;
@@ -623,7 +624,7 @@ Status status(const Runner& runner) {
     }
     if (const std::optional<Installed> here = installed(runner.id)) {
         out.installed = here->version;
-        out.needs.clear();   // it is here: whatever was wrong with the newest one, this one runs
+        out.needs     = lacks;   // whatever was wrong with the newest one, this one is here
         const std::string gone_back_from = refused(runner.id);
         if (!last.version.empty() && last.problem.empty() && detail::newer(last.version, here->version)) {
             out.update  = last.version != gone_back_from;

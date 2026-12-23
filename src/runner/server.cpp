@@ -16,6 +16,7 @@
 #include "crucible/util/http.hpp"
 #include "crucible/util/log.hpp"
 #include "crucible/util/subprocess.hpp"
+#include "crucible/util/text.hpp"
 
 #if defined(_WIN32)
 #  define WIN32_LEAN_AND_MEAN
@@ -97,8 +98,8 @@ fs::path log_of(const Runner& runner) {
 /// caches go with it when it is deleted and no login of the user's is found in
 /// theirs, and nothing said to anybody.
 std::vector<std::string> surroundings(const Runner& runner, const fs::path& home) {
-    std::vector<std::string> env{"PYTHONUNBUFFERED=1",     "PYTHONNOUSERSITE=1", "HF_HUB_OFFLINE=1",
-                                 "TRANSFORMERS_OFFLINE=1", "DO_NOT_TRACK=1",     "HF_HUB_DISABLE_TELEMETRY=1"};
+    std::vector<std::string> env{"PYTHONUNBUFFERED=1", "PYTHONNOUSERSITE=1", "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1",
+                                 "DO_NOT_TRACK=1",     "HF_HUB_DISABLE_TELEMETRY=1", "NO_COLOR=1"};
     if (runner.source == Source::Trainer) {
         // A local folder, never a download: a name that looked like a
         // Huggingface repository would otherwise be fetched.
@@ -119,6 +120,35 @@ std::string lowered(std::string text) {
     std::transform(text.begin(), text.end(), text.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return text;
+}
+
+/// `line` as it would look on a screen: without what colors it, what a
+/// progress bar wrote over, and bytes that are no letters.
+std::string on_screen(const std::string& line) {
+    std::string out;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '\x1b') {
+            // "ESC [ 31 m", and the rare "ESC (B" and "ESC ] title BEL".
+            if (i + 1 < line.size() && line[i + 1] == '[') {
+                i += 2;
+                while (i < line.size() && (line[i] < '@' || line[i] > '~')) {
+                    ++i;
+                }
+            } else if (i + 1 < line.size() && line[i + 1] == ']') {
+                i = std::min(line.find('\a', i), line.size());
+            } else {
+                i += 2;
+            }
+        } else if (c == '\r') {
+            if (line.find_first_not_of("\r\n \t", i) != std::string::npos) {
+                out.clear();
+            }
+        } else if (static_cast<unsigned char>(c) >= 0x20 || c == '\t') {
+            out += c;
+        }
+    }
+    return crucible::detail::console_to_utf8(out);
 }
 
 /// Whether `done` comes true within half a second.
@@ -163,7 +193,8 @@ int free_port() {
 std::string telling_line(const std::deque<std::string>& lines) {
     std::string found;
     int         best = 0;
-    for (const std::string& line : lines) {
+    for (const std::string& printed : lines) {
+        const std::string line  = on_screen(printed);
         const std::string low   = lowered(line);
         const auto        holds = [&low](const char* what) { return low.find(what) != std::string::npos; };
         int               rank  = 0;
@@ -230,11 +261,12 @@ std::string unavailable(const Runner& runner) {
         case Source::Release:
         case Source::Packages: break;
     }
-    if (installed(runner.id)) {
-        return {};
-    }
     const std::string needs = runner.needs != nullptr ? runner.needs(machine_here()) : std::string();
-    return std::string(runner.name) + " is not installed" + (needs.empty() ? "" : ". " + needs);
+    if (!installed(runner.id)) {
+        return std::string(runner.name) + " is not installed" + (needs.empty() ? "" : ". " + needs);
+    }
+    // Here, and the card or the compiler it was installed for is not.
+    return needs.empty() ? needs : std::string(runner.name) + " does not run here now. " + needs;
 }
 
 const Runner* choose(Format format, std::string_view own, std::string_view standing) {

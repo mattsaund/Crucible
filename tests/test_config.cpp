@@ -603,6 +603,10 @@ TEST(saving_then_loading_round_trips_every_setting) {
     original.experts["biology"].model = "bio.gguf";
     // One expert deliberately differs from defaults, to prove overrides survive.
     original.experts["biology"].n_ctx = 999;
+    // What runs a format's models, and one expert on a runtime of its own.
+    original.runtimes["gguf"]           = "smallm";
+    original.runtimes["safetensors"]    = "vllm";
+    original.experts["biology"].runtime = "llama.cpp";
 
     CHECK(save_config(original, file));
 
@@ -628,6 +632,9 @@ TEST(saving_then_loading_round_trips_every_setting) {
     CHECK_EQ(reloaded.expert("physics").model,
              std::string("phys.gguf"));
     CHECK_EQ(reloaded.expert("biology").n_ctx, 999);
+    CHECK(reloaded.runtimes == original.runtimes);
+    CHECK_EQ(reloaded.expert("biology").runtime, std::string("llama.cpp"));
+    CHECK_EQ(reloaded.expert("physics").runtime, std::string());
     // An expert that overrode nothing must still inherit the new defaults.
     CHECK_EQ(reloaded.expert("physics").n_ctx, 16384);
     CHECK_EQ(reloaded.configured_experts().size(), std::size_t{2});

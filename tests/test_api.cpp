@@ -8,6 +8,7 @@
 // pinning down without a running engine is all of that contract except the
 // part that moves models: the reply always has the same shape, enums cross as
 // words, and a mistake comes back as a sentence rather than a crash.
+#include "runner_stand_in.hpp"
 #include "test_helpers.hpp"
 
 #include <ctime>
@@ -236,6 +237,97 @@ TEST(an_action_with_something_slow_in_it_leaves_that_for_another_thread) {
     for (const char* const method : {"llama.check", "mlx.check", "runners.check", "llama.remove", "shelf.archive"}) {
         CHECK(surface.prepare(json{{"id", 1}, {"method", method}}.dump()).background);
     }
+}
+
+TEST(which_runtime_runs_what_is_chosen_through_the_api) {
+    const TempDir        temp;
+    const ScopedDataHome scoped(temp.path() / "data");
+    const ScopedSetting  nobody("CRUCIBLE_RUNNERS_URL", "file://" + (temp.path() / "nobody").generic_string());
+    RosterHost           host;
+    host.config_.models_dir = (temp.path() / "models").string();
+    std::string error;
+    Expert      seat;
+    seat.id = "writing", seat.name = "Writing", seat.blurb = "stories, letters, essays";
+    CHECK(host.config_.roster.add(std::move(seat), error));
+    std::filesystem::create_directories(temp.path() / "models" / "folder");
+    std::ofstream(temp.path() / "models" / "a.gguf", std::ios::binary) << "GGUF";
+    std::ofstream(temp.path() / "models" / "folder" / "config.json") << "{}";
+    std::ofstream(temp.path() / "models" / "folder" / "model.safetensors", std::ios::binary)
+        << std::string("\x02\0\0\0\0\0\0\0{}", 10);
+    host.config_.experts["writing"].path = temp.path() / "models" / "a.gguf";
+
+    api::Surface surface(host);
+    const auto   call = [&surface](const char* method, json params) {
+        return ask(surface, json{{"id", 1}, {"method", method}, {"params", std::move(params)}}.dump());
+    };
+    const auto row = [&call](const char* id) {
+        const json listed = call("runners.list", {});
+        for (const json& one : listed["result"]["runners"]) {
+            if (one["id"] == id) {
+                return one;
+            }
+        }
+        return json{};
+    };
+    const auto refused = [&call](const char* method, json params) {
+        const json reply = call(method, std::move(params));
+        CHECK(reply["ok"] == false);
+        return reply.value("error", std::string());
+    };
+
+    // Before there is one: llama.cpp runs its own, and a folder nothing.
+    json here = call("models", {})["result"];
+    CHECK_EQ(here["models"].size(), std::size_t{2});
+    CHECK_EQ(here["runtimes"].size(), std::size_t{1});
+    CHECK(here["runtimes"][0] == json({{"id", "llama.cpp"}, {"name", "llama.cpp"}, {"formats", {"gguf"}}}));
+    CHECK(!here["cannot"].contains("gguf"));
+    CHECK(here["cannot"]["safetensors"].get<std::string>().find("Settings, Runtimes") != std::string::npos);
+    CHECK(row("llama.cpp")["runs"] == json({"gguf"}));
+    CHECK(row("llama.cpp")["built_in"] == true);
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string());
+    CHECK_EQ(refused("runners.use", {{"format", "gguf"}, {"id", "smallm"}}), std::string("SmaLLM is not installed"));
+    CHECK(refused("runners.remove", {{"id", "smallm"}}).find("smallm") != std::string::npos);
+
+    // With one, a format runs on it, and an expert may still have its own.
+    bring_stand_in("0.8.3");
+    here = call("models", {})["result"];
+    CHECK_EQ(here["runtimes"].size(), std::size_t{2});
+    CHECK(here["runtimes"][1]["id"] == "smallm");
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string("0.8.3"));
+    CHECK(call("runners.use", {{"format", "gguf"}, {"id", "smallm"}})["ok"] == true);
+    CHECK_EQ(host.config_.runtimes["gguf"], std::string("smallm"));
+    CHECK(row("smallm")["runs"] == json({"gguf"}));
+    CHECK(row("llama.cpp")["runs"] == json::array());
+    CHECK(call("expert.runtime", {{"id", "writing"}, {"runtime", "llama.cpp"}})["ok"] == true);
+    CHECK_EQ(host.config_.experts["writing"].runtime, std::string("llama.cpp"));
+    CHECK(call("expert.runtime", {{"id", "writing"}, {"runtime", ""}})["ok"] == true);
+    CHECK_EQ(host.config_.experts["writing"].runtime, std::string());
+    CHECK(call("runners.use", {{"format", "gguf"}, {"id", ""}})["ok"] == true);
+    CHECK(host.config_.runtimes.empty());
+    CHECK(row("llama.cpp")["runs"] == json({"gguf"}));
+
+    // What makes no sense is refused in words.
+    CHECK_EQ(refused("runners.use", {{"format", "png"}, {"id", "smallm"}}), std::string("no such format: \"png\""));
+    CHECK_EQ(refused("runners.use", {{"format", "safetensors"}, {"id", "smallm"}}),
+             std::string("\"smallm\" does not run Safetensors models"));
+    CHECK_EQ(refused("expert.runtime", {{"id", "nobody"}, {"runtime", "smallm"}}),
+             std::string("there is no expert called \"nobody\""));
+    CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "vllm"}}),
+             std::string("vLLM does not run GGUF models"));
+    CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "nothing"}}),
+             std::string("there is no runtime called \"nothing\""));
+    host.config_.experts["writing"].path = temp.path() / "models" / "folder";
+    CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "smallm"}}),
+             std::string("SmaLLM does not run Safetensors models"));
+
+    // Asked what is newest with nobody there to say, what is here stays, and
+    // the row says why there is no answer.
+    const json checked = call("runners.check", {{"ids", {"smallm"}}});
+    CHECK(checked["ok"] == true);
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string("0.8.3"));
+    CHECK(!row("smallm")["error"].get<std::string>().empty());
+    CHECK(call("runners.remove", {{"id", "smallm"}})["ok"] == true);
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string());
 }
 
 TEST(an_unknown_method_names_itself_in_the_refusal) {

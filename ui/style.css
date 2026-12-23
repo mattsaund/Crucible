@@ -1399,10 +1399,17 @@ button.bench-name:hover { color: var(--flame); }
 .bench-compare.bench-one { align-items: flex-start; margin-top: .6rem; }
 .bench-one .bench-table.detail { flex: 0 1 auto; min-width: 0; }
 
-/* Settings, Runtimes: which llama.cpp. */
+/* Settings, Runtimes: which llama.cpp, and the others. */
 .llama-row .order-name { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
 .llama-row .status { margin-left: .2rem; }
 .llama-foot { align-items: center; gap: .8rem; margin-bottom: 1rem; flex-wrap: wrap; }
 .llama-foot .field { margin: 0; }
 .llama-step { display: inline-flex; align-items: center; gap: .4rem; }
 .llama-step .ring { width: 1.4rem; height: 1.4rem; }
+.runner-missing { margin-top: .5rem; }
+.runner-about { flex: 0 0 100%; }
+.field.runner-default { display: flex; align-items: center; gap: .8rem; max-width: 26rem; margin-bottom: .6rem; }
+.field.runner-default label { flex: 0 0 7rem; margin: 0; }
+.expert-runtime { margin-top: .5rem; }
+.expert-runtime label { color: var(--faint); }
+.expert-runtime select { flex: 1; min-width: 0; max-width: 20rem; }

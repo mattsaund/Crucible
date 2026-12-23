@@ -20,15 +20,15 @@ struct ModelFile {
     std::string           name;
     std::filesystem::path path;   ///< absolute path on disk
     std::uintmax_t        bytes = 0;
-    std::string           format = "gguf";   ///< "gguf" or "mlx"
+    std::string           format = "gguf";   ///< as runner::format_id says it: "gguf", "mlx", "safetensors", "exl3"
 
     /// "4.1 GB", for the picker.
     std::string size_label() const;
 };
 
 /// Every model in `dir`, sorted by name: each *.gguf, and each folder that is
-/// an MLX model (see mlx_model.hpp) -- in `dir` itself and up to two folders
-/// down, which is where LM Studio and the Huggingface cache put them. Hidden
+/// a model of a format some runtime reads (see runner/format.hpp) -- in `dir`
+/// itself and up to two folders down, which is where LM Studio and the Huggingface cache put them. Hidden
 /// folders are not looked in. A missing or unreadable directory yields an
 /// empty list rather than an error: an empty models folder is a normal
 /// first-run state, not a failure.

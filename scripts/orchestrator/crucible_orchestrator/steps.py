@@ -142,10 +142,12 @@ def is_joint(word):
 def project_path(path, root=""):
     """A file named the way the project's listing names it, relative to the root."""
     path = path.strip()
-    base = root.rstrip("/")
-    if base and path.startswith(base + "/"):
+    # Windows writes a folder with either slash, and in any case.
+    slashes = "/\\" if os.sep == "\\" else "/"
+    base = root.rstrip(slashes)
+    if base and os.path.normcase(path).startswith(os.path.normcase(base) + os.sep):
         path = path[len(base) + 1:]
-    while path.startswith("./"):
+    while path[:1] == "." and path[1:2] and path[1] in slashes:
         path = path[2:]
     return path
 

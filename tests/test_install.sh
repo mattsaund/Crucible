@@ -1689,9 +1689,9 @@ check     "every installer's run packs one and loads it" \
           test "$(grep -c 'bash packaging/runtime/core.sh build dist-runtime' "$ROOT/.github/workflows/build.yml")" = 3
 # What is in a download and is not Crucible's says whose it is.
 check     "a runtime and the terminal's download say whose libgomp is" \
-          test "$(grep -l '^ *\(if ! \)\?carry_libgomp ' "$ROOT/packaging/runtime/core.sh" "$ROOT/packaging/cli/package.sh" | wc -l)" = 2
+          test "$(grep -lE '^ *(if ! )?carry_libgomp ' "$ROOT/packaging/runtime/core.sh" "$ROOT/packaging/cli/package.sh" | wc -l)" -eq 2
 check     "and the terminal's carries its crates' notices on every system" \
-          test "$(grep -l 'cli[/\\]NOTICES.txt' "$ROOT/packaging/cli/package.sh" "$ROOT/.github/workflows/build.yml" | wc -l)" = 2
+          test "$(grep -l 'cli[/\\]NOTICES.txt' "$ROOT/packaging/cli/package.sh" "$ROOT/.github/workflows/build.yml" | wc -l)" -eq 2
 check     "the update check passes over a runtime's release" \
           grep -q "name\[0\] != 'v'" "$ROOT/src/app/update.cpp"
 

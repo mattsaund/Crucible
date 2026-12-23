@@ -199,8 +199,9 @@ Names pick_ollama(const Machine& machine, const Names& names) {
 }
 
 /// "mistralrs-cuda132-sm120-x86_64-unknown-linux-gnu.tar.gz": built for one
-/// CUDA and one generation of cards. A build runs on its own generation and
-/// the ones after it, so the machine's oldest card says which.
+/// CUDA and one generation of cards. A build runs on its own generation and,
+/// compiled there on first use, on the ones after it, so the machine's oldest
+/// card says which. The ones for data centers (90, 100) run on nothing else.
 Names pick_mistralrs(const Machine& machine, const Names& names) {
     if (machine.macos()) {
         return machine.arm64() ? first_of(names, {"mistralrs-metal-aarch64-apple-darwin.tar.gz"}) : Names{};
@@ -216,10 +217,11 @@ Names pick_mistralrs(const Machine& machine, const Names& names) {
             if (!ends(name, tail) || std::sscanf(name.c_str(), "mistralrs-cuda%d-sm%d-", &cuda, &card) != 2) {
                 continue;
             }
-            if (cuda > machine.cuda || card > machine.least_capability()) {
+            const int least = machine.least_capability();
+            if (cuda > machine.cuda || card > least || (card != least && (card == 90 || card == 100))) {
                 continue;
             }
-            if (cuda > best_cuda || (cuda == best_cuda && card > best_card)) {
+            if (card > best_card || (card == best_card && cuda > best_cuda)) {
                 best      = name;
                 best_cuda = cuda;
                 best_card = card;
@@ -260,6 +262,37 @@ bool settle_koboldcpp(const fs::path& folder, const std::function<bool()>& cance
         return false;
     }
     fs::remove(packed, ec);
+    return true;
+}
+
+/// llama.cpp's CUDA build comes in two archives, and the second, NVIDIA's own
+/// libraries, unpacks into a folder of its own on Linux, where nothing looks
+/// for them: they belong beside the program.
+bool settle_llama_server(const fs::path& folder, const std::function<bool()>&, std::string& error) {
+    std::error_code       ec;
+    fs::path              program;
+    std::vector<fs::path> apart;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code   none;
+        const std::string name = it->path().filename().string();
+        if (it->is_directory(none) && starts(name, "cudart-")) {
+            apart.push_back(it->path());
+        } else if (it->is_directory(none) && starts(name, "llama-")) {
+            program = it->path();
+        }
+    }
+    for (const fs::path& from : apart) {
+        for (fs::directory_iterator it(from, ec), end; !program.empty() && !ec && it != end; it.increment(ec)) {
+            fs::rename(it->path(), program / it->path().filename(), ec);
+        }
+        if (!ec && !program.empty()) {
+            fs::remove(from, ec);
+        }
+    }
+    if (ec) {
+        error = "NVIDIA's libraries could not be put beside the program: " + ec.message();
+        return false;
+    }
     return true;
 }
 
@@ -348,10 +381,9 @@ bool command_koboldcpp(const Launch& launch, Command& out, std::string&) {
     if (launch.cards.empty()) {
         out.argv.push_back("--usecpu");
     } else if (on_nvidia(launch)) {
-        out.argv.push_back("--usecuda");
-        if (launch.cards.size() == 1) {
-            out.argv.push_back("0");
-        }
+        // All it is shown. Told a number it shows itself that card of the
+        // machine's, whichever it had been given.
+        out.argv.insert(out.argv.end(), {"--usecuda", "all"});
     } else {
         out.argv.push_back("--usevulkan");
     }
@@ -489,6 +521,16 @@ bool command_sglang(const Launch& launch, Command& out, std::string&) {
     return true;
 }
 
+bool command_lmdeploy(const Launch& launch, Command& out, std::string&) {
+    out.argv = {launch.program.string(), "-m", "lmdeploy", "serve", "api_server", launch.model.string(),
+                "--model-name", out.model, "--server-name", "127.0.0.1", "--server-port", std::to_string(launch.port),
+                "--backend", "pytorch", "--session-len", std::to_string(launch.context), "--max-batch-size", "1",
+                "--cache-max-entry-count", figure(detail::share_of_rest(launch))};
+    in_environment(launch, out);
+    show_cards(launch, out);
+    return true;
+}
+
 bool command_transformers(const Launch& launch, Command& out, std::string&) {
     const fs::path script = launch.program.parent_path()
 #if defined(_WIN32)
@@ -535,6 +577,7 @@ bool command_exllamav3(const Launch& launch, Command& out, std::string& error) {
 
 Packages packages_vllm(const Machine&) { return {"vllm", {}, "3.12", {}, false, {}}; }
 Packages packages_sglang(const Machine&) { return {"sglang", {}, "3.12", {}, false, {}}; }
+Packages packages_lmdeploy(const Machine&) { return {"lmdeploy", {}, "3.12", {}, false, {}}; }
 
 Packages packages_transformers(const Machine&) {
     return {"transformers", "serving", "3.12", {"torch", "accelerate"}, true, {}};
@@ -581,11 +624,12 @@ std::vector<Runner> make_catalog() {
     }
     {
         Runner& r = add();
-        r.id = "llama-server", r.name = "llama-server", r.about = "llama.cpp's own, for AMD and Intel cards too";
+        r.id = "llama-server", r.name = "llama-server", r.about = "llama.cpp's own server, always the newest";
         r.page  = "https://github.com/ggml-org/llama.cpp/tree/master/tools/server", r.terms = "MIT";
         r.reads = {Format::Gguf}, r.needs = runs_anywhere;
         r.repository = "ggml-org/llama.cpp", r.points_to = "nightly-tag.txt";
         r.pick = pick_llama_server, r.program = "llama-server", r.command = command_llama_server;
+        r.settle = settle_llama_server;
         r.divides = true;
     }
     {
@@ -598,6 +642,7 @@ std::vector<Runner> make_catalog() {
         };
         r.repository = "LostRuins/koboldcpp", r.pick = pick_koboldcpp, r.program = "koboldcpp-launcher";
         r.settle = settle_koboldcpp, r.command = command_koboldcpp, r.wants_limit = true, r.divides = true;
+        r.slow_first = true;
     }
     {
         Runner& r = add();
@@ -605,15 +650,15 @@ std::vector<Runner> make_catalog() {
         r.page  = "https://github.com/mozilla-ai/llamafile";
         r.reads = {Format::Gguf}, r.needs = needs_llamafile;
         r.repository = "mozilla-ai/llamafile", r.pick = pick_llamafile, r.program = "llamafile";
-        r.command = command_llamafile, r.divides = true;
+        r.command = command_llamafile, r.divides = true, r.slow_first = true;
     }
     {
         Runner& r = add();
-        r.id = "ollama", r.name = "Ollama", r.about = "With a store of its own", r.terms = "MIT";
+        r.id = "ollama", r.name = "Ollama", r.about = "llama.cpp the way Ollama runs it", r.terms = "MIT";
         r.page  = "https://github.com/ollama/ollama";
         r.reads = {Format::Gguf}, r.needs = runs_anywhere;
         r.repository = "ollama/ollama", r.pick = pick_ollama, r.program = "ollama";
-        r.command = command_ollama, r.off_is_none = true, r.divides = true;
+        r.command = command_ollama, r.off_is_none = true, r.divides = true, r.slow_first = true;
     }
     {
         Runner& r = add();
@@ -621,7 +666,7 @@ std::vector<Runner> make_catalog() {
         r.page  = "https://github.com/EricLBuehler/mistral.rs";
         r.reads = {Format::Gguf, Format::Safetensors}, r.needs = runs_anywhere;
         r.repository = "EricLBuehler/mistral.rs", r.pick = pick_mistralrs, r.program = "mistralrs";
-        r.command = command_mistralrs, r.divides = true;
+        r.command = command_mistralrs, r.divides = true, r.slow_first = true;
     }
     {
         Runner& r = add();
@@ -633,17 +678,27 @@ std::vector<Runner> make_catalog() {
     }
     {
         Runner& r = add();
-        r.id = "vllm", r.name = "vLLM", r.about = "Fast, slow to start", r.terms = "Apache-2.0";
+        r.id = "vllm", r.name = "vLLM", r.about = "What most servers run, fast once it is up", r.terms = "Apache-2.0";
         r.page  = "https://github.com/vllm-project/vllm";
         r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda;
         r.packages = packages_vllm, r.command = command_vllm, r.card_only = true, r.download = 4'160'000'000ULL;
+        r.slow_first = true;
     }
     {
         Runner& r = add();
-        r.id = "sglang", r.name = "SGLang", r.about = "Fast, slow to start", r.terms = "Apache-2.0";
+        r.id = "sglang", r.name = "SGLang", r.about = "Like vLLM, fast once it is up", r.terms = "Apache-2.0";
         r.page  = "https://github.com/sgl-project/sglang";
         r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = needs_sglang;
         r.packages = packages_sglang, r.command = command_sglang, r.card_only = true, r.download = 4'120'000'000ULL;
+        r.slow_first = true;
+    }
+    {
+        Runner& r = add();
+        r.id = "lmdeploy", r.name = "LMDeploy", r.about = "Like vLLM, up sooner", r.terms = "Apache-2.0";
+        r.page  = "https://github.com/InternLM/lmdeploy";
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = linux_with_cuda;
+        r.packages = packages_lmdeploy, r.command = command_lmdeploy, r.card_only = true;
+        r.download = 4'270'000'000ULL;
     }
     {
         Runner& r = add();
@@ -729,6 +784,19 @@ double share_of_card(const Launch& launch) {
     const double total   = static_cast<double>(card.total);
     const double free    = card.free > 0 ? static_cast<double>(card.free) / total - 0.03 : kMost;
     return std::clamp(wanted / total, kLeast, std::clamp(free, kLeast, kMost));
+}
+
+double share_of_rest(const Launch& launch) {
+    if (launch.cards.empty() || launch.cards.front().total == 0) {
+        return 0.8;
+    }
+    const Card&  card    = launch.cards.front();
+    const double room    = static_cast<double>(card.free > 0 ? card.free : card.total);
+    const double rest    = room - static_cast<double>(model_bytes(launch.model)) - 1.0e9;
+    const double context = static_cast<double>(context_bytes_per_token(launch.model)) * launch.context;
+    // A tenth over it, and half a gigabyte: it is dealt out in blocks.
+    const double wanted = context * 1.1 + 5.0e8;
+    return rest <= 0 ? 0.8 : std::clamp(wanted / rest, 0.03, 0.8);
 }
 
 std::string smallm_devices(const std::string& printed, const std::vector<Card>& cards) {
