@@ -340,11 +340,24 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
-    params.model       = named;
-    params.path        = named;
-    params.n_ctx       = 4096;
-    params.temperature = 0.0F;
-    params.max_tokens  = 64;
+    params.model      = named;
+    params.path       = named;
+    params.n_ctx      = 4096;
+    params.max_tokens = 64;
+    // Read a token at a time, so that a prompt read on from its end and one
+    // read from cold go through the same arithmetic. A processor works one
+    // token alone out a little differently from the same token among five
+    // hundred. That moved SmolLM2-135M's next word by a third of a nat and
+    // parted two replies at a near-tie, with the cache as it should be.
+    params.n_batch = 1;
+    // And the words are drawn, from one seed, rather than the likeliest each
+    // time. Every probability counts then, where a cache one token out could
+    // leave the likeliest word what it was.
+    params.temperature = 1.0F;
+    params.top_k       = 0;
+    params.top_p       = 1.0F;
+    params.min_p       = 0.0F;
+    params.seed        = 7;
     std::string  error;
     LoadedModel* model = host.acquire_expert("cut", params, {}, {}, error);
     CHECK(model != nullptr);
@@ -353,7 +366,7 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
         return;
     }
     std::string question = "Here is a list of fruit:";
-    for (int i = 0; i < 60; ++i) {
+    for (int i = 0; i < 20; ++i) {
         question += " apple, pear, plum, fig,";
     }
     question += " Which fruit comes first? Explain at length.";
@@ -366,7 +379,7 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
     cut.cancel  = [&words] { return words >= 4; };
     const ChatResult first = model->chat(ChatRequest{messages, params, ""}, cut);
     CHECK(first.stats.canceled);
-    CHECK(first.stats.prompt_tokens > 300);
+    CHECK(first.stats.prompt_tokens > 150);
 
     // Asked again, the prompt is read from where the cut left it: all of
     // it, or on a model with a recurrent state, from the checkpoint near its
@@ -378,7 +391,7 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
     CHECK(!second.stats.canceled);
     CHECK(second.stats.prompt_reused + 40 >= second.stats.prompt_tokens);
     // And what it says then, and the time after, is what it says read from
-    // cold.
+    // cold, word for word: the cache holds every token where it goes.
     ChatSink         cold;
     std::string      fresh;
     std::string      kept;
