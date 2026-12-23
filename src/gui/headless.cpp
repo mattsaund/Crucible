@@ -57,6 +57,7 @@
 #include "crucible/tools/terminal.hpp"
 #include "crucible/api/surface.hpp"
 #include "crucible/app/starter.hpp"
+#include "crucible/util/log.hpp"
 #include "crucible/util/resources.hpp"
 
 namespace crucible::gui {
@@ -372,7 +373,18 @@ int App::run() {
                 workers_.post([surface, writer, call = std::move(call)] { writer->reply(surface->run(call)); });
                 continue;
             }
-            writer->reply(surface->run(call));
+            {
+                // As in the window: what is slow about an action is done on a
+                // worker, and answered from there, so that the requests after
+                // it and the state are not held up behind it.
+                const log::Watch      watch(call.name);
+                api::Surface::Started started = surface->start(call);
+                if (started.rest) {
+                    workers_.post([writer, rest = std::move(started.rest)] { writer->reply(rest()); });
+                } else {
+                    writer->reply(std::move(started.text));
+                }
+            }
             // Something only the session knows may have changed with it.
             const std::lock_guard<std::mutex> lock(bus->mutex);
             bus->dirty = true;
@@ -404,6 +416,12 @@ int App::run() {
     }
 
     running.store(nullptr);
+    // A prompt still running is kept as far as it got, as the window keeps it.
+    try {
+        persist_at_close();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "saving failed: %s\n", e.what());
+    }
     engine_->stop();
     // No shell outlives the program it was opened in.
     tools::terminal::close_all();

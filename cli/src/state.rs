@@ -87,6 +87,8 @@ pub struct Turn {
     pub reply: String,
     pub streaming: bool,
     pub canceled: bool,
+    /// Cut off by Crucible closing, and kept as far as it had got.
+    pub interrupted: bool,
     pub failed: bool,
     pub tps: f64,
     pub prompt_tokens: f64,
@@ -151,6 +153,7 @@ impl Turn {
         self.rev = v.get("rev").and_then(Value::as_u64).unwrap_or(0);
         self.streaming = b(v, "streaming");
         self.canceled = b(v, "canceled");
+        self.interrupted = b(v, "interrupted");
         self.failed = b(v, "failed");
         self.tps = n(v, "tokens_per_second");
         self.prompt_tokens = n(v, "prompt_tokens");

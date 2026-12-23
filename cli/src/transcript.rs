@@ -349,7 +349,9 @@ fn meta_row(turn: &Turn) -> Option<Line<'static>> {
     if turn.output_tokens > 0.0 {
         bits.push(format!("{} out", compact(turn.output_tokens)));
     }
-    if turn.canceled {
+    if turn.interrupted {
+        bits.push("interrupted".to_string());
+    } else if turn.canceled {
         bits.push("stopped".to_string());
     }
     (!bits.is_empty()).then(|| Line::from(Span::styled(format!("  {}", bits.join("   ")), theme::faint())))
@@ -882,6 +884,19 @@ mod tests {
         assert_eq!(with("pinned", 0.0, false), "◆ Programming");
         assert_eq!(with("keywords", 1234.0, false), "◆ Programming  keywords  swapped in 1.2s");
         assert_eq!(with("keywords", 1234.0, true), "◆ Programming  keywords");
+    }
+
+    #[test]
+    fn a_turn_says_how_it_was_cut_short() {
+        let last = |end: Value| {
+            let mut turn = json!({"rev": 1, "prompt": "p", "reply": "r", "output_tokens": 12, "route": {"expert": "a"}});
+            turn.as_object_mut().unwrap().extend(end.as_object().unwrap().clone());
+            drawn(turn, &LOOK).into_iter().rfind(|l| !l.trim().is_empty()).unwrap().trim().to_string()
+        };
+        assert_eq!(last(json!({})), "12 out");
+        assert_eq!(last(json!({"canceled": true})), "12 out   stopped");
+        // By Crucible closing, which is a stop as well: the one word for it.
+        assert_eq!(last(json!({"canceled": true, "interrupted": true})), "12 out   interrupted");
     }
 
     #[test]
