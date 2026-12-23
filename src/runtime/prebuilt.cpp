@@ -90,9 +90,9 @@ std::string releases_url() {
     if (const char* other = std::getenv("CRUCIBLE_RELEASES_URL"); other != nullptr && *other != '\0') {
         return other;
     }
-    // One page is plenty: an asset older than thirty releases is one for a
-    // llama.cpp this binary was not built against, which is not downloadable
-    // by name anyway.
+    // The newest thirty: enough to find a newer llama.cpp in, and what goes
+    // with it. What this Crucible came with is on its own release, wherever
+    // that is in the list by now: see try_install.
     return std::string("https://api.github.com/repos/") + kRepository
          + "/releases?per_page=30";
 }
@@ -126,6 +126,26 @@ std::string find_asset(std::string_view releases_json, std::string_view name, st
     return {};
 }
 
+namespace {
+
+/// What GitHub's API answers at `url`.
+bool ask_github(const std::string& url, std::string& body, std::string& error) {
+    util::http::Request request;
+    request.url             = url;
+    request.headers         = {{"Accept", "application/vnd.github+json"}};
+    request.timeout_seconds = 15;
+
+    util::http::Response response = util::http::send(request);
+    if (!response.ok()) {
+        error = "the release list could not be read (" + response.reason() + ")";
+        return false;
+    }
+    body = std::move(response.body);
+    return true;
+}
+
+}  // namespace
+
 bool fetch_releases(std::string& body, std::string& error) {
     // A list on disk, for trying runtimes before they are published.
     if (const std::string url = releases_url(); url.rfind("file://", 0) == 0) {
@@ -137,18 +157,7 @@ bool fetch_releases(std::string& body, std::string& error) {
         body.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         return true;
     }
-    util::http::Request request;
-    request.url             = releases_url();
-    request.headers         = {{"Accept", "application/vnd.github+json"}};
-    request.timeout_seconds = 15;
-
-    util::http::Response response = util::http::send(request);
-    if (!response.ok()) {
-        error = "the release list could not be read (" + response.reason() + ")";
-        return false;
-    }
-    body = std::move(response.body);
-    return true;
+    return ask_github(releases_url(), body, error);
 }
 
 bool install(BackendKind kind, const std::string& url, const std::filesystem::path& into,
@@ -317,8 +326,16 @@ bool try_install(BackendKind kind, const std::filesystem::path& into,
     if (!fetch_releases(body, error)) {
         return false;
     }
-    std::uint64_t     bytes = 0;
-    const std::string url   = find_asset(body, name, &bytes);
+    std::uint64_t bytes = 0;
+    std::string   url   = find_asset(body, name, &bytes);
+    if (url.empty() && std::getenv("CRUCIBLE_RELEASES_URL") == nullptr) {
+        // Thirty releases later, this one's own still has it.
+        const std::string own = std::string("https://api.github.com/repos/") + kRepository + "/releases/tags/v"
+                              + CRUCIBLE_VERSION;
+        if (ask_github(own, body, error)) {
+            url = find_asset("[" + body + "]", name, &bytes);
+        }
+    }
     if (url.empty()) {
         return false;   // this backend is not published, or not for this tag
     }

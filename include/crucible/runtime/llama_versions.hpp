@@ -14,8 +14,10 @@
 //   runtime-<backend>-<platform>-<llama tag>.tar.gz
 //       its backends, kept in runtimes/backends/<llama tag>/
 //
-// runtimes/active names the one chosen; the next start loads it. As in LM
-// Studio: one at a time, updated and changed without updating the program.
+// runtimes/active names the one chosen; the next start loads it, and goes back
+// to the one before it if that ends in the middle of something (trial.hpp). As
+// in LM Studio: one at a time, updated and changed without updating the
+// program.
 #pragma once
 
 #include <cstdint>
@@ -42,6 +44,10 @@ struct Version {
     /// published for it, which running on it would go without. Only for one
     /// installed and not running.
     std::vector<std::string> lacking;
+
+    /// What it stopped Crucible in the middle of, "loading model.gguf": it was
+    /// gone back from, and is chosen again only by hand. Empty for the rest.
+    std::string stopped;
 };
 
 /// The llama.cpp this runtime was built with.
@@ -74,11 +80,17 @@ bool install(std::string_view tag, std::string_view releases_json, std::string& 
              const std::function<void(std::string)>& say = {});
 
 /// The next start loads `tag`'s runtime; empty goes back to the one the
-/// installer brought.
+/// installer brought. One that stopped Crucible before gets another chance.
 bool choose(std::string_view tag, std::string& error);
 
 /// Delete `tag`'s runtime and backends. Not the running one, nor the chosen.
 bool remove(std::string_view tag, std::string& error);
+
+/// Delete what no start will use: versions the daily update brought, but for
+/// the running one and the one it would go back to, and what Crucibles before
+/// this one left and have not used for a month. Never one fetched by hand, nor
+/// a backend compiled here. What it freed, in bytes.
+std::uint64_t tidy();
 
 // --- in the background, one at a time ------------------------------------
 
@@ -105,7 +117,9 @@ Fetching fetching();
 bool start_fetch(std::string tag, bool automatic = false);
 
 /// The newest published version newer than both the running and the chosen
-/// one, or empty: what an update would fetch.
+/// one, or empty: what an update would fetch. One that stopped Crucible is not
+/// it, and neither is one published without a backend in use here: that waits
+/// until it has it.
 std::string newer_than_here();
 
 }  // namespace crucible::llama_versions

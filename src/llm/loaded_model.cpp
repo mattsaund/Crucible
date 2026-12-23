@@ -23,6 +23,7 @@
 #include <mtmd.h>
 #endif
 
+#include "crucible/llm/decode.hpp"
 #include "crucible/llm/sampling.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/platform.hpp"
@@ -514,16 +515,14 @@ void LoadedModel::keep_what_was_read() {
 
 bool LoadedModel::read(const std::vector<llama_token>& tokens, std::size_t from, std::size_t to,
                        const CancelCallback& cancel) {
-    const int batch_size = std::max(1, static_cast<int>(llama_n_batch(ctx_)));
-    for (std::size_t offset = from; offset < to; offset += static_cast<std::size_t>(batch_size)) {
+    const std::size_t batch_size = std::max<std::size_t>(1, llama_n_batch(ctx_));
+    Batch             batch(ctx_);
+    for (std::size_t offset = from; offset < to; offset += batch_size) {
         if (cancel && cancel()) {
             return false;
         }
-        const int count = static_cast<int>(
-            std::min<std::size_t>(static_cast<std::size_t>(batch_size), to - offset));
-        // llama_batch_get_one only reads through the pointer it is given.
-        llama_batch batch = llama_batch_get_one(const_cast<llama_token*>(tokens.data()) + offset, count);
-        if (llama_decode(ctx_, batch) != 0) {
+        batch.follow(tokens.data() + offset, std::min(batch_size, to - offset));
+        if (batch.read() != 0) {
             return false;
         }
     }
@@ -654,6 +653,7 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
         // the prompt was kept. The prompt's own sequence is never touched, so
         // nothing has to be put back after.
         const int batch_size = std::max(1, static_cast<int>(llama_n_batch(ctx_)));
+        Batch       batch(ctx_);
         std::size_t next = 0;
         while (next < longer.size()) {
             if (cancel && cancel()) {
@@ -670,25 +670,16 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
                 return false;   // a label longer than a batch
             }
 
-            llama_batch batch = llama_batch_init(count, 0, 1);
-            struct BatchGuard {
-                llama_batch& batch;
-                ~BatchGuard() { llama_batch_free(batch); }
-            } batch_guard{batch};
+            batch.clear();
             for (std::size_t g = 0; g < group.size(); ++g) {
                 const auto branch = static_cast<llama_seq_id>(g + 1);
                 llama_memory_seq_cp(memory, 0, branch, -1, -1);
                 const std::vector<llama_token>& label = labels[group[g]];
                 for (std::size_t t = 0; t + 1 < label.size(); ++t) {
-                    const int at        = batch.n_tokens++;
-                    batch.token[at]     = label[t];
-                    batch.pos[at]       = end + static_cast<llama_pos>(t);
-                    batch.n_seq_id[at]  = 1;
-                    batch.seq_id[at][0] = branch;
-                    batch.logits[at]    = 1;
+                    batch.add(label[t], static_cast<std::size_t>(end) + t, branch, true);
                 }
             }
-            bool read = llama_decode(ctx_, batch) == 0;
+            bool read = batch.read() == 0;
             int  at   = 0;
             for (std::size_t g = 0; g < group.size(); ++g) {
                 const std::vector<llama_token>& label = labels[group[g]];
@@ -722,14 +713,15 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
     if (partial && !longer.empty() && at_prompt.empty()) {
         return false;
     }
+    Batch batch(ctx_);
     for (const std::size_t i : longer) {
         if (cancel && cancel()) {
             return false;
         }
-        std::vector<llama_token> label = labels[i];
+        const std::vector<llama_token>& label = labels[i];
         for (std::size_t t = 0; t + 1 < label.size(); ++t) {
-            llama_batch batch = llama_batch_get_one(&label[t], 1);
-            const float* logits = llama_decode(ctx_, batch) == 0 ? llama_get_logits_ith(ctx_, -1) : nullptr;
+            batch.follow(&label[t], 1);
+            const float* logits = batch.read() == 0 ? llama_get_logits_ith(ctx_, -1) : nullptr;
             if (logits == nullptr) {
                 return false;
             }
@@ -846,9 +838,10 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
         }
     }
     std::size_t next_mark = 0;
+    Batch batch(ctx_);
     for (std::size_t offset = reused; offset < tokens.size();) {
         if (cancel && cancel()) {
-            // Between two decodes, nothing is half read: the cache holds what
+            // Between two passes, nothing is half read: the cache holds what
             // cached_ says, and the next round reads on from its end. A
             // recurrent state put back to its checkpoint here threw away all
             // that had been read since.
@@ -859,8 +852,8 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
         const std::size_t until = next_mark < marks.size() ? marks[next_mark] : tokens.size();
         const int count = static_cast<int>(
             std::min<std::size_t>(static_cast<std::size_t>(batch_size), until - offset));
-        llama_batch batch = llama_batch_get_one(tokens.data() + offset, count);
-        if (llama_decode(ctx_, batch) != 0) {
+        batch.follow(tokens.data() + offset, static_cast<std::size_t>(count));
+        if (batch.read() != 0) {
             stats.canceled  = cancel && cancel();   // aborted from inside, by Stop
             stats.prompt_ms = ms_since(prompt_start);
             keep_what_was_read();
@@ -897,6 +890,7 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
     const auto output_start = Clock::now();
     const int limit = params.max_tokens > 0 ? params.max_tokens : context_size;
     ReplyText text(end);
+    Batch     batch(ctx_);
 
     for (int produced = 0; produced < limit; ++produced) {
         if (cancel && cancel()) {
@@ -925,14 +919,13 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
             stats.hit_limit = true;
         }
 
-        llama_token next = token;
-        llama_batch batch = llama_batch_get_one(&next, 1);
-        if (llama_decode(ctx_, batch) != 0) {
+        batch.follow(&token, 1);
+        if (batch.read() != 0) {
             stats.canceled = cancel && cancel();
             keep_what_was_read();
             break;
         }
-        cached_.push_back(next);
+        cached_.push_back(token);
     }
 
     // Whatever was held back, even an incomplete character: the model is

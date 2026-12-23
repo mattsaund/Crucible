@@ -14,7 +14,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "crucible/config/paths.hpp"
 #include "crucible/lab/pyenv.hpp"
+#include "crucible/util/file_lock.hpp"
 #include "crucible/util/subprocess.hpp"
 
 namespace crucible::lab::mlx {
@@ -211,6 +213,16 @@ bool start_update(std::string mlx_lm) {
         background().error    = {};
     }
     std::thread([mlx_lm = std::move(mlx_lm)] {
+        // The window and cruciblecli share the environment, and pip in both at
+        // once would leave it half of each.
+        const util::FileLock only(paths::runtimes_dir() / "mlx.lock");
+        if (!only) {
+            const std::lock_guard<std::mutex> lock(background().mutex);
+            background().updating = false;
+            background().said     = {};
+            background().error    = "another Crucible is updating MLX";
+            return;
+        }
         std::vector<std::string> argv = {pyenv::python().string(), "-m", "pip", "install", "--upgrade",
                                          "--disable-pip-version-check", "--progress-bar", "off"};
         if (mlx_lm.empty()) {

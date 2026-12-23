@@ -55,11 +55,13 @@
 #endif
 
 #include "crucible/config/gpu_policy.hpp"
+#include "crucible/llm/model_catalog.hpp"
 #include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/sampling.hpp"
 #include "crucible/llm/weights.hpp"
 #include "crucible/runtime/devices.hpp"
 #include "crucible/runtime/registry.hpp"
+#include "crucible/runtime/trial.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/log.hpp"
 #include "crucible/util/platform.hpp"
@@ -400,48 +402,18 @@ std::string vram_shortfall(const std::string& path, const ModelParams& params,
     return vram_shortfall(gpu_devices(), path, params, held, holder);
 }
 
-/// The projector beside a model file, when it has one: a GGUF in the same
-/// folder with "mmproj" in its name -- the way vision models are published,
-/// and the way LM Studio lays them out. With several, the one whose name
-/// shares the most with the model's.
+/// The projector beside a model file, when it has one: see projector_of.
 std::filesystem::path find_projector(const std::string& model_path) {
     const std::filesystem::path model(model_path);
-    const auto lower = [](std::string text) {
-        std::transform(text.begin(), text.end(), text.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return text;
-    };
-    const std::string stem = lower(model.stem().string());
-    std::filesystem::path best;
-    std::size_t best_shared = 0;
-    std::error_code ec;
+    std::vector<std::string>    files;
+    std::error_code             ec;
     for (const auto& entry : std::filesystem::directory_iterator(model.parent_path(), ec)) {
-        const std::string name = lower(entry.path().filename().string());
-        if (!entry.is_regular_file(ec) || entry.path() == model || name.find("mmproj") == std::string::npos
-            || lower(entry.path().extension().string()) != ".gguf") {
-            continue;
-        }
-        // How much of the model's own name is in the projector's, past the
-        // "mmproj-" most of them start with.
-        std::string bare = name;
-        if (const std::size_t at = bare.find("mmproj"); at != std::string::npos) {
-            bare.erase(at, 6);
-        }
-        std::size_t shared = 0;
-        for (std::size_t length = std::min(stem.size(), bare.size()); length > 0 && shared == 0; --length) {
-            for (std::size_t from = 0; from + length <= stem.size(); ++from) {
-                if (bare.find(stem.substr(from, length)) != std::string::npos) {
-                    shared = length;
-                    break;
-                }
-            }
-        }
-        if (best.empty() || shared > best_shared) {
-            best        = entry.path();
-            best_shared = shared;
+        if (entry.is_regular_file(ec)) {
+            files.push_back(entry.path().filename().string());
         }
     }
-    return best;
+    const std::string found = projector_of(model.filename().string(), files);
+    return found.empty() ? std::filesystem::path() : model.parent_path() / found;
 }
 
 /// Whether a direct-I/O load can be trusted on these devices.
@@ -939,6 +911,7 @@ std::vector<CardNeed> measured_need(const ModelParams& params,
         }
     }
 
+    const trial::Step step("weighing " + std::filesystem::path(params.path).filename().string());
     model_params.no_alloc  = true;
     model_params.load_mode = LLAMA_LOAD_MODE_NONE;
     llama_model* model = llama_model_load_from_file(params.path.c_str(), model_params);
@@ -1312,6 +1285,10 @@ ModelHost::ModelHost(std::filesystem::path log_path) {
     RuntimeRegistry::load_all();
 
     RuntimeRegistry::init_llama();
+
+    // The start of a runtime fetched for this Crucible went well: its
+    // backends are in, and ggml has listed the cards.
+    trial::started();
 }
 
 ModelHost::~ModelHost() {
@@ -1771,6 +1748,8 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
 
     const auto loading = std::chrono::steady_clock::now();
     t_errors.clear();
+    // Until its context is made and its projector read: see runtime/trial.hpp.
+    const trial::Step step("loading " + std::filesystem::path(params.path).filename().string());
     llama_model* model = llama_model_load_from_file(params.path.c_str(), model_params);
     prefetch.reset();
     std::string sent = own ? own->said() : std::string();

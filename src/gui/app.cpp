@@ -66,6 +66,10 @@ App::App(Config config, std::vector<std::string> warnings, bool skip_trust)
         !crashed.empty()) {
         state_.add_notice(crashed);
     }
+    // The runtime chosen is not the one this is: the launcher said why.
+    if (const char* passed = std::getenv("CRUCIBLE_RUNTIME_PASSED_OVER"); passed != nullptr && *passed != '\0') {
+        state_.add_notice(std::string(passed) + ": back on llama.cpp " + llama_versions::running_tag());
+    }
 
     state_.configure_seats(config_);
     config_on_disk_ = read_config_file();
@@ -182,6 +186,7 @@ void App::keep_runtimes_current() {
     runtime_checked_ = now;
     workers_.post([this] {
         std::string error;
+        llama_versions::tidy();
         if (llama_versions::refresh_releases(error)) {
             if (const std::string newer = llama_versions::newer_than_here(); !newer.empty()) {
                 llama_versions::start_fetch(newer, /*automatic=*/true);

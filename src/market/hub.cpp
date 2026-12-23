@@ -63,12 +63,6 @@ std::string text(const json& node, const char* key) {
 
 std::string lower(std::string_view text) { return format::to_lower(std::string(text)); }
 
-std::string upper(std::string text) {
-    std::transform(text.begin(), text.end(), text.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    return text;
-}
-
 bool contains(std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
 }
@@ -371,32 +365,6 @@ bool search(const std::string& url, Page& out, std::string& error) {
     }
     out = parse_search(response.body, response.header("link"));
     return true;
-}
-
-std::string quant_of(std::string_view name) {
-    // At a boundary on both sides, so the "Q4" of "Qwen" and the "F16" of
-    // "BF16" are not read as quantizations of their own.
-    static const std::regex gguf(
-        R"((?:^|[-_./])((?:ud-)?(?:iq[1-4]_(?:xxs|xs|nl|s|m|l)|q[2-8]_k(?:_[a-z]{1,3})?|)"
-        R"(q4_0_4_[48]|q4_0_8_8|q[2-8]_[01]|tq[12]_0|mxfp4(?:_moe)?|bf16|f16|f32|fp16|fp8))(?=$|[-_.]))");
-    static const std::regex bits(R"((?:^|[-_./])(\d{1,2})[-_]?bits?(?=$|[-_.]))");
-    static const std::regex named(R"((?:^|[-_./])(mxfp4|nvfp4|dwq|bf16|fp16|fp8)(?=$|[-_.]))");
-
-    std::string stem = lower(name);
-    if (stem.size() > 5 && stem.compare(stem.size() - 5, 5, ".gguf") == 0) {
-        stem.resize(stem.size() - 5);
-    }
-    std::smatch match;
-    if (std::regex_search(stem, match, gguf)) {
-        return upper(match[1].str());
-    }
-    if (std::regex_search(stem, match, bits)) {
-        return match[1].str() + "bit";
-    }
-    if (std::regex_search(stem, match, named)) {
-        return match[1].str();
-    }
-    return {};
 }
 
 namespace {

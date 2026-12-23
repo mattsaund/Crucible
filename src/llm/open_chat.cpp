@@ -32,6 +32,7 @@
 #include <mtmd.h>
 #endif
 
+#include "crucible/llm/decode.hpp"
 #include "crucible/llm/harmony.hpp"
 #include "crucible/llm/response_filter.hpp"
 #include "crucible/llm/sampling.hpp"
@@ -915,6 +916,7 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
     const auto  output_start = Clock::now();
     const int   limit        = params.max_tokens > 0 ? params.max_tokens : context_size;
     std::string ended;
+    Batch       batch(ctx_);
     for (int produced = 0; produced < limit; ++produced) {
         if (cancel && cancel()) {
             stats.canceled = true;
@@ -1021,14 +1023,13 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
         if (produced + 1 >= limit) {
             stats.hit_limit = true;
         }
-        llama_token next  = token;
-        llama_batch batch = llama_batch_get_one(&next, 1);
-        if (llama_decode(ctx_, batch) != 0) {
+        batch.follow(&token, 1);
+        if (batch.read() != 0) {
             stats.canceled = cancel && cancel();
             keep_what_was_read();
             break;
         }
-        cached_.push_back(next);
+        cached_.push_back(token);
     }
     stats.output_ms = ms_since(output_start);
     return ended;
@@ -1112,11 +1113,7 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
 
     const int n_embd = llama_model_n_embd_out(model_) > 0 ? llama_model_n_embd_out(model_) : llama_model_n_embd(model_);
     const std::size_t at_once = std::max<std::size_t>(1, llama_n_seq_max(embedder_));
-    llama_batch batch = llama_batch_init(embedder_ctx_, 0, 1);
-    struct BatchGuard {
-        llama_batch& batch;
-        ~BatchGuard() { llama_batch_free(batch); }
-    } batch_guard{batch};
+    Batch                  batch(embedder_);
     const detail::Aborting aborting(embedder_, cancel);
 
     out.vectors.resize(texts.size());
@@ -1128,25 +1125,20 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
             return out;
         }
         // As many texts as fit in one batch, each a sequence of its own.
-        batch.n_tokens          = 0;
+        batch.clear();
         const std::size_t first = next;
         while (next < tokens.size() && next - first < at_once
-               && batch.n_tokens + static_cast<int>(tokens[next].size()) <= embedder_ctx_) {
+               && batch.size() + static_cast<int>(tokens[next].size()) <= embedder_ctx_) {
             const auto sequence = static_cast<llama_seq_id>(next - first);
             for (std::size_t t = 0; t < tokens[next].size(); ++t) {
-                const int at        = batch.n_tokens++;
-                batch.token[at]     = tokens[next][t];
-                batch.pos[at]       = static_cast<llama_pos>(t);
-                batch.n_seq_id[at]  = 1;
-                batch.seq_id[at][0] = sequence;
-                batch.logits[at]    = 1;
+                batch.add(tokens[next][t], t, sequence, true);
             }
             ++next;
         }
         if (llama_memory_t memory = llama_get_memory(embedder_); memory != nullptr) {
             llama_memory_clear(memory, true);
         }
-        if (llama_decode(embedder_, batch) != 0) {
+        if (batch.read() != 0) {
             out.vectors.clear();
             out.error = cancel && cancel() ? "stopped" : "The model could not read the input";
             return out;

@@ -49,6 +49,17 @@ std::string models_dir_problem(const std::filesystem::path& dir);
 std::filesystem::path resolve_model_ref(const std::filesystem::path& models_dir,
                                         std::string_view reference);
 
+/// Which of `files`, the names in a model's folder, is the projector `model`
+/// reads pictures through, or empty: a GGUF with "mmproj" in its name, the way
+/// vision models are published and LM Studio lays them out.
+///
+/// In a folder of one model, whichever is there. In a folder of several, one
+/// that names this model rather than another. The best match used to be taken
+/// however poor, and each text model loaded a stranger's projector for a
+/// second, to be told it was of another size, or, where the sizes happened to
+/// agree, to answer about pictures it could not see.
+std::string projector_of(const std::string& model, const std::vector<std::string>& files);
+
 /// True when `reference` names a file inside the models directory rather than
 /// pointing somewhere else on disk.
 bool is_bare_name(std::string_view reference);

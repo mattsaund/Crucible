@@ -245,6 +245,49 @@ TEST(a_bare_name_moved_into_a_subfolder_is_still_found) {
     CHECK_EQ(resolve_model_ref(dir.path(), "gone.gguf"), dir.path() / "gone.gguf");
 }
 
+TEST(a_model_gets_its_own_projector_and_not_a_neighbors) {
+    // One flat folder of everything, as some people keep it.
+    const std::vector<std::string> folder = {
+        "InternVL3-1B-Instruct-Q8_0.gguf",      "mmproj-InternVL3-1B-Instruct-Q8_0.gguf",
+        "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",     "gemma-3-4b-it-Q4_K_M.gguf",
+        "gemma-3-4b-it-Q8_0.gguf",              "mmproj-gemma-3-4b-it-Q8_0.gguf",
+        "Mage-VL.Q4_K_S.gguf",                  "Mage-VL.mmproj-q8_0.gguf",
+        "MiniCPM-V-4-Q4_K_M.gguf",              "mmproj-MiniCPM-V-4-f16.gguf",
+        "MiniCPM-V-4.6-Q4_K_M.gguf",            "mmproj-MiniCPM-V-4.6-Q8_0.gguf",
+        "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",   "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf",
+        "Qwen2.5-7B-Instruct-Q4_K_M.gguf",      "GLM-ASR-Nano-1.6B-2512-Q4_K.gguf",
+        "mmproj-GLM-ASR-Nano-2512-Q8_0.gguf",   "notes.txt",
+        "gpt-oss-120b-MXFP4-00001-of-00002.gguf"};
+    const auto of = [&](const std::string& model) { return projector_of(model, folder); };
+    CHECK_EQ(of("InternVL3-1B-Instruct-Q8_0.gguf"), std::string("mmproj-InternVL3-1B-Instruct-Q8_0.gguf"));
+    CHECK_EQ(of("Mage-VL.Q4_K_S.gguf"), std::string("Mage-VL.mmproj-q8_0.gguf"));
+    CHECK_EQ(of("MiniCPM-V-4-Q4_K_M.gguf"), std::string("mmproj-MiniCPM-V-4-f16.gguf"));
+    CHECK_EQ(of("MiniCPM-V-4.6-Q4_K_M.gguf"), std::string("mmproj-MiniCPM-V-4.6-Q8_0.gguf"));
+    CHECK_EQ(of("GLM-ASR-Nano-1.6B-2512-Q4_K.gguf"), std::string("mmproj-GLM-ASR-Nano-2512-Q8_0.gguf"));
+    CHECK_EQ(of("Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"), std::string("mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf"));
+    // Every quantization of a model reads through its one projector.
+    CHECK_EQ(of("gemma-3-4b-it-Q4_K_M.gguf"), std::string("mmproj-gemma-3-4b-it-Q8_0.gguf"));
+    CHECK_EQ(of("gemma-3-4b-it-Q8_0.gguf"), std::string("mmproj-gemma-3-4b-it-Q8_0.gguf"));
+    // A text model has none, however alike the names are.
+    CHECK(of("LFM2.5-1.2B-Instruct-Q4_K_M.gguf").empty());
+    CHECK(of("Qwen2.5-7B-Instruct-Q4_K_M.gguf").empty());
+    CHECK(of("gpt-oss-120b-MXFP4-00001-of-00002.gguf").empty());
+
+    // A folder of one model: whatever projector is there is its, by any name.
+    CHECK_EQ(projector_of("gemma-3-4b-it-Q4_K_M.gguf", {"gemma-3-4b-it-Q4_K_M.gguf", "gemma-3-4b-it-Q8_0.gguf",
+                                                        "mmproj-model-f16.gguf"}),
+             std::string("mmproj-model-f16.gguf"));
+    CHECK_EQ(projector_of("pictures.gguf", {"pictures.gguf", "mmproj-Qwen3-VL-8B-Instruct-F16.gguf"}),
+             std::string("mmproj-Qwen3-VL-8B-Instruct-F16.gguf"));
+    // One that names nobody is anyone's, and one that names this model first.
+    CHECK_EQ(projector_of("gemma-3-4b-it-Q4_K_M.gguf", {"gemma-3-4b-it-Q4_K_M.gguf", "llama-3.gguf",
+                                                        "mmproj-f16.gguf", "mmproj-gemma-3-4b-it-f16.gguf"}),
+             std::string("mmproj-gemma-3-4b-it-f16.gguf"));
+    CHECK_EQ(projector_of("llama-3.gguf", {"gemma-3-4b-it-Q4_K_M.gguf", "llama-3.gguf", "mmproj-f16.gguf"}),
+             std::string("mmproj-f16.gguf"));
+    CHECK(projector_of("gemma-3-4b-it-Q4_K_M.gguf", {"gemma-3-4b-it-Q4_K_M.gguf"}).empty());
+}
+
 TEST(is_bare_name_distinguishes_a_file_from_a_path) {
     CHECK(is_bare_name("expert.gguf"));
     CHECK(!is_bare_name("/abs/expert.gguf"));

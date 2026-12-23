@@ -425,10 +425,21 @@ void adopt_loose_backends() {
     }
 }
 
+/// Date what this runtime uses today, for llama_versions::tidy to see which
+/// folders nothing has used in a while.
+void say_used() {
+    const auto      now = std::filesystem::file_time_type::clock::now();
+    std::error_code ec;   // one that is not there is not in use
+    std::filesystem::last_write_time(paths::backends_dir() / "manifest.json", now, ec);
+    std::filesystem::last_write_time(
+        paths::runtimes_dir() / "core" / CRUCIBLE_VERSION / CRUCIBLE_LLAMA_TAG / "runtime.json", now, ec);
+}
+
 }  // namespace
 
 void RuntimeRegistry::load_all() {
     adopt_loose_backends();
+    say_used();
     if (!loadable_backends_supported()) {
         return;  // the backend is compiled in; there is nothing to load
     }

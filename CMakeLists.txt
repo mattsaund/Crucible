@@ -122,9 +122,11 @@ add_library(crucible_core STATIC
     # util: small standalone helpers with no Crucible dependencies
     src/util/text.cpp
     src/util/log.cpp
+    src/util/file_lock.cpp
     src/util/format.cpp
     src/util/gguf.cpp
     src/util/diff.cpp
+    src/util/model_name.cpp
     src/util/platform.cpp
     src/util/fonts.cpp
     src/market/hub.cpp
@@ -151,6 +153,7 @@ add_library(crucible_core STATIC
     src/runtime/backend.cpp
     src/runtime/prebuilt.cpp
     src/runtime/llama_versions.cpp
+    src/runtime/trial.cpp
     src/runtime/cuda_libraries.cpp
     src/runtime/registry.cpp
     src/runtime/builder.cpp
@@ -204,6 +207,7 @@ add_library(crucible_core STATIC
     src/app/self_source.cpp
     src/app/relocate.cpp
     src/llm/sampling.cpp
+    src/llm/decode.cpp
     src/llm/loaded_model.cpp
     src/llm/open_chat.cpp
     src/llm/batch_chat.cpp
@@ -391,10 +395,11 @@ set_target_properties(crucible_program PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# The launcher: the runtime's file name and this Crucible's version, and the
-# data folder's rules (src/config/paths.cpp) to find a chosen runtime in.
+# The launcher: the runtime's file name and this Crucible's version, the data
+# folder's rules (src/config/paths.cpp) to find a chosen runtime in, and
+# whether the last start on it went well (src/runtime/trial.cpp).
 function(crucible_launcher target module)
-    add_executable(${target} src/launcher/launcher.cpp src/config/paths.cpp)
+    add_executable(${target} src/launcher/launcher.cpp src/config/paths.cpp src/runtime/trial.cpp)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(${target} PRIVATE
         CRUCIBLE_MODULE_FILE="$<TARGET_FILE_NAME:${module}>"
@@ -523,6 +528,7 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_config.cpp
         tests/test_devices.cpp
         tests/test_runtime.cpp
+        tests/test_trial.cpp
         tests/test_weights.cpp
         tests/test_session.cpp
         tests/test_transcript_edits.cpp

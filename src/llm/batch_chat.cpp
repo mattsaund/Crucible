@@ -10,6 +10,7 @@
 
 #include <llama.h>
 
+#include "crucible/llm/decode.hpp"
 #include "crucible/llm/loaded_model.hpp"
 #include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/sampling.hpp"
@@ -186,9 +187,8 @@ void BatchChat::run() {
     llama_memory_clear(memory, true);
     model_.forget();
 
-    const int   n_batch = std::max(1, static_cast<int>(llama_n_batch(ctx)));
-    const auto  room    = static_cast<std::size_t>(std::max(1U, llama_n_ctx_seq(ctx)));
-    llama_batch batch   = llama_batch_init(n_batch, 0, 1);
+    const auto room = static_cast<std::size_t>(std::max(1U, llama_n_ctx_seq(ctx)));
+    Batch      batch(ctx);
     held_.assign(static_cast<std::size_t>(slots_), Slot{});
     for (std::size_t i = 0; i < held_.size(); ++i) {
         held_[i].seq = static_cast<llama_seq_id>(i);
@@ -344,7 +344,6 @@ void BatchChat::run() {
         }
     }
 
-    llama_batch_free(batch);
     // The context as the chat found it: no sampler of this one's on the
     // card, and nothing in the cache.
     for (std::size_t i = 0; i < on_card.size(); ++i) {
@@ -358,7 +357,7 @@ void BatchChat::run() {
     held_.clear();
 }
 
-bool BatchChat::pass(llama_batch& batch, std::size_t room) {
+bool BatchChat::pass(Batch& batch, std::size_t room) {
     llama_context*     ctx     = model_.ctx_;
     const llama_vocab* vocab   = llama_model_get_vocab(model_.model_);
     const TurnEnd&     end     = model_.turn_end();
@@ -370,29 +369,21 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
     // neighbors, and a batch out of order would be read in more pieces.
     int left = n_batch - static_cast<int>(std::count_if(held_.begin(), held_.end(),
                                                         [](const Slot& s) { return s.busy && s.writing; }));
-    batch.n_tokens = 0;
-    const auto add = [&batch](llama_token token, std::size_t position, llama_seq_id seq, bool logits) {
-        const int at        = batch.n_tokens++;
-        batch.token[at]     = token;
-        batch.pos[at]       = static_cast<llama_pos>(position);
-        batch.n_seq_id[at]  = 1;
-        batch.seq_id[at][0] = seq;
-        batch.logits[at]    = logits ? 1 : 0;
-        return at;
-    };
+    batch.clear();
     for (Slot& slot : held_) {
         slot.output = -1;
         if (!slot.busy) {
             continue;
         }
         if (slot.writing) {
-            slot.output = add(slot.next, slot.prompt.size() + static_cast<std::size_t>(slot.produced) - 1, slot.seq, true);
+            slot.output = batch.add(slot.next, slot.prompt.size() + static_cast<std::size_t>(slot.produced) - 1,
+                                    slot.seq, true);
             continue;
         }
         const auto take = std::min<std::size_t>(slot.prompt.size() - slot.read, static_cast<std::size_t>(std::max(0, left)));
         for (std::size_t i = 0; i < take; ++i) {
             const std::size_t at = slot.read + i;
-            const int index      = add(slot.prompt[at], at, slot.seq, at + 1 == slot.prompt.size());
+            const int index      = batch.add(slot.prompt[at], at, slot.seq, at + 1 == slot.prompt.size());
             if (at + 1 == slot.prompt.size()) {
                 slot.output = index;
             }
@@ -400,7 +391,7 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
         slot.read += take;
         left -= static_cast<int>(take);
     }
-    if (batch.n_tokens == 0) {
+    if (batch.size() == 0) {
         return true;
     }
 
@@ -408,7 +399,7 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
     // one pass of a large model is seconds.
     llama_set_abort_callback(
         ctx, [](void* data) { return static_cast<const BatchChat*>(data)->abandoned(); }, this);
-    const int32_t decoded = llama_decode(ctx, batch);
+    const std::int32_t decoded = batch.read();
     llama_set_abort_callback(ctx, nullptr, nullptr);
     if (decoded != 0) {
         return false;

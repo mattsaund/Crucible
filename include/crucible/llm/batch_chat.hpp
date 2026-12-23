@@ -31,10 +31,10 @@
 
 #include "crucible/llm/chat_model.hpp"
 
-struct llama_batch;
 
 namespace crucible {
 
+class Batch;
 class LoadedModel;
 struct ModelShape;
 
@@ -102,7 +102,7 @@ private:
 
     /// One pass over the slots: read, then sample each one that has
     /// something to say. False when the decode failed or was stopped.
-    bool pass(llama_batch& batch, std::size_t room);
+    bool pass(Batch& batch, std::size_t room);
 
     /// The answer in `slot` is over: its sequence cleared, `done` told.
     void finish(Slot& slot);

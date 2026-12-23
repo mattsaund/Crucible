@@ -20,6 +20,8 @@
 #include <string_view>
 #include <vector>
 
+#include "crucible/util/model_name.hpp"
+
 namespace crucible::market {
 
 enum class Format { Gguf, Mlx };
@@ -113,9 +115,7 @@ Detail parse_model(std::string_view json_text, Format format);
 /// importance matrix or a draft model is not an option.
 std::vector<Option> gguf_options(std::string_view repo, const std::vector<File>& files);
 
-/// The quantization a file or repository is named for: "Q4_K_M", "UD-Q4_K_XL",
-/// "BF16", "4bit". Empty when its name says none.
-std::string quant_of(std::string_view name);
+using model_name::quant_of;
 
 /// An MLX repository's files, as the one option it is: everything but the
 /// card and its pictures.

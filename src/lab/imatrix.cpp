@@ -28,6 +28,7 @@
 #include <nlohmann/json.hpp>
 
 #include "crucible/config/paths.hpp"
+#include "crucible/llm/decode.hpp"
 #include "crucible/runtime/registry.hpp"
 #include "crucible/util/http.hpp"
 #include "crucible/util/platform.hpp"
@@ -337,23 +338,20 @@ bool measure_importance(const std::filesystem::path& model, const std::string& t
     const bool bos   = llama_vocab_get_add_bos(vocab);
     const int  body  = chunk_tokens - (bos ? 1 : 0);
     const int  total = std::min(max_chunks, static_cast<int>(tokens.size()) / body);
-    llama_batch batch = llama_batch_init(chunk_tokens, 0, 1);
-    int done = 0;
+    Batch      batch(context);
+    int        done = 0;
     for (; done < total; ++done) {
         if (cancel && cancel()) {
             break;
         }
-        batch.n_tokens = chunk_tokens;
+        batch.clear();
         for (int i = 0; i < chunk_tokens; ++i) {
-            batch.token[i]     = bos && i == 0 ? llama_vocab_bos(vocab)
-                                               : tokens[static_cast<std::size_t>(done) * body + i - (bos ? 1 : 0)];
-            batch.pos[i]       = i;
-            batch.n_seq_id[i]  = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i]    = 1;
+            batch.add(bos && i == 0 ? llama_vocab_bos(vocab)
+                                    : tokens[static_cast<std::size_t>(done) * body + i - (bos ? 1 : 0)],
+                      static_cast<std::size_t>(i), 0, true);
         }
         llama_memory_clear(llama_get_memory(context), true);
-        if (llama_decode(context, batch) != 0) {
+        if (batch.read() != 0) {
             error = "llama.cpp could not run " + model.filename().string() + " over the sample text";
             break;
         }
@@ -365,7 +363,6 @@ bool measure_importance(const std::filesystem::path& model, const std::string& t
             progress(done + 1, total);
         }
     }
-    llama_batch_free(batch);
     llama_free(context);
     llama_model_free(loaded_model);
     if (!error.empty()) {

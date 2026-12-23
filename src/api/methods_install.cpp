@@ -143,7 +143,7 @@ json llama_listing(bool automatic) {
         versions.push_back(json{{"tag", one.tag}, {"running", one.running}, {"bundled", one.bundled},
                                 {"chosen", one.chosen}, {"installed", one.installed},
                                 {"published", !one.url.empty()}, {"bytes", one.bytes}, {"disk", one.disk},
-                                {"lacking", one.lacking}});
+                                {"lacking", one.lacking}, {"stopped", one.stopped}});
     }
     const llama_versions::Fetching fetch = llama_versions::fetching();
     const char*                    passed = std::getenv("CRUCIBLE_RUNTIME_PASSED_OVER");

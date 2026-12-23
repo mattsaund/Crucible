@@ -467,10 +467,17 @@ fn llama_rows(l: &Value, rows: &mut Vec<Row>) {
         if !lacking.is_empty() {
             row = row.tag(&format!("no {lacking}"), theme::bad());
         }
+        let stopped = s(v, "stopped");
+        if !stopped.is_empty() {
+            row = row.tag("crashed", theme::bad());
+        }
         if !running && !chosen && !b(v, "bundled") && disk > 0.0 && !going {
             row = row.also('x', "delete", &format!("llama-remove:{tag}"));
         }
         rows.push(row);
+        if !stopped.is_empty() {
+            rows.push(Row::note(&format!("Crashed {stopped}")));
+        }
         if going {
             let said = s(l, "said");
             rows.push(match share_of(&said) {

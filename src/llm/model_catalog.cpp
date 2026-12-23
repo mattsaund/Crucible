@@ -18,6 +18,7 @@
 #include "crucible/config/paths.hpp"
 #include "crucible/llm/mlx_server.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/model_name.hpp"
 
 namespace crucible {
 namespace {
@@ -37,7 +38,55 @@ bool has_gguf_extension(const std::filesystem::path& path) {
     return name.find("mmproj") == std::string::npos;
 }
 
+/// The longest run of characters both have.
+std::size_t shared(const std::string& a, const std::string& b) {
+    std::size_t best = 0;
+    for (std::size_t from = 0; from < a.size(); ++from) {
+        while (from + best + 1 <= a.size() && b.find(a.substr(from, best + 1)) != std::string::npos) {
+            ++best;
+        }
+    }
+    return best;
+}
+
 }  // namespace
+
+std::string projector_of(const std::string& model, const std::vector<std::string>& files) {
+    const std::string        mine = model_name::base_of(model);
+    std::vector<std::string> others;   ///< the other models in the folder
+    std::vector<std::string> projectors;
+    for (const std::string& file : files) {
+        const std::string lowered = format::to_lower(file);
+        if (lowered.size() < 5 || lowered.compare(lowered.size() - 5, 5, ".gguf") != 0) {
+            continue;
+        }
+        if (lowered.find("mmproj") != std::string::npos) {
+            projectors.push_back(file);
+        } else if (std::string base = model_name::base_of(file); base != mine) {
+            others.push_back(std::move(base));
+        }
+    }
+    std::string best;
+    std::size_t best_shared = 0;
+    for (const std::string& projector : projectors) {
+        const std::string whose = model_name::base_of(projector);
+        const std::size_t match = shared(mine, whose);
+        // One that says only that it is a projector could be anyone's.
+        if (!whose.empty() && !others.empty()) {
+            const bool anothers = std::any_of(others.begin(), others.end(), [&](const std::string& other) {
+                return shared(other, whose) > match;
+            });
+            if (anothers || 2 * match < std::min(mine.size(), whose.size())) {
+                continue;
+            }
+        }
+        if (best.empty() || match > best_shared) {
+            best        = projector;
+            best_shared = match;
+        }
+    }
+    return best;
+}
 
 std::string ModelFile::size_label() const {
     return format::bytes(bytes);
