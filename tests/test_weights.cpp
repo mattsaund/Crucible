@@ -136,14 +136,13 @@ TEST(memory_for_a_card_to_read_comes_in_pieces_while_its_weights_are_placed) {
     CHECK_EQ(blocks, std::size_t{1});
 }
 
-TEST(the_weights_loaded_are_the_ones_in_the_file) {
-    // Only where a model is named: CRUCIBLE_TEST_MODEL, a small GGUF. Every
-    // weight is read back from where it was put and held against the file,
-    // on the cards when a runtime for them is in and in memory when not.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0' || !weights::available()) {
+MODEL_TEST(the_weights_loaded_are_the_ones_in_the_file) {
+    // Every weight is read back from where it was put and held against the
+    // file, on the cards when a runtime for them is in and in memory when not.
+    if (!weights::available()) {
         return;
     }
+    const std::string named = harness::test_model();
     TempDir   dir;
     ModelHost host(dir.path() / "llama.log");
     for (const bool cached : {false, true}) {
@@ -155,7 +154,7 @@ TEST(the_weights_loaded_are_the_ones_in_the_file) {
         // Not into the processor's buffers that rearrange what they are given,
         // which cannot be read back. They are loaded below.
         params.use_extra_bufts = false;
-        llama_model* model = llama_model_load_from_file(named, params);
+        llama_model* model = llama_model_load_from_file(named.c_str(), params);
         CHECK(model != nullptr);
         CHECK(loader.used());
         CHECK_EQ(loader.error(), std::string());
@@ -180,7 +179,7 @@ TEST(the_weights_loaded_are_the_ones_in_the_file) {
         llama_model_params params = llama_model_default_params();
         params.load_mode          = LLAMA_LOAD_MODE_NONE;
         params.n_gpu_layers       = 0;
-        llama_model* model        = llama_model_load_from_file(named, params);
+        llama_model* model        = llama_model_load_from_file(named.c_str(), params);
         CHECK(model != nullptr);
         CHECK_EQ(loader.error(), std::string());
         std::printf("      on the processor: %s\n", loader.said().c_str());
@@ -190,7 +189,7 @@ TEST(the_weights_loaded_are_the_ones_in_the_file) {
     weights::Loader loader(named, false, {}, [] { return true; });
     llama_model_params params = llama_model_default_params();
     params.load_mode          = LLAMA_LOAD_MODE_NONE;
-    CHECK(llama_model_load_from_file(named, params) == nullptr);
+    CHECK(llama_model_load_from_file(named.c_str(), params) == nullptr);
     CHECK_EQ(loader.error(), std::string());
     llama_log_set(nullptr, nullptr);
 }

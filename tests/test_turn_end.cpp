@@ -194,10 +194,7 @@ TEST(a_stop_word_is_never_shown_by_halves_however_it_is_split) {
     CHECK_EQ(detail::Stops().feed("<end_of_turn>"), "<end_of_turn>");
 }
 
-TEST(a_reply_that_writes_its_end_of_turn_out_ends_there) {
-    if (!can_load()) {
-        return;
-    }
+MODEL_TEST(a_reply_that_writes_its_end_of_turn_out_ends_there) {
     // BharatGPT's: a template that ends a turn with a marker its vocabulary
     // has no token for. It writes the marker in pieces and then asks itself
     // the next question, which nobody is to see any of.
@@ -247,10 +244,7 @@ TEST(a_reply_that_writes_its_end_of_turn_out_ends_there) {
     }
 }
 
-TEST(a_reply_about_an_end_of_turn_that_is_not_its_own_is_not_cut_off) {
-    if (!can_load()) {
-        return;
-    }
+MODEL_TEST(a_reply_about_an_end_of_turn_that_is_not_its_own_is_not_cut_off) {
     const auto all_of = [](const ScriptedModel& script, const std::string& whole) {
         const Scripted scripted(script, 2);
         if (scripted.model != nullptr) {
@@ -296,10 +290,7 @@ TEST(a_reply_about_an_end_of_turn_that_is_not_its_own_is_not_cut_off) {
     all_of(almost, "a <end_of days");
 }
 
-TEST(an_end_of_turn_in_a_file_a_call_is_writing_is_text) {
-    if (!can_load()) {
-        return;
-    }
+MODEL_TEST(an_end_of_turn_in_a_file_a_call_is_writing_is_text) {
     // A file about chat templates, written through a tool. The marker in it
     // is the file's, and the reply ends with the call. (The arguments are in
     // the order of the schema's keys, which nlohmann::json sorts, and the
@@ -348,10 +339,7 @@ TEST(an_end_of_turn_in_a_file_a_call_is_writing_is_text) {
     }
 }
 
-TEST(an_end_of_turn_in_json_that_has_to_be_whole_is_text) {
-    if (!can_load()) {
-        return;
-    }
+MODEL_TEST(an_end_of_turn_in_json_that_has_to_be_whole_is_text) {
     // Held to a schema, a reply ends where its JSON does. The marker in a
     // string of it is the string's.
     ScriptedModel gemma;

@@ -447,12 +447,15 @@ std::uint64_t tidy() {
         return !unread && std::filesystem::file_time_type::clock::now() - written < std::chrono::hours(24 * 30);
     };
 
-    // This Crucible's, that the daily update brought.
+    // This Crucible's, that the daily update brought and a newer one took the
+    // place of. Not one newer than this: it was gone back from, and stays to
+    // be seen, and tried again.
     std::vector<std::string> gone;
     for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(cores(), ec)) {
         const std::string tag = entry.path().filename().string();
-        if (is_tag(tag) && std::filesystem::exists(entry.path() / "automatic", ec) && tag != running_tag()
-            && tag != bundled_tag() && tag != chosen && tag != one_before()) {
+        if (is_tag(tag) && std::filesystem::exists(entry.path() / "automatic", ec)
+            && tag_number(tag) < tag_number(running_tag()) && tag != bundled_tag() && tag != chosen
+            && tag != one_before()) {
             gone.push_back(tag);
         }
     }

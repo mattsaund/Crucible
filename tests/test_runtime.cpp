@@ -444,15 +444,11 @@ TEST(a_cold_file_is_read_the_fastest_way_this_system_has) {
     CHECK(reading_for(params, gpus, 0.0) != FileRead::Direct);
 }
 
-TEST(a_roomier_load_of_the_same_file_replaces_the_copy_nobody_is_using) {
-    // Only where a model is named: CRUCIBLE_TEST_MODEL, a small GGUF, with a
-    // runtime installed that loads it. A chat's model wanted by a build's
-    // agent with more room is loaded again; the copy with less room, which
-    // nobody is using, goes rather than stay beside it.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_roomier_load_of_the_same_file_replaces_the_copy_nobody_is_using) {
+    // A chat's model wanted by a build's agent with more room is loaded again;
+    // the copy with less room, which nobody is using, goes rather than stay
+    // beside it.
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -478,16 +474,12 @@ TEST(a_roomier_load_of_the_same_file_replaces_the_copy_nobody_is_using) {
     llama_log_set(nullptr, nullptr);
 }
 
-TEST(a_model_load_holds_off_a_runtime_until_it_is_over) {
-    // Only where a model is named: CRUCIBLE_TEST_MODEL, a small GGUF, with a
-    // runtime installed that loads it. A load used to walk ggml's lists with
-    // nothing held, and a runtime registered meanwhile moved them under it.
-    // Now one arriving halfway waits for the load to end, which is asked here
-    // from inside the load itself, between two of its tensors.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_model_load_holds_off_a_runtime_until_it_is_over) {
+    // A load used to walk ggml's lists with nothing held, and a runtime
+    // registered meanwhile moved them under it. Now one arriving halfway waits
+    // for the load to end, which is asked here from inside the load itself,
+    // between two of its tensors.
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;

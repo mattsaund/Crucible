@@ -23,6 +23,7 @@
 // Deliberately no ggml and no llama.cpp in here: one process holds one, and
 // it is the runtime's.
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -237,17 +238,25 @@ int main(int argc, char** argv) {
             }
             return status;
         }
-        // A runtime that is simply not there is not worth reporting: most
-        // machines have no chosen one, and only one of the bundled places
-        // is the right one for this layout.
         std::error_code ec;
-        if (std::filesystem::exists(file, ec)) {
-            passed_over += (passed_over.empty() ? "" : "; ") + why;
+        if (core.empty()) {
+            // One that is simply not there is not worth reporting: only one
+            // of the bundled places is the right one for this layout.
+            if (std::filesystem::exists(file, ec)) {
+                passed_over += (passed_over.empty() ? "" : "; ") + why;
+            }
+            continue;
         }
-        if (!core.empty()) {
-            crucible::trial::end(core);
-            give_up(core.filename().string(), "starting: " + why);
+        // Said in words, and what the system had to say about it on the list,
+        // without the folder each file name in it is given with.
+        const std::string tag    = core.filename().string();
+        const std::string folder = core.string();
+        for (std::size_t at = why.find(folder); at != std::string::npos; at = why.find(folder)) {
+            why.erase(at, std::min(folder.size() + 1, why.size() - at));
         }
+        crucible::trial::end(core);
+        passed_over += (passed_over.empty() ? "" : "; ") + ("llama.cpp " + tag + " would not open");
+        give_up(tag, "opening: " + why);
     }
     std::fprintf(stderr, "crucible: no runtime would load%s%s\n", passed_over.empty() ? "" : ": ",
                  passed_over.c_str());

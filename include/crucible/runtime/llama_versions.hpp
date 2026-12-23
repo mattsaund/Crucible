@@ -86,10 +86,10 @@ bool choose(std::string_view tag, std::string& error);
 /// Delete `tag`'s runtime and backends. Not the running one, nor the chosen.
 bool remove(std::string_view tag, std::string& error);
 
-/// Delete what no start will use: versions the daily update brought, but for
-/// the running one and the one it would go back to, and what Crucibles before
-/// this one left and have not used for a month. Never one fetched by hand, nor
-/// a backend compiled here. What it freed, in bytes.
+/// Delete what no start will use: versions the daily update brought that are
+/// older than the running one, but for the one it would go back to, and what
+/// Crucibles before this one left and have not used for a month. Never one
+/// fetched by hand, nor a backend compiled here. What it freed, in bytes.
 std::uint64_t tidy();
 
 // --- in the background, one at a time ------------------------------------

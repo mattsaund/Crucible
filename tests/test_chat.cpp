@@ -470,13 +470,6 @@ bool in_order(const std::vector<std::string>& seen, const std::vector<std::strin
     return at == wanted.size();
 }
 
-/// The small GGUF CRUCIBLE_TEST_MODEL names, whole, or empty. The cases that
-/// load a model on this machine run only where one is named.
-std::filesystem::path test_model() {
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    return named == nullptr || *named == '\0' ? std::filesystem::path() : std::filesystem::absolute(named);
-}
-
 /// Whether `done` comes true within `seconds`, looked at every few
 /// milliseconds.
 bool eventually(const std::function<bool()>& done, double seconds) {
@@ -1952,15 +1945,11 @@ TEST(a_conversation_too_long_for_the_context_is_trimmed_or_refused_as_set) {
 // ---------------------------------------------------------------------------
 // Models on this machine that say what they are told to
 
-TEST(a_local_experts_turn_ends_where_it_writes_its_end_of_turn_out) {
-    // Only where a model is named, for the runtime there is there. The expert
-    // and the delegator are scripts (scripted_model.hpp) that end a turn with
-    // a marker their vocabulary has no token for, and go on to ask themselves
-    // the next question. BharatGPT's replies to three prompts were 18,000
-    // characters each, every one stopped by hand.
-    if (test_model().empty()) {
-        return;
-    }
+MODEL_TEST(a_local_experts_turn_ends_where_it_writes_its_end_of_turn_out) {
+    // The expert and the delegator are scripts (scripted_model.hpp) that end a
+    // turn with a marker their vocabulary has no token for, and go on to ask
+    // themselves the next question. BharatGPT's replies to three prompts were
+    // 18,000 characters each, every one stopped by hand.
     TempDir                     made;
     const std::filesystem::path expert    = made.path() / "expert.gguf";
     const std::filesystem::path delegator = made.path() / "delegator.gguf";
@@ -2004,14 +1993,11 @@ TEST(a_local_experts_turn_ends_where_it_writes_its_end_of_turn_out) {
     }
 }
 
-TEST(a_seats_effort_reaches_a_model_here_whose_template_has_no_tools) {
-    // Only where a model is named. A template with no way to write tools is
-    // asked in plain turns, and those told a model how hard to think in a
-    // line of its instructions, which gpt-oss reads and no other does. This
-    // one says which level its own template was given.
-    if (test_model().empty()) {
-        return;
-    }
+MODEL_TEST(a_seats_effort_reaches_a_model_here_whose_template_has_no_tools) {
+    // A template with no way to write tools is asked in plain turns, and those
+    // told a model how hard to think in a line of its instructions, which
+    // gpt-oss reads and no other does. This one says which level its own
+    // template was given.
     TempDir                     made;
     const std::filesystem::path file = made.path() / "level.gguf";
     CHECK(says_its_level().write(file));
@@ -2056,16 +2042,13 @@ TEST(a_seats_effort_reaches_a_model_here_whose_template_has_no_tools) {
 // ---------------------------------------------------------------------------
 // The box's expert, loaded at once, and what stays beside it
 
-TEST(an_expert_picked_in_the_box_is_loaded_once_and_its_first_prompt_waits_for_no_load) {
-    // Only where a model is named. The box loads the expert it is set to at
-    // once, and asks for the room a turn with the tools is given, as the
-    // turn asks, so the first prompt is answered by that copy. It asked for
-    // less, and the turn read the whole file again with nothing said about
-    // it, no ring, no "swapping in" and no time to it.
-    const std::filesystem::path model = test_model();
-    if (model.empty()) {
-        return;
-    }
+MODEL_TEST(an_expert_picked_in_the_box_is_loaded_once_and_its_first_prompt_waits_for_no_load) {
+    // The box loads the expert it is set to at once, and asks for the room a
+    // turn with the tools is given, as the turn asks, so the first prompt is
+    // answered by that copy. It asked for less, and the turn read the whole
+    // file again with nothing said about it, no ring, no "swapping in" and no
+    // time to it.
+    const std::filesystem::path model = harness::test_model();
     Rig rig(script({}),
             [&model](Config& config) {
                 local_seat(config, "programming", model);
@@ -2124,14 +2107,11 @@ TEST(a_delegator_coming_back_after_a_prompt_is_stopped_by_an_expert_picked_meanw
     CHECK(!delegating(rig.snapshot()));
 }
 
-TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
-    // Only where a model is named. An expert picked in the box lets go of
-    // every model nobody is using but its own, and the one the API server
-    // answers with. The next request is for that, and it goes only for room.
-    const std::filesystem::path model = test_model();
-    if (model.empty()) {
-        return;
-    }
+MODEL_TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
+    // An expert picked in the box lets go of every model nobody is using but
+    // its own, and the one the API server answers with. The next request is
+    // for that, and it goes only for room.
+    const std::filesystem::path model = harness::test_model();
     TempDir                     models;
     const std::filesystem::path other = another_name_for(model, models.path());
     Rig rig(script({}),
@@ -2158,14 +2138,10 @@ TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
     CHECK(held_for(rig.snapshot(), "programming"));
 }
 
-TEST(the_model_the_api_server_makes_embeddings_with_stays_when_an_expert_is_picked) {
-    // Only where a model is named. The server keeps two, one it answers with
-    // and one for embeddings, and only the first was kept when an expert was
-    // picked in the box. The next request for an embedding read its file
-    // again.
-    if (test_model().empty()) {
-        return;
-    }
+MODEL_TEST(the_model_the_api_server_makes_embeddings_with_stays_when_an_expert_is_picked) {
+    // The server keeps two, one it answers with and one for embeddings, and
+    // only the first was kept when an expert was picked in the box. The next
+    // request for an embedding read its file again.
     TempDir                     models;
     const std::filesystem::path embedder = models.path() / "embedder.gguf";
     const std::filesystem::path other    = models.path() / "other.gguf";
@@ -2201,15 +2177,12 @@ TEST(the_model_the_api_server_makes_embeddings_with_stays_when_an_expert_is_pick
     }
 }
 
-TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
-    // Only where a model is named. With nothing named for it, the API server
-    // answers with the delegator, which an expert picked in the box let go,
-    // and again after every prompt. It stays now unless the expert needs its
-    // room, as for a prompt to that expert.
-    const std::filesystem::path model = test_model();
-    if (model.empty()) {
-        return;
-    }
+MODEL_TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
+    // With nothing named for it, the API server answers with the delegator,
+    // which an expert picked in the box let go, and again after every prompt.
+    // It stays now unless the expert needs its room, as for a prompt to that
+    // expert.
+    const std::filesystem::path model = harness::test_model();
     TempDir                     models;
     const std::filesystem::path other = another_name_for(model, models.path());
     Rig rig(script({reply("Programming here.")}),

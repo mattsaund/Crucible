@@ -511,10 +511,7 @@ TEST(a_model_here_told_not_to_think_is_asked_through_its_own_template) {
     CHECK(told_prompt(refusing).empty());
 }
 
-TEST(an_effort_reaches_a_model_here_through_its_own_template) {
-    if (!can_load()) {
-        return;
-    }
+MODEL_TEST(an_effort_reaches_a_model_here_through_its_own_template) {
     const Scripted scripted(says_its_level(), 2);
     if (scripted.model == nullptr) {
         return;
@@ -572,10 +569,7 @@ TEST(an_effort_reaches_a_model_here_through_its_own_template) {
     CHECK(result.stats.prompt_tokens > scripted.model->prompt_tokens(riddle));
 }
 
-TEST(a_reply_that_begins_inside_a_thinking_block_is_still_told_from_its_thinking) {
-    if (!can_load()) {
-        return;
-    }
+MODEL_TEST(a_reply_that_begins_inside_a_thinking_block_is_still_told_from_its_thinking) {
     // DeepSeek V4's way: the prompt opens the block, so the reply begins in
     // the middle of a thought and the first marker in it is the one that
     // closes it.

@@ -339,10 +339,7 @@ TEST(a_harmony_reply_is_over_when_somebody_else_speaks) {
     CHECK_EQ(messages.feed(kStart) + messages.flush(), "");
 }
 
-TEST(gpt_oss_thinking_aloud_after_a_broken_header_is_not_its_reply) {
-    if (!can_load()) {
-        return;
-    }
+MODEL_TEST(gpt_oss_thinking_aloud_after_a_broken_header_is_not_its_reply) {
     // Written by a model rather than handed over: through its template with a
     // tool offered and without one, the plain way, and in the Bench's batch.
     const auto every_way = [](const Tokens& reply, const std::string& thinking, const std::string& answer) {

@@ -79,13 +79,8 @@ TEST(a_shape_the_header_did_not_give_is_asked_one_at_a_time) {
     CHECK_EQ(detail::side_by_side(no_cache, 64ULL << 30, 20480, 512, 32), 1);
 }
 
-TEST(a_batch_answers_every_question_and_says_when_it_ends) {
-    // Only where a model is named: CRUCIBLE_TEST_MODEL, a small GGUF, with a
-    // runtime installed that loads it.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_batch_answers_every_question_and_says_when_it_ends) {
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -213,11 +208,8 @@ TEST(a_batch_answers_every_question_and_says_when_it_ends) {
     llama_log_set(nullptr, nullptr);
 }
 
-TEST(an_answer_moved_down_a_slot_goes_on_as_it_would_have) {
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+KNOWING_MODEL_TEST(an_answer_moved_down_a_slot_goes_on_as_it_would_have) {
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -270,11 +262,8 @@ TEST(an_answer_moved_down_a_slot_goes_on_as_it_would_have) {
     llama_log_set(nullptr, nullptr);
 }
 
-TEST(a_batch_going_away_tells_every_question_it_ended) {
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_batch_going_away_tells_every_question_it_ended) {
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -333,15 +322,12 @@ TEST(a_datasets_pages_on_disk_are_known_by_their_names) {
     CHECK(bench_rows::folder("openai/gsm8k", "socratic", "test") != folder);
 }
 
-TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
-    // Only where a model is named, as above. A round cut short (Stop, a
-    // thought too long, a loop) aborts the decode it is in, and the whole
-    // prompt was read again by the next round: a long conversation's worth,
-    // forty seconds of it on a processor. What was read stays read.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
+    // A round cut short (Stop, a thought too long, a loop) aborts the decode
+    // it is in, and the whole prompt was read again by the next round: a long
+    // conversation's worth, forty seconds of it on a processor. What was read
+    // stays read.
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -414,15 +400,12 @@ TEST(a_reply_cut_short_leaves_what_was_read_in_the_cache) {
     llama_log_set(nullptr, nullptr);
 }
 
-TEST(what_is_asked_in_passing_and_a_new_chat_leave_the_next_prompt_its_place) {
-    // Only where a model is named, as above. One whose cache cannot be cut, as
-    // LFM2's and Qwen 3.8's cannot, goes back only to where a checkpoint was
-    // taken. There was one, the last prompt's, so after the round that asks
-    // what the next step is the whole conversation was read again.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(what_is_asked_in_passing_and_a_new_chat_leave_the_next_prompt_its_place) {
+    // One whose cache cannot be cut, as LFM2's and Qwen 3.8's cannot, goes
+    // back only to where a checkpoint was taken. There was one, the last
+    // prompt's, so after the round that asks what the next step is the whole
+    // conversation was read again.
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -628,14 +611,11 @@ bool write_chunked(const std::filesystem::path& file) {
 
 }  // namespace
 
-TEST(a_chunked_windows_cache_is_read_on_from_anywhere_in_its_last_chunk) {
-    // Where a runtime is, as above. A conversation past Llama 4's first chunk
-    // whose end is changed is read on from where the change begins. Asked for
-    // a whole window before that, it was read again from the start.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_chunked_windows_cache_is_read_on_from_anywhere_in_its_last_chunk) {
+    // A conversation past Llama 4's first chunk whose end is changed is read
+    // on from where the change begins. Asked for a whole window before that,
+    // it was read again from the start.
+    const std::string named = harness::test_model();
     TempDir                     dir;
     const std::filesystem::path file = dir.path() / "chunked.gguf";
     CHECK(write_chunked(file));
@@ -705,20 +685,18 @@ TEST(a_chunked_windows_cache_is_read_on_from_anywhere_in_its_last_chunk) {
     llama_log_set(nullptr, nullptr);
 }
 
-TEST(a_score_stops_inside_a_decode_and_what_the_delegator_read_outlives_it) {
+MODEL_TEST(a_score_stops_inside_a_decode_and_what_the_delegator_read_outlives_it) {
     // A roster read on the processor is one decode of a second or more, and
     // was asked about only before it and after. Whatever it had been stopped
-    // for waited.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+    // for waited. A card reads one in a few milliseconds, and is not asked.
+    const std::string named = harness::test_model();
     TempDir     dir;
     ModelHost   host(dir.path() / "llama.log");
     ModelParams params;
-    params.model = named;
-    params.path  = named;
-    params.n_ctx = 2048;
+    params.model        = named;
+    params.path         = named;
+    params.n_ctx        = 2048;
+    params.on_processor = true;
     std::string  error;
     LoadedModel* delegator = host.acquire_router(params, {}, {}, error);
     CHECK(delegator != nullptr);
@@ -758,16 +736,12 @@ TEST(a_score_stops_inside_a_decode_and_what_the_delegator_read_outlives_it) {
     CHECK(delegator != nullptr && !delegator->has_read());
 }
 
-TEST(a_long_prompt_stopped_partway_is_read_again_as_it_is_read_from_cold) {
-    // Only where a model is named, as above, with the window cache on: a
-    // model with sliding-window layers keeps the window only, as gpt-oss and
-    // Gemma 3 can be told to. A prompt of more than two decodes of four
-    // micro-batches, stopped between two of its decodes and then inside one,
-    // and asked again each time.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_long_prompt_stopped_partway_is_read_again_as_it_is_read_from_cold) {
+    // With the window cache on: a model with sliding-window layers keeps the
+    // window only, as gpt-oss and Gemma 3 can be told to. A prompt of more
+    // than two decodes of four micro-batches, stopped between two of its
+    // decodes and then inside one, and asked again each time.
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -847,18 +821,15 @@ TEST(a_long_prompt_stopped_partway_is_read_again_as_it_is_read_from_cold) {
     llama_log_set(nullptr, nullptr);
 }
 
-TEST(a_model_that_attends_both_ways_reads_a_prompt_longer_than_a_micro_batch) {
-    // Only where a model is named, as above: a copy of it whose file says it
-    // attends both ways. llama.cpp reads each decode of such a model in one
-    // micro-batch and asserts that none is larger, and a decode of four ended
-    // the program on any prompt of more than 512 tokens.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_model_that_attends_both_ways_reads_a_prompt_longer_than_a_micro_batch) {
+    // A copy of the model whose file says it attends both ways. llama.cpp
+    // reads each decode of such a model in one micro-batch and asserts that
+    // none is larger, and a decode of four ended the program on any prompt of
+    // more than 512 tokens.
+    const std::string named = harness::test_model();
     std::error_code ec;
     if (std::filesystem::file_size(named, ec) > (std::uintmax_t{2} << 30) || ec) {
-        std::printf("      skipped: %s is %s to copy\n", named, ec ? "not there" : "too large");
+        std::printf("      skipped: %s is %s to copy\n", named.c_str(), ec ? "not there" : "too large");
         return;
     }
     TempDir                     dir;

@@ -39,6 +39,7 @@
 // a page into a program the way Make app does and opens it with
 // --self-test, which reloads it in its own window: see smoke_app.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -325,6 +326,48 @@ int smoke_turns(const std::string& file, int count) {
     std::printf("second turns that looped: llama.cpp's way %d of %d, the template's way %d of %d\n", was_looped, count,
                 now_looped, count);
     return now_looped == 0 ? 0 : 1;
+}
+
+/// How fast `file` is loaded, reads a prompt of about `read` tokens and writes
+/// `write` of its own, three times over: what a newer llama.cpp, or a change
+/// to how it is called, is held against. The best of the three is the machine
+/// with the least else to do.
+int smoke_speed(const std::string& file, int read, int write) {
+    ModelParams params;
+    params.model = params.path = std::filesystem::absolute(file).string();
+    params.n_ctx       = read + write + 1024;
+    params.max_tokens  = write;
+    params.temperature = 0.0F;
+    params.repeat_penalty = 1.0F;
+    ModelHost    host(paths::log_file());
+    std::string  error;
+    const auto   at    = Clock::now();
+    LoadedModel* model = host.acquire_expert("speed", params, {}, {}, error);
+    if (model == nullptr) {
+        std::printf("FAILED: %s did not load: %s\n", file.c_str(), error.c_str());
+        return 1;
+    }
+    const double loaded  = ms_since(at);
+    double       reading = 0.0;
+    double       writing = 0.0;
+    int          tokens  = 0;
+    int          written = 0;
+    for (int round = 0; round < 3; ++round) {
+        // Different from its first word on, so nothing of the round before is
+        // read back from the context.
+        std::string prompt = "Round " + std::to_string(round + 1) + " of three.";
+        for (int line = 0; line * 16 < read; ++line) {
+            prompt += " Line " + std::to_string(line * (round + 7)) + ": the river ran past the mill and the old bridge.";
+        }
+        const GenerationStats stats = model->generate(prompt, params, {}, {});
+        reading = std::max(reading, stats.prompt_ms > 0 ? stats.prompt_tokens * 1000.0 / stats.prompt_ms : 0.0);
+        writing = std::max(writing, stats.tokens_per_second());
+        tokens  = stats.prompt_tokens;
+        written = std::max(written, stats.output_tokens);
+    }
+    std::printf("%s: loaded in %.0f ms, reads %.0f tokens a second (%d), writes %.1f (%d)\n",
+                std::filesystem::path(file).filename().string().c_str(), loaded, reading, tokens, writing, written);
+    return 0;
 }
 
 int smoke_app(int seconds) {
@@ -645,6 +688,9 @@ int main(int argc, char** argv) {
     if (argc >= 4 && std::string(argv[1]) == "--turns") {
         return smoke_turns(argv[2], std::atoi(argv[3]));
     }
+    if (argc >= 3 && std::string(argv[1]) == "--speed") {
+        return smoke_speed(argv[2], argc >= 4 ? std::atoi(argv[3]) : 2048, argc >= 5 ? std::atoi(argv[4]) : 256);
+    }
     if (argc >= 2 && std::string(argv[1]) == "--app") {
         return smoke_app(argc >= 3 ? std::atoi(argv[2]) : 60);
     }
@@ -660,6 +706,7 @@ int main(int argc, char** argv) {
                     "       crucible-smoke --bench <model.gguf> [quick|standard|full] [mmlu_pro,arc,...] [seconds]\n"
                     "       crucible-smoke --runtime cpu\n"
                     "       crucible-smoke --host <first.gguf> [<second.gguf>]\n"
+                    "       crucible-smoke --speed <model.gguf> [tokens to read] [tokens to write]\n"
                     "       crucible-smoke --app [seconds]\n");
         return 2;
     }

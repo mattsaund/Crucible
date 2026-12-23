@@ -10,8 +10,8 @@
 // nothing in it, whose embeddings say which step of the script it is at and
 // whose output matrix is the script.
 //
-// It needs a runtime to be loaded with, so what uses it runs where
-// CRUCIBLE_TEST_MODEL names a model, which is where there is one.
+// It needs a runtime to be loaded with, so what uses it is a MODEL_TEST, which
+// runs where CRUCIBLE_TEST_MODEL names a model: there is a runtime there.
 #pragma once
 
 #include <algorithm>
@@ -109,7 +109,9 @@ struct ScriptedModel {
 
         constexpr int kPositions = 4096;
         const int     steps      = static_cast<int>(script.size());
-        const int     width      = std::max(steps, 4);   // a step each, and enough of them to normalize
+        // A step each, and rows of them on 16 bytes, which a newer llama.cpp
+        // insists on for an attention head: its models' heads all are.
+        const int     width      = (std::max(steps, 4) + 3) / 4 * 4;
         const int     n_vocab    = static_cast<int>(tokens.size());
 
         ggml_init_params init{};
@@ -214,13 +216,6 @@ inline ScriptedModel says_its_level() {
     script.special = {"<low>", "<medium>", "<high>"};
     script.chat_template = kLevelTemplate;
     return script;
-}
-
-/// Whether a case that loads a model has a runtime to load one with, which is
-/// where a model is named.
-inline bool can_load() {
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    return named != nullptr && *named != '\0';
 }
 
 /// A model that says what it is told to, loaded, with a folder of its own.
