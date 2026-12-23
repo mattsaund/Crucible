@@ -6,9 +6,14 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <thread>
+#include <utility>
 
+#include <ggml.h>
+#include <gguf.h>
 #include <llama.h>
 
 #include "crucible/engine/bench_rows.hpp"
@@ -547,6 +552,158 @@ bool attending_both_ways(const std::filesystem::path& from, const std::filesyste
 }
 
 }  // namespace
+
+namespace {
+
+/// A Llama 4 of four small layers with random weights, written to `file`:
+/// three that look back to where their own chunk of 8192 tokens began and one
+/// that looks at everything, as a real one's take turns. It talks nonsense,
+/// and other nonsense after any other prompt, which is what it is for. Its
+/// tokens are bytes.
+bool write_chunked(const std::filesystem::path& file) {
+    constexpr int                  kWidth = 32;
+    std::vector<std::string>       tokens{"<unk>", "<s>", "</s>"};
+    std::vector<std::int32_t>      types{2, 3, 3};
+    for (int byte = 0; byte < 256; ++byte) {
+        char name[8];
+        std::snprintf(name, sizeof(name), "<0x%02X>", byte);
+        tokens.emplace_back(name);
+        types.push_back(6);
+    }
+    ggml_init_params init{};
+    init.mem_size = std::size_t{4} << 20;
+    ggml_context* ctx  = ggml_init(init);
+    gguf_context* gguf = gguf_init_empty();
+    std::uint32_t seed = 12345;
+    const auto    make = [&](const std::string& name, int rows, int columns) {
+        // A matrix of numbers from -0.6 to 0.6, or a norm that changes nothing.
+        ggml_tensor* tensor = columns > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows, columns)
+                                          : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, rows);
+        ggml_set_name(tensor, name.c_str());
+        auto* data = static_cast<float*>(tensor->data);
+        for (std::int64_t i = 0; i < ggml_nelements(tensor); ++i) {
+            seed    = seed * 1664525U + 1013904223U;
+            data[i] = columns > 0 ? 0.6F * (static_cast<float>((seed >> 8) & 0xFFFFU) / 32768.0F - 1.0F) : 1.0F;
+        }
+        gguf_add_tensor(gguf, tensor);
+    };
+    const int n_vocab = static_cast<int>(tokens.size());
+    make("token_embd.weight", kWidth, n_vocab);
+    make("output.weight", kWidth, n_vocab);
+    make("output_norm.weight", kWidth, 0);
+    for (int layer = 0; layer < 4; ++layer) {
+        const std::string block = "blk." + std::to_string(layer) + ".";
+        for (const char* name : {"attn_norm", "ffn_norm"}) {
+            make(block + name + ".weight", kWidth, 0);
+        }
+        for (const char* name : {"attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"}) {
+            make(block + name + ".weight", kWidth, kWidth);
+        }
+    }
+    gguf_set_val_str(gguf, "general.architecture", "llama4");
+    for (const auto& [key, value] : {std::pair<const char*, std::uint32_t>{"context_length", 32768U},
+                                     {"embedding_length", kWidth}, {"feed_forward_length", kWidth},
+                                     {"expert_feed_forward_length", kWidth}, {"block_count", 4U},
+                                     {"attention.head_count", 1U}, {"expert_count", 1U},
+                                     {"expert_used_count", 1U}, {"interleave_moe_layer_step", 0U}}) {
+        gguf_set_val_u32(gguf, (std::string("llama4.") + key).c_str(), value);
+    }
+    gguf_set_val_f32(gguf, "llama4.attention.layer_norm_rms_epsilon", 1e-5F);
+    std::vector<const char*> names;
+    for (const std::string& token : tokens) {
+        names.push_back(token.c_str());
+    }
+    const std::vector<float> scores(tokens.size(), 0.0F);
+    gguf_set_val_str(gguf, "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(gguf, "tokenizer.ggml.tokens", names.data(), names.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(gguf, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    gguf_set_val_u32(gguf, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gguf, "tokenizer.ggml.eos_token_id", 2);
+    const bool written = gguf_write_to_file(gguf, file.string().c_str(), /*only_meta=*/false);
+    gguf_free(gguf);
+    ggml_free(ctx);
+    return written;
+}
+
+}  // namespace
+
+TEST(a_chunked_windows_cache_is_read_on_from_anywhere_in_its_last_chunk) {
+    // Where a runtime is, as above. A conversation past Llama 4's first chunk
+    // whose end is changed is read on from where the change begins. Asked for
+    // a whole window before that, it was read again from the start.
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    if (named == nullptr || *named == '\0') {
+        return;
+    }
+    TempDir                     dir;
+    const std::filesystem::path file = dir.path() / "chunked.gguf";
+    CHECK(write_chunked(file));
+    ModelHost   host(dir.path() / "llama.log");
+    ModelParams params;
+    params.model        = file.string();
+    params.path         = file.string();
+    params.n_ctx        = 16384;
+    params.window_cache = true;
+    params.max_tokens   = 48;
+    // Drawn from one seed, as above, so that every probability counts.
+    params.temperature = 1.0F;
+    params.top_k       = 0;
+    params.top_p       = 1.0F;
+    params.min_p       = 0.0F;
+    params.seed        = 7;
+    std::string  error;
+    LoadedModel* model = nullptr;
+    const auto   load  = [&] {
+        host.release_experts();
+        model = host.acquire_expert("chunked", params, {}, {}, error);
+        CHECK(model != nullptr);
+        if (model == nullptr) {
+            std::printf("      %s\n", error.c_str());
+        }
+        return model != nullptr;
+    };
+    if (!load()) {
+        return;
+    }
+    // 12,000 tokens, the first `same` of them the same whatever the rest is.
+    const auto said = [&](int same, char rest, int& reused) {
+        std::string text;
+        for (int i = 0; i < 12000; ++i) {
+            text += i < same ? static_cast<char>('a' + (i * 7 + i / 26) % 26) : rest;
+        }
+        std::string reply;
+        ChatSink    sink;
+        sink.on_text = [&reply](std::string_view piece) { reply += piece; };
+        const std::vector<ChatMessage> messages{{"user", text}};
+        const ChatResult result = model->chat(ChatRequest{messages, params, ""}, sink);
+        CHECK(result.error.empty());
+        CHECK(result.stats.prompt_tokens >= 12000);
+        reused = result.stats.prompt_reused;
+        return reply;
+    };
+    int reused = 0;
+    said(12000, ' ', reused);
+    CHECK_EQ(reused, 0);
+    // Changed 700 tokens before its end, in the chunk it ends in.
+    const std::string near_the_end = said(11300, '-', reused);
+    CHECK(reused >= 11300);
+    // Changed before that chunk, whose own the cache has lost the start of.
+    const std::string before_it = said(7000, '+', reused);
+    CHECK_EQ(reused, 0);
+    CHECK(near_the_end != before_it);
+
+    // And each is what it says read from cold.
+    if (load()) {
+        CHECK_EQ(said(11300, '-', reused), near_the_end);
+        CHECK_EQ(reused, 0);
+    }
+    if (load()) {
+        CHECK_EQ(said(7000, '+', reused), before_it);
+    }
+    host.release_experts();
+    llama_log_set(nullptr, nullptr);
+}
 
 TEST(a_score_stops_inside_a_decode_and_what_the_delegator_read_outlives_it) {
     // A roster read on the processor is one decode of a second or more, and

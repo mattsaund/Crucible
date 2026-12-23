@@ -50,9 +50,18 @@ std::size_t reusable_prefix(const std::vector<llama_token>& cached,
 /// A window cache keeps only the last window of a long sequence, so rewinding
 /// one into the middle and reading on from there is only right while the
 /// window before that point is still in it. Asked one position further back
-/// than the window reaches, which also covers a chunked window: that reaches
-/// back to where its chunk began, never further.
-bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window);
+/// than the window reaches.
+///
+/// A `chunked` window is Llama 4's: a token looks back to where its own chunk
+/// of `window` tokens began, and never further. Asked as the other kind is, a
+/// conversation of 12,000 tokens whose last 700 had changed was read again
+/// from the start, with everything it needed still there.
+bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window, bool chunked = false);
+
+/// Whether `model`'s window is a chunked one. llama.cpp says how wide a
+/// window is and not which kind, so this goes by the one architecture that
+/// has it.
+bool chunked_window(const llama_model* model);
 
 /// Whether a chat template is OpenAI's Harmony, gpt-oss's: the test llama.cpp
 /// recognizes it by.

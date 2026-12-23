@@ -329,12 +329,19 @@ std::size_t reusable_prefix(const std::vector<llama_token>& cached,
     return common;
 }
 
-bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window) {
+bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window, bool chunked) {
     if (window <= 0) {
         return true;
     }
-    const auto at = static_cast<std::int64_t>(position);
-    return oldest >= 0 && oldest <= std::max<std::int64_t>(0, at - window);
+    const auto at   = static_cast<std::int64_t>(position);
+    const auto from = chunked ? at / window * window : std::max<std::int64_t>(0, at - window);
+    return oldest >= 0 && oldest <= from;
+}
+
+bool chunked_window(const llama_model* model) {
+    char      architecture[32] = {};
+    const int length = llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
+    return length > 0 && std::string_view(architecture) == "llama4";
 }
 
 // Stop asked inside a decode as well as between them. A batch of prompt is
@@ -410,7 +417,8 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
 bool LoadedModel::holds_window_before(std::size_t position) const {
     const llama_pos window = llama_model_n_swa(model_);
     return window <= 0
-        || detail::holds_window(llama_memory_seq_pos_min(llama_get_memory(ctx_), 0), position, window);
+        || detail::holds_window(llama_memory_seq_pos_min(llama_get_memory(ctx_), 0), position, window,
+                                detail::chunked_window(model_));
 }
 
 bool LoadedModel::reads_on_from(std::size_t position) const {

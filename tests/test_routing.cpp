@@ -422,6 +422,47 @@ TEST(a_window_cache_is_rewound_only_while_it_holds_the_window_before) {
     CHECK(!holds_window(-1, 100, 128));
 }
 
+TEST(a_chunked_window_reaches_back_to_where_its_chunk_began) {
+    using detail::holds_window;
+
+    // Llama 4's chunks are of 8192 tokens. A cache at 12,000 has let go of
+    // what came before 3,296, and can be read on from anywhere in its second
+    // chunk, which a window that slides would have needed all of the first
+    // for. In the first one it has lost the start.
+    CHECK(holds_window(3296, 11300, 8192, true));
+    CHECK(!holds_window(3296, 11300, 8192));
+    CHECK(holds_window(3296, 8192, 8192, true));
+    CHECK(!holds_window(3296, 8191, 8192, true));
+    CHECK(!holds_window(3296, 7000, 8192, true));
+    CHECK(!holds_window(-1, 11300, 8192, true));
+    CHECK(holds_window(5000, 10, 0, true));
+
+    // Against what each kind masks (llama_hparams::is_masked_swa), for every
+    // place a cache can begin and be read on from. Never a yes when a token
+    // from there on would look at one that is gone, and of a chunked one never
+    // a no when none would.
+    for (const bool chunked : {true, false}) {
+        for (int window = 1; window <= 5; ++window) {
+            for (int position = 0; position <= 4 * window; ++position) {
+                for (int oldest = 0; oldest <= position; ++oldest) {
+                    bool there = true;
+                    for (int at = position; at < position + 2 * window; ++at) {
+                        for (int before = 0; before < oldest; ++before) {
+                            there = there && !(chunked ? before >= at / window * window : at - before < window);
+                        }
+                    }
+                    const bool said = holds_window(oldest, static_cast<std::size_t>(position), window, chunked);
+                    if (said ? !there : chunked && there) {
+                        std::printf("      %s window of %d, held from %d, read on from %d\n",
+                                    chunked ? "chunked" : "sliding", window, oldest, position);
+                        CHECK(false);
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST(cuda_targets_the_cards_that_are_there_and_nothing_else) {
     // This machine: an Ampere, an Ada and a Blackwell card, against a CUDA 12.0
     // toolkit that stops at Hopper. Real code for the two it can compile for,
