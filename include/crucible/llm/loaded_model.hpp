@@ -177,6 +177,10 @@ public:
                                     const CancelCallback& cancel,
                                     const std::string& prefix = {});
 
+    /// Whether any such prefix is kept: just loaded, what a delegator let go
+    /// before it had read (see ModelHost::release_router).
+    bool has_read() const { return !kept_.empty(); }
+
     /// Answer a conversation in OpenAI's shape, for the API server: rendered
     /// through the model's own chat template, tools and all, and its answer
     /// read back as it comes into reasoning, content and tool calls, which

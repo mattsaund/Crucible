@@ -173,6 +173,20 @@ std::string Engine::serve_blocker() const {
 }
 
 serve::Answer Engine::serve_request(const serve::Ask& ask, const serve::Sink& sink) {
+    // The delegator reads ahead for nobody meanwhile (see warm_delegator),
+    // and goes on when this is answered.
+    struct Serving {
+        explicit Serving(Engine& of) : engine(of) { engine.serving_.fetch_add(1); }
+        ~Serving() {
+            if (engine.serving_.fetch_sub(1) == 1) {
+                engine.want_warm();
+            }
+        }
+        Serving(const Serving&)            = delete;
+        Serving& operator=(const Serving&) = delete;
+        Engine& engine;
+    } const serving{*this};
+
     serve::Answer out;
     const CancelCallback cancel = [this, &sink] {
         return sink.cancel() || !running_.load(std::memory_order_relaxed);

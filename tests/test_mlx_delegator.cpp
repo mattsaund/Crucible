@@ -182,6 +182,9 @@ TEST(a_score_given_up_on_comes_back_at_once_and_the_next_is_answered) {
         return std::chrono::steady_clock::now() - started > std::chrono::milliseconds(150);
     };
     const std::vector<float> given_up = delegator.score("prompt", {"Math", "Writing"}, "", 4096, stopped);
+    // So does a prompt to be formatted, which waits behind it in the helper.
+    CHECK(delegator.format({{"user", "hi"}}, error, stopped).empty());
+    CHECK_EQ(error, std::string("stopped"));
     const auto waited = std::chrono::steady_clock::now() - started;
     CHECK(waited < std::chrono::milliseconds(1500));
     CHECK_EQ(given_up.size(), std::size_t{2});

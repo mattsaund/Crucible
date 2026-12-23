@@ -31,6 +31,7 @@
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/llm/spend.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/http.hpp"
 #include "crucible/util/subprocess.hpp"
 #include "scripted_model.hpp"
 
@@ -1703,6 +1704,187 @@ TEST(an_mlx_delegator_routes_the_turn_from_a_helper_of_its_own) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     CHECK(!delegating());
+}
+
+namespace {
+
+/// The prompts an MLX delegator's stand-in was asked to score, in order.
+std::vector<std::string> scored_prompts(const std::filesystem::path& folder) {
+    std::vector<std::string> prompts;
+    std::ifstream            requests(folder / "requests.jsonl");
+    for (std::string line; std::getline(requests, line);) {
+        const json one = json::parse(line, nullptr, false);
+        if (one.is_object() && one.value("method", "") == "score") {
+            prompts.push_back(one.value("prompt", ""));
+        }
+    }
+    return prompts;
+}
+
+/// `folder` as the delegator, and a worked question for each seat, which a
+/// question being routed is shown and a step being handed on is not.
+std::function<void(Config&)> delegated_to(const std::filesystem::path& folder) {
+    return [folder](Config& config) {
+        config.router.model = folder.string();
+        for (const char* seat : {"programming", "writing"}) {
+            Expert worked   = config.roster.at(*config.roster.find(seat));
+            worked.examples = {"A question for " + worked.name};
+            config.roster.update(seat, worked);
+        }
+    };
+}
+
+}  // namespace
+
+TEST(the_delegator_reads_the_roster_before_there_is_a_prompt_to_route) {
+    // Read cold it was most of the first route: 2.1 of 2.4 s on a processor.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Tiny-MLX";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "model.safetensors", "weights");
+    write_file(folder / "scripted.json", json{{"scores", {{"Writing", -0.1}}}, {"otherwise", -6.0}}.dump());
+    const ScopedMlxStandIn stand_in;
+    Rig rig(script({reply("A loop repeats a block."), reply("Again.")}), delegated_to(folder));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto scores = [&folder] { return scored_prompts(folder).size(); };
+    // The box is set to the delegator, which loads and has no prompt yet. It
+    // reads its three questions of no content for the two seats in both
+    // orders, as a question is routed and as a step handed on is.
+    rig.engine().choose(std::nullopt, true);
+    CHECK(eventually([&] { return scores() == 12; }, 30.0));
+    CHECK(rig.snapshot().turns.empty());
+    CHECK(!rig.engine().is_busy());
+
+    // The first prompt is then one score an order, as any later one is, and
+    // there is nothing to read again after it.
+    const Turn turn = rig.ask("How do I write a python loop?");
+    CHECK(turn.route && turn.route->expert == "writing" && turn.route->source == RouteSource::Model);
+    const std::vector<std::string> first = scored_prompts(folder);
+    CHECK_EQ(first.size(), std::size_t{14});
+    CHECK(first.size() == 14 && has(first[12], "python loop") && has(first[13], "python loop"));
+    rig.ask("And a while loop?");
+    CHECK_EQ(scores(), std::size_t{16});
+
+    // A roster that says something else is another one to read.
+    Config changed = rig.engine().config();
+    Expert writing = changed.roster.at(*changed.roster.find("writing"));
+    writing.blurb  = "Letters and speeches";
+    changed.roster.update("writing", writing);
+    rig.engine().apply_config(changed);
+    CHECK(eventually([&] { return scores() == 28; }, 30.0));
+    CHECK(has(scored_prompts(folder).back(), "Letters and speeches"));
+
+    // Let go for an expert picked in the box and then asked for again, its
+    // helper is a new one that has read nothing. It reads each of the four
+    // once, for what it leans to is known.
+    rig.engine().choose(ExpertId("writing"), true);
+    CHECK(eventually([&rig] { return !delegating(rig.snapshot()); }, 30.0));
+    rig.engine().choose(std::nullopt, true);
+    CHECK(eventually([&] { return scores() == 32; }, 30.0));
+    CHECK(!eventually([&] { return scores() != 32; }, 0.3));
+}
+
+TEST(what_comes_while_the_delegator_reads_ahead_does_not_wait_for_all_of_it) {
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Tiny-MLX";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "model.safetensors", "weights");
+    const auto paused = [&folder](double seconds) {
+        write_file(folder / "scripted.json",
+                   json{{"scores", {{"Writing", -0.1}}}, {"otherwise", -6.0}, {"pause", seconds}}.dump());
+        std::error_code ec;
+        std::filesystem::remove(folder / "requests.jsonl", ec);
+    };
+    const std::filesystem::path broken = models.path() / "broken.gguf";
+    write_file(broken, "no model");
+    const ScopedMlxStandIn stand_in;
+    const auto             scores = [&folder] { return scored_prompts(folder).size(); };
+    {
+        // A prompt to be routed, sent during the first score, which takes a
+        // second. The route starts after that one, with nothing of the rest
+        // in its way: its six for the lean, then its own two.
+        paused(1.0);
+        Rig rig(script({reply("A loop repeats a block.")}), delegated_to(folder));
+        if (!rig.ready()) {
+            skipped();
+            return;
+        }
+        rig.engine().choose(std::nullopt, true);
+        CHECK(eventually([&] { return scores() == 1; }, 30.0));
+        const Turn turn = rig.ask("How do I write a python loop?");
+        CHECK(turn.route && turn.route->expert == "writing");
+        const std::vector<std::string> asked = scored_prompts(folder);
+        const auto own = std::find_if(asked.begin(), asked.end(),
+                                      [](const std::string& prompt) { return has(prompt, "python loop"); });
+        CHECK_EQ(own - asked.begin(), std::ptrdiff_t{7});
+        // And what was left, once it is answered: the steps' two orders.
+        CHECK(eventually([&] { return scores() == 1 + 6 + 2 + 6; }, 30.0));
+    }
+    {
+        // One sent to an expert by name has no use for it, and does not wait
+        // for even that to load its model, which it does under the lock a
+        // score holds. This one's is no model, and it hears so at once.
+        paused(8.0);
+        auto closed = std::chrono::steady_clock::now();
+        {
+            Rig rig(script({}), [&](Config& config) {
+                delegated_to(folder)(config);
+                local_seat(config, "programming", broken);
+            });
+            rig.engine().choose(std::nullopt, true);
+            CHECK(eventually([&] { return scores() == 1; }, 30.0));
+            const auto sent = std::chrono::steady_clock::now();
+            CHECK(rig.ask("How do I write a python loop?", ExpertId("programming")).failed);
+            CHECK(std::chrono::steady_clock::now() - sent < std::chrono::seconds(6));
+            // The reading goes on then, behind the score given up on, which
+            // the helper is still at. Closing waits for neither.
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            closed = std::chrono::steady_clock::now();
+        }
+        CHECK(std::chrono::steady_clock::now() - closed < std::chrono::seconds(4));
+    }
+    {
+        // Nor does a request to the API server, whose model is loaded under
+        // the same lock. Once it has its answer the reading goes on.
+        paused(5.0);
+        Rig rig(script({}), [&](Config& config) {
+            delegated_to(folder)(config);
+            config.server.enabled = true;
+            config.server.port    = 0;
+            config.server.model   = broken.string();
+        });
+        rig.engine().choose(std::nullopt, true);
+        CHECK(eventually([&] { return scores() == 1; }, 30.0));
+        util::http::Request request;
+        request.method = "POST";
+        request.url    = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port)
+                    + "/v1/chat/completions";
+        request.body   = json{{"model", "broken.gguf"},
+                              {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})}}.dump();
+        request.headers.push_back({"Content-Type", "application/json"});
+        request.timeout_seconds = 60;
+        const auto                 sent     = std::chrono::steady_clock::now();
+        const util::http::Response answered = util::http::send(request);
+        CHECK(std::chrono::steady_clock::now() - sent < std::chrono::seconds(4));
+        CHECK_EQ(answered.status, 503);
+        CHECK(has(answered.body, "did not load"));
+        CHECK(eventually([&] { return scores() == 1 + 12; }, 30.0));
+    }
+    {
+        // Nor does closing.
+        paused(8.0);
+        auto closed = std::chrono::steady_clock::now();
+        {
+            Rig rig(script({}), delegated_to(folder));
+            rig.engine().choose(std::nullopt, true);
+            CHECK(eventually([&] { return scores() == 1; }, 30.0));
+            closed = std::chrono::steady_clock::now();
+        }
+        CHECK(std::chrono::steady_clock::now() - closed < std::chrono::seconds(4));
+    }
 }
 
 TEST(a_turn_with_no_model_to_answer_says_so) {

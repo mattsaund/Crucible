@@ -288,12 +288,13 @@ json Delegator::ask(json request, const std::function<bool()>& cancel, std::stri
     }
 }
 
-std::string Delegator::format(const std::vector<ChatMessage>& messages, std::string& error) {
+std::string Delegator::format(const std::vector<ChatMessage>& messages, std::string& error,
+                              const std::function<bool()>& cancel) {
     json list = json::array();
     for (const ChatMessage& message : messages) {
         list.push_back(json{{"role", message.role}, {"content", message.content}});
     }
-    const json reply = ask(json{{"method", "format"}, {"messages", std::move(list)}}, {}, error);
+    const json reply = ask(json{{"method", "format"}, {"messages", std::move(list)}}, cancel, error);
     if (reply.is_null()) {
         return {};
     }

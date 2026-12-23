@@ -19,6 +19,7 @@ def handlers(channel):
         "ping": lambda params: {"pong": params.get("say", "")},
         "route": lambda params: routing.route(channel, params).to_json(),
         "route.explain": lambda params: routing.explain(channel, params),
+        "route.warm": lambda params: {"done": routing.warm(channel, params)},
         "chat.turn": lambda params: chat.turn(channel, params),
         "bench.run": bench_run,
         "name.session": lambda params: naming.name_session(channel, params),

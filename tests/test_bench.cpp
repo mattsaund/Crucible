@@ -548,6 +548,59 @@ bool attending_both_ways(const std::filesystem::path& from, const std::filesyste
 
 }  // namespace
 
+TEST(a_score_stops_inside_a_decode_and_what_the_delegator_read_outlives_it) {
+    // A roster read on the processor is one decode of a second or more, and
+    // was asked about only before it and after. Whatever it had been stopped
+    // for waited.
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    if (named == nullptr || *named == '\0') {
+        return;
+    }
+    TempDir     dir;
+    ModelHost   host(dir.path() / "llama.log");
+    ModelParams params;
+    params.model = named;
+    params.path  = named;
+    params.n_ctx = 2048;
+    std::string  error;
+    LoadedModel* delegator = host.acquire_router(params, {}, {}, error);
+    CHECK(delegator != nullptr);
+    if (delegator == nullptr) {
+        std::printf("    %s\n", error.c_str());
+        return;
+    }
+    std::string roster = "Label the question with its subject.\n";
+    for (int i = 0; i < 25; ++i) {
+        roster += "Q: what is a prime number? A: Mathematics\n";
+    }
+    const std::string              question = roster + "Q: why is the sky blue? A:";
+    const std::vector<std::string> labels{" Physics", " Mathematics"};
+    CHECK(!delegator->has_read());
+
+    std::atomic<int>         looks{0};
+    const std::vector<float> stopped =
+        delegator->score_labels(question, labels, [&looks] { return ++looks > 8; }, roster);
+    CHECK(looks > 8);
+    CHECK(stopped.size() == 2 && stopped[0] <= kUnscored && stopped[1] <= kUnscored);
+    CHECK(!delegator->has_read());
+
+    // Nothing of it is left in the way of the next.
+    const std::vector<float> scored = delegator->score_labels(question, labels, {}, roster);
+    CHECK(scored.size() == 2 && scored[0] > kUnscored && scored[1] > kUnscored);
+    CHECK(delegator->has_read());
+
+    // Let go and loaded again the same way, it has the roster still. Loaded
+    // another way it has nothing.
+    host.release_router();
+    delegator = host.acquire_router(params, {}, {}, error);
+    CHECK(delegator != nullptr && delegator->has_read());
+    CHECK(delegator != nullptr && delegator->score_labels(question, labels, {}, roster) == scored);
+    host.release_router();
+    params.n_ctx = 1024;
+    delegator    = host.acquire_router(params, {}, {}, error);
+    CHECK(delegator != nullptr && !delegator->has_read());
+}
+
 TEST(a_long_prompt_stopped_partway_is_read_again_as_it_is_read_from_cold) {
     // Only where a model is named, as above, with the window cache on: a
     // model with sliding-window layers keeps the window only, as gpt-oss and

@@ -384,6 +384,25 @@ private:
     bool                       prepare_load_  = false;   ///< under prepare_mutex_: load it as well
     std::uint64_t              prepare_asked_ = 0;   ///< under prepare_mutex_: loads asked for
     std::atomic<std::uint64_t> choices_{0};          ///< how many times the choice has changed
+
+    /// Have the delegator read what every route starts with, the roster and
+    /// its worked questions in each order they are shown, before there is a
+    /// prompt to route. Read cold it is most of the first route on a
+    /// processor: 2.1 of 2.4 s with five seats and LFM2.5-1.2B on a 14700K.
+    ///
+    /// On the prepare thread, while nothing else goes on: after a load for
+    /// the box's choice, and once the worker, the API server or a benchmark
+    /// is done. It makes way for whatever comes. A prompt to be routed waits
+    /// for the one score being worked out when its own route would ask for
+    /// it, and anything else stops that as well (see cancel_for).
+    void warm_delegator();
+    void want_warm();                                ///< ask for it, when there is anything to read
+    bool                       warm_asked_ = false;  ///< under prepare_mutex_
+    std::atomic<bool>          warming_{false};      ///< the orchestrator is at it, which stop() waits for
+    std::atomic<bool>          warm_off_{false};     ///< the worker is at something else than a route
+    std::atomic<int>           serving_{0};          ///< requests of the API server being answered
+    std::atomic<bool>          unread_{false};       ///< the delegator has loaded, or the roster changed
+    std::uint64_t              delegator_life_ = 0;  ///< under host_mutex_: its loads with nothing read
     void do_name_session(const Request& request);
 
     // --- the orchestrator ----------------------------------------------------

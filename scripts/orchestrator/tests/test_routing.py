@@ -206,9 +206,11 @@ class FakeCore:
     """Answers the delegator's calls with scores chosen per question -- and,
     when asked for, per which seat the system prompt lists first."""
 
-    def __init__(self, scores_for, available=True):
+    def __init__(self, scores_for, available=True, life=1):
         self.scores_for = scores_for
         self.available = available
+        self.life = life        # counted up by a load that has read nothing
+        self.stop_after = None  # scores after which what can be stopped is
         self.calls = []
         self.scored = []
         self.formatted = []
@@ -217,8 +219,10 @@ class FakeCore:
         self.calls.append(method)
         if method == "delegator.score":
             self.scored.append(params)
+            if self.stop_after is not None and params["cancelable"] and len(self.scored) > self.stop_after:
+                return {"scores": [None] * len(params["labels"]), "canceled": True}
         if method == "delegator.ready":
-            return {"available": self.available, "path": "/models/delegator.gguf"}
+            return {"available": self.available, "path": "/models/delegator.gguf", "life": self.life}
         if method == "delegator.done":
             return {}
         if method == "delegator.format":
@@ -250,6 +254,64 @@ class Delegator(unittest.TestCase):
     def setUp(self):
         routing.ModelRouter._bias.clear()
         routing.ModelRouter._prefix.clear()
+        routing.ModelRouter._read.clear()
+
+    def test_read_ahead_a_route_has_only_its_question_to_read(self):
+        core = FakeCore(lambda q, labels: [0.0] * len(labels))
+        self.assertTrue(routing.warm(core, request("")))
+        # Three content-free questions in each of three orders, for a question
+        # and for a step, and never a load for it.
+        self.assertEqual(len(core.scored), 9 + 9)
+        self.assertEqual({len(messages) > 2 for messages in core.formatted}, {True, False})
+        # Which it is is said, since a prompt that comes has no use for a step's.
+        self.assertEqual([params["step"] for params in core.scored], [False] * 9 + [True] * 9)
+        self.assertTrue(all(params["cancelable"] for params in core.scored))
+        self.assertEqual(core.calls.count("delegator.ready"), core.calls.count("delegator.done"))
+        for tasks in (False, True):
+            before = len(core.scored)
+            routing.route(core, request("why is the sky blue", tasks=tasks))
+            self.assertEqual(len(core.scored) - before, 3)
+        # Nothing is read twice.
+        before = len(core.scored)
+        self.assertTrue(routing.warm(core, request("")))
+        self.assertEqual(len(core.scored), before)
+        # Loaded again with nothing kept, each order is read again and the lean
+        # is not measured again.
+        core.life += 1
+        self.assertTrue(routing.warm(core, request("")))
+        self.assertEqual(len(core.scored) - before, 3 + 3)
+
+    def test_read_ahead_makes_way_and_goes_on_where_it_was(self):
+        def scores(question, labels):
+            return [float(len(question))] + [0.0] * (len(labels) - 1)
+        core = FakeCore(scores)
+        core.stop_after = 4   # partway through the second order's lean
+        self.assertFalse(routing.warm(core, request("")))
+        self.assertEqual(len(core.scored), 5)
+        self.assertEqual(core.calls[-1], "delegator.done")
+        # Half a lean is no lean: only the first order's is kept.
+        self.assertEqual(len(routing.ModelRouter._bias), 1)
+        core.stop_after = None
+        self.assertTrue(routing.warm(core, request("")))
+        self.assertEqual(len(core.scored), 5 + 15)
+        whole = dict(routing.ModelRouter._bias)
+        self.setUp()
+        routing.warm(FakeCore(scores), request(""))
+        self.assertEqual(whole, routing.ModelRouter._bias)
+
+    def test_read_ahead_reads_what_there_is_a_route_for(self):
+        # One seat to answer has no steps to hand on.
+        core = FakeCore(lambda q, labels: [0.0] * len(labels))
+        self.assertTrue(routing.warm(core, request("", filled=("physics",))))
+        self.assertEqual(len(core.scored), 9)
+        # A delegator that is not there is not loaded for it, and with nobody
+        # to route to there is nothing to ask.
+        away = FakeCore(lambda q, labels: [], available=False)
+        self.assertTrue(routing.warm(away, request("")))
+        self.assertEqual(away.calls, ["delegator.ready", "delegator.done"])
+        idle = FakeCore(lambda q, labels: [])
+        self.assertTrue(routing.warm(idle, request("", filled=())))
+        self.assertEqual(idle.calls, [])
 
     def test_each_order_names_what_every_question_in_it_shares(self):
         # The core keeps that part read from one route to the next, so it has

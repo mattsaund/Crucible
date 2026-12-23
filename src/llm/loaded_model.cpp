@@ -561,6 +561,9 @@ std::vector<float> LoadedModel::score_labels(const std::string& prompt,
     if (labels.empty()) {
         return scores;
     }
+    // Inside a decode as well: a roster read on the processor is one of a
+    // second or more, and whoever stopped it is waiting on it.
+    const detail::Aborting aborting(ctx_, cancel);
 
     const llama_vocab* vocab = llama_model_get_vocab(model_);
     llama_memory_t     memory = llama_get_memory(ctx_);

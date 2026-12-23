@@ -24,6 +24,7 @@
 #include <chrono>
 #include <exception>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 
 #include "crucible/config/gpu_policy.hpp"
@@ -169,11 +170,13 @@ void Engine::stop() {
     // And a chat turn, whose loop is the orchestrator's too. Every wait its
     // calls can be in has just been told to stop, so one still being answered
     // a few seconds on is waiting on an orchestrator that has hung -- and
-    // stopping that ends the call the worker is blocked in.
-    for (int waited = 0; waited < 50 && busy_.load(std::memory_order_relaxed); ++waited) {
+    // stopping that ends the call the worker is blocked in. So it is with
+    // the delegator's reading ahead, whose thread the worker joins.
+    const auto asking = [this] { return busy_.load(std::memory_order_relaxed) || warming_.load(); };
+    for (int waited = 0; waited < 50 && asking(); ++waited) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    if (busy_.load(std::memory_order_relaxed)) {
+    if (asking()) {
         orchestra_.stop();
     }
     if (worker_.joinable()) {
@@ -401,10 +404,16 @@ void Engine::prepare_loop() {
         {
             std::unique_lock<std::mutex> lock(prepare_mutex_);
             prepare_wanted_.wait(lock, [this, &done] {
-                return prepare_asked_ != done || !running_.load(std::memory_order_relaxed);
+                return prepare_asked_ != done || warm_asked_ || !running_.load(std::memory_order_relaxed);
             });
             if (!running_.load(std::memory_order_relaxed)) {
                 return;
+            }
+            if (prepare_asked_ == done) {
+                warm_asked_ = false;
+                lock.unlock();
+                warm_delegator();
+                continue;
             }
             seat   = prepare_seat_;
             load   = prepare_load_;
@@ -422,7 +431,66 @@ void Engine::prepare_loop() {
         if (wake_) {
             wake_();
         }
+        want_warm();
     }
+}
+
+void Engine::want_warm() {
+    if (!unread_.load()) {
+        return;
+    }
+    {
+        const std::lock_guard<std::mutex> lock(prepare_mutex_);
+        if (!running_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        warm_asked_ = true;
+        if (!prepare_thread_.joinable()) {
+            try {
+                prepare_thread_ = std::thread(&Engine::prepare_loop, this);
+            } catch (const std::system_error&) {
+                return;   // no thread to be had: the next route reads what it needs
+            }
+        }
+    }
+    prepare_wanted_.notify_one();
+}
+
+void Engine::warm_delegator() {
+    // Whatever would stop it (see cancel_for) keeps it from starting, and asks
+    // again once it is over.
+    if (is_busy() || warm_off_.load() || serving_.load() > 0 || benching() || seat_chosen()
+        || !lab::python::installed()) {
+        return;
+    }
+    {
+        const std::lock_guard<std::mutex> host(host_mutex_);
+        if (!host_ || !delegator_here()) {
+            return;   // read once it is back
+        }
+    }
+    // Before the roster is looked at, so that a change to it, or a load, from
+    // here on is read after this.
+    unread_.store(false);
+    // Said before running_ is asked, and stop() asks the other way round: one
+    // of the two sees the other.
+    warming_.store(true);
+    try {
+        nlohmann::json asked = routing_request(config(), {}, std::nullopt);
+        asked["context"]     = "warm";
+        if (running_.load() && !orchestra_.call("route.warm", asked).value("done", false)) {
+            // What stopped it may have been over before this was, and asked
+            // then for nothing.
+            unread_.store(true);
+            want_warm();
+        }
+    } catch (const std::exception&) {
+        // Let go meanwhile, or an orchestrator that went away: the next route
+        // reads what it needs, as the first always did, and what is left is
+        // gone on with when somebody asks.
+        unread_.store(true);
+    }
+    warming_.store(false);
 }
 
 std::string Engine::chosen_path() const {
@@ -739,6 +807,15 @@ void Engine::run() {
     }
 
     while (running_.load(std::memory_order_relaxed)) {
+        bool idle = false;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            idle = pending_.empty();
+        }
+        if (idle) {
+            warm_off_.store(false);
+            want_warm();
+        }
         Request request;
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -751,6 +828,7 @@ void Engine::run() {
             request = std::move(pending_.front());
             pending_.pop_front();
         }
+        warm_off_.store(request.kind != RequestKind::Prompt || request.pinned.has_value());
 
         if (request.kind == RequestKind::ReloadModels) {
             // Order matters: free everything first, then reload. Loading the
@@ -1035,6 +1113,12 @@ void Engine::load_gguf_router(const ModelParams& router, const CancelCallback& c
     router_failed_for_.clear();
     state_.set_delegator_problem({});
     state_.set_delegator_ready(true);
+    // What it had read before it was let go is handed on by the host, unless
+    // it comes back another way.
+    if (!model->has_read()) {
+        ++delegator_life_;
+    }
+    unread_.store(true);
     show_loaded();
 }
 
@@ -1090,6 +1174,8 @@ void Engine::load_mlx_router(const ModelParams& router, const CancelCallback& ca
     router_failed_for_.clear();
     state_.set_delegator_problem({});
     state_.set_delegator_ready(true);
+    ++delegator_life_;   // its helper is new, and so is all it keeps
+    unread_.store(true);
     show_loaded();
 }
 
@@ -1447,6 +1533,7 @@ void Engine::do_apply_config(Config config) {
     if (before.router.path != current.router.path) {
         router_failed_for_.clear();
     }
+    unread_.store(true);   // the roster may be another one
     // The delegator's context for the API server goes once the server no
     // longer answers with the delegator.
     if (!(current.server.enabled && current.server.model.empty() && current.server.provider.empty())) {
@@ -1536,6 +1623,7 @@ void Engine::do_write_examples(const ExpertId& id) {
         const std::lock_guard<std::mutex> lock(config_mutex_);
         config_.roster.update(id, updated);
     }
+    unread_.store(true);
 }
 
 void Engine::prepare_orchestrator() {
@@ -1601,11 +1689,30 @@ nlohmann::json Engine::routing_request(const Config& config, const std::string& 
 CancelCallback Engine::cancel_for(const nlohmann::json& params) const {
     // Whichever Stop it heeds, it also stops when the orchestrator that asked
     // has gone: nobody is left to read the answer. See Link::ended.
-    const std::uint64_t asker = orchestra::Link::asker();
-    if (params.value("context", std::string()) == "bench") {
+    const std::uint64_t asker   = orchestra::Link::asker();
+    const std::string   context = params.value("context", std::string());
+    if (context == "bench") {
         return [this, asker] {
             return bench_stop_.load(std::memory_order_relaxed) || !running_.load(std::memory_order_relaxed)
                 || orchestra_.ended(asker);
+        };
+    }
+    // Reading ahead for a route nobody has asked for yet stops for all that
+    // does not want one: an expert picked in the box or by name, an Eject, a
+    // benchmark, a request to the API server. What it reads for a step to be
+    // handed on, a prompt has no use for either. Once stopped it stays so, or
+    // a score cut short would be handed back as one that could not be worked
+    // out.
+    if (context == "warm") {
+        const bool step = params.value("step", false);
+        return [this, asker, step, stopped = std::make_shared<std::atomic<bool>>(false)] {
+            if (!stopped->load(std::memory_order_relaxed)
+                && (warm_off_.load(std::memory_order_relaxed) || (step && is_busy()) || serving_.load() > 0
+                    || benching() || seat_chosen() || !running_.load(std::memory_order_relaxed)
+                    || orchestra_.ended(asker))) {
+                stopped->store(true, std::memory_order_relaxed);
+            }
+            return stopped->load(std::memory_order_relaxed);
         };
     }
     return [this, asker] {
@@ -1625,7 +1732,7 @@ nlohmann::json Engine::serve_mlx_delegator(const std::string& method, const nloh
     };
     std::string error;
     if (method == "delegator.format") {
-        std::string text = mlx_delegator_.format(conversation({}), error);
+        std::string text = mlx_delegator_.format(conversation({}), error, cancel);
         if (!error.empty()) {
             throw std::runtime_error(error);
         }
@@ -1656,8 +1763,11 @@ nlohmann::json Engine::serve_mlx_delegator(const std::string& method, const nloh
     if (effort) {
         start.push_back({"system", "Reasoning: low"});
     }
-    const std::string prompt = mlx_delegator_.format(conversation(std::move(start)), error);
+    const std::string prompt = mlx_delegator_.format(conversation(std::move(start)), error, cancel);
     if (!error.empty()) {
+        if (cancel && cancel()) {
+            return json{{"text", ""}};   // stopped before its first word
+        }
         throw std::runtime_error(error);
     }
     int max_tokens = params.value("max_tokens", 64);
@@ -1689,6 +1799,9 @@ nlohmann::json Engine::serve(const std::string& method, const nlohmann::json& pa
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::steady_clock::now().time_since_epoch()).count();
     };
+    // Whether it is asked ahead of any route: then the delegator is not
+    // loaded for it, and a prompt on its way ends it after this answer.
+    const bool warming = params.value("context", std::string()) == "warm";
     // A switch the orchestrator set, or `otherwise` when it set none.
     const auto said = [&params](const char* key, bool otherwise) {
         const auto found = params.find(key);
@@ -1711,7 +1824,11 @@ nlohmann::json Engine::serve(const std::string& method, const nlohmann::json& pa
         // A route has begun: see routes_open_. Closed by delegator.done.
         routes_open_.fetch_add(1);
         routes_touched_ms_.store(now_ms());
-        return json{{"available", loaded}, {"path", loaded ? config().router.path : std::string()}};
+        return json{{"available", loaded},
+                    {"path", loaded ? config().router.path : std::string()},
+                    // Which life of the delegator this is. One loaded with
+                    // what the last had read is still in the same.
+                    {"life", delegator_life_}};
     }
     if (method == "delegator.done") {
         {
@@ -1764,9 +1881,15 @@ nlohmann::json Engine::serve(const std::string& method, const nlohmann::json& pa
     }
     if (method == "delegator.format" || method == "delegator.score") {
         const std::lock_guard<std::mutex> host(host_mutex_);
-        ensure_router(cancel);   // freed since delegator.ready by somebody who could not wait
+        if (!warming) {
+            ensure_router(cancel);   // freed since delegator.ready by somebody who could not wait
+        }
         if (mlx_delegator_.running()) {
-            return serve_mlx_delegator(method, params, cancel);
+            json out = serve_mlx_delegator(method, params, cancel);
+            if (warming && is_busy()) {
+                out["canceled"] = true;
+            }
+            return out;
         }
         LoadedModel* model = host_->router();
         if (model == nullptr) {
@@ -1791,7 +1914,7 @@ nlohmann::json Engine::serve(const std::string& method, const nlohmann::json& pa
         for (const float score : scores) {
             out.push_back(score <= kUnscored ? json(nullptr) : json(score));
         }
-        return json{{"scores", out}, {"canceled", cancelable && cancel()}};
+        return json{{"scores", out}, {"canceled", (cancelable && cancel()) || (warming && is_busy())}};
     }
 
     // --- the switches the window sets ---------------------------------------
