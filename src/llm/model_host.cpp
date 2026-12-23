@@ -1762,6 +1762,13 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
         prefetch.emplace(params.path);
     }
 
+    // Layers left on the processor go in memory a card reads for itself, and
+    // that comes in pieces, so that the window goes on drawing.
+    std::optional<weights::PinnedInPieces> pieces;
+    if (!gpus.empty() && model_params.n_gpu_layers != 0 && !model_params.no_host) {
+        pieces.emplace();
+    }
+
     const auto loading = std::chrono::steady_clock::now();
     t_errors.clear();
     llama_model* model = llama_model_load_from_file(params.path.c_str(), model_params);
@@ -1782,6 +1789,7 @@ std::unique_ptr<LoadedModel> ModelHost::load(const ModelParams& requested,
         }
     }
     own.reset();
+    pieces.reset();
     if (model == nullptr) {
         // Stopped on purpose is not a failure, and must not be reported as one:
         // "could not load, turn off GPU-only compute" is bad advice to give

@@ -36,6 +36,10 @@ to the app.
   for a second, every action of an expert in a folder of 59,000 files for up to
   47 ms, and opening a long chat for 158 ms. All of it happens elsewhere now, or
   a piece at a time.
+- **A load no longer stops the window.** A model on the processor held it still
+  for a tenth of a second as it came and again as it went, and one too large for
+  its card for 0.7 seconds at a time. The longest wait for a frame is 22 ms now,
+  and both load as fast as they did.
 - **Drawing takes a fifth of the work it did.** The window filled a second
   surface behind the page on every frame, which nobody ever saw.
 - **A prompt that was cut off is kept.** When Crucible is closed or stopped in

@@ -3,6 +3,11 @@
 // See weights.hpp.
 #include "crucible/llm/weights.hpp"
 
+// ggml's header for its own backends, for PinnedInPieces: the largest block a
+// kind of memory comes in is asked of it, and there is no call to set it. The
+// llama.cpp tag is pinned, so a change here is a compile error at the upgrade
+// that brings it.
+#include <ggml-backend-impl.h>
 #include <ggml-backend.h>
 #include <ggml.h>
 #include <llama.h>
@@ -53,6 +58,12 @@ namespace {
 /// few of them, small enough that a card that also draws the desktop is never
 /// held for longer than a couple of frames.
 constexpr std::uint64_t kStretch = 32ULL << 20;
+
+/// The most of a card's own kind of memory asked for at once. See
+/// PinnedInPieces. 4 GiB took 0.9 s in all in blocks of any size from 4 GiB
+/// down to 32 MiB, and 2.3 s in blocks of 16.
+constexpr std::size_t kPinned = std::size_t{64} << 20;
+std::size_t pinned_at_most(ggml_backend_buffer_type_t) { return kPinned; }
 
 /// What a read past the page cache has to start and end on, and its buffer.
 constexpr std::uint64_t kBlock = 4096;
@@ -523,6 +534,33 @@ bool Loader::load(const std::vector<Weight>& weights) {
         said_ += (said_.empty() ? "" : ", ") + format::bytes(lane->bytes) + " to " + lane->name + " in " + seconds + " s";
     }
     return !stopped && error_.empty();
+}
+
+PinnedInPieces::PinnedInPieces()
+    : PinnedInPieces([] {
+          std::vector<ggml_backend_buffer_type*> kinds;
+          for (std::size_t at = 0; at < ggml_backend_dev_count(); ++at) {
+              kinds.push_back(ggml_backend_dev_host_buffer_type(ggml_backend_dev_get(at)));
+          }
+          return kinds;
+      }()) {}
+
+PinnedInPieces::PinnedInPieces(const std::vector<ggml_backend_buffer_type*>& kinds) {
+    for (ggml_backend_buffer_type* const kind : kinds) {
+        // The cards of one maker share theirs, and it is changed once.
+        if (kind == nullptr || kind->iface.get_max_size == &pinned_at_most
+            || ggml_backend_buft_get_max_size(kind) <= kPinned) {
+            continue;
+        }
+        changed_.push_back({kind, kind->iface.get_max_size});
+        kind->iface.get_max_size = &pinned_at_most;
+    }
+}
+
+PinnedInPieces::~PinnedInPieces() {
+    for (const Changed& changed : changed_) {
+        changed.kind->iface.get_max_size = changed.was;
+    }
 }
 
 }  // namespace crucible::weights

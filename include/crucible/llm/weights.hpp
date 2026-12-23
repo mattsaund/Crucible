@@ -16,6 +16,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -24,6 +25,7 @@
 
 #include "crucible/llm/chat_model.hpp"
 
+struct ggml_backend_buffer_type;
 struct ggml_tensor;
 
 namespace crucible::weights {
@@ -102,6 +104,33 @@ private:
     bool             used_ = false;
     std::vector<Weight> given_;
     Loader*          before_ = nullptr;
+};
+
+/// While this lives, memory a card reads for itself is asked of its driver in
+/// pieces of 64 MiB, or of one weight where that is larger, and not in blocks
+/// of 4 GiB.
+///
+/// It is where the layers left on the processor go when a card has the others.
+/// The driver has the kernel find it every page of a block in one call, and
+/// nothing else in the program gets memory until that returns, the window's
+/// next frame included: 825 ms for a block of 4 GiB on this machine, 13 for
+/// one of 64 MiB, and as long in all either way.
+class PinnedInPieces {
+public:
+    /// Every card's own kind of it.
+    PinnedInPieces();
+    explicit PinnedInPieces(const std::vector<ggml_backend_buffer_type*>& kinds);
+    ~PinnedInPieces();
+
+    PinnedInPieces(const PinnedInPieces&)            = delete;
+    PinnedInPieces& operator=(const PinnedInPieces&) = delete;
+
+private:
+    struct Changed {
+        ggml_backend_buffer_type* kind = nullptr;
+        std::size_t (*was)(ggml_backend_buffer_type*) = nullptr;
+    };
+    std::vector<Changed> changed_;
 };
 
 }  // namespace crucible::weights

@@ -594,6 +594,8 @@ FetchContent_MakeAvailable(llama)
 # Weights are read by a loader of Crucible's own, where this llama.cpp lets it.
 include(${CMAKE_CURRENT_LIST_DIR}/CrucibleLlama.cmake)
 crucible_take_weight_loading("${llama_SOURCE_DIR}" CRUCIBLE_OWN_WEIGHTS)
+# And one kept on the processor is mapped without holding the window still.
+crucible_map_in_pieces("${llama_SOURCE_DIR}")
 
 # llama, ggml, ggml-base and every backend module, stripped of their version
 # suffixes. Safe in the monolithic build too, where all of them are static

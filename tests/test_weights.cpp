@@ -7,9 +7,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
+#include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml.h>
 #include <llama.h>
@@ -86,6 +88,52 @@ TEST(weights_are_cut_into_stretches_that_hold_each_byte_once) {
 
     CHECK(weights::stretches_of({}, 4096).empty());
     CHECK(weights::stretches_of({weight_at(0, 8, 0)}, 4096).empty());
+}
+
+TEST(memory_for_a_card_to_read_comes_in_pieces_while_its_weights_are_placed) {
+    // The processor's own kind stands in for a card's: what is asked of
+    // either is up to the largest block it says it comes in.
+    ggml_backend_buffer_type_t kind = ggml_backend_cpu_buffer_type();
+    // Eight weights of 20 MiB, and one of 100 that no piece holds.
+    const auto largest = [kind](std::size_t& blocks) {
+        ggml_init_params room{};
+        room.mem_size    = ggml_tensor_overhead() * 16;
+        room.no_alloc    = true;
+        ggml_context* of = ggml_init(room);
+        for (int i = 0; i < 8; ++i) {
+            ggml_new_tensor_1d(of, GGML_TYPE_I8, 20LL << 20);
+        }
+        ggml_tensor*          big    = ggml_new_tensor_1d(of, GGML_TYPE_I8, 100LL << 20);
+        ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors_from_buft(of, kind);
+        CHECK(buffer != nullptr);
+        std::set<ggml_backend_buffer_t> all;
+        std::size_t                     most = 0;
+        for (ggml_tensor* one = ggml_get_first_tensor(of); one != nullptr; one = ggml_get_next_tensor(of, one)) {
+            CHECK(one->data != nullptr);
+            all.insert(one->buffer);
+            most = std::max(most, one == big ? 0 : ggml_backend_buffer_get_size(one->buffer));
+        }
+        blocks = all.size();
+        ggml_backend_buffer_free(buffer);
+        ggml_free(of);
+        return most;
+    };
+    std::size_t blocks = 0;
+    CHECK(largest(blocks) >= std::size_t{260} << 20);
+    CHECK_EQ(blocks, std::size_t{1});
+    {
+        // Named twice, as two cards of one maker name theirs.
+        const weights::PinnedInPieces pieces({kind, nullptr, kind});
+        CHECK(largest(blocks) <= std::size_t{64} << 20);
+        CHECK_EQ(blocks, std::size_t{4});
+        {
+            const weights::PinnedInPieces within({kind});
+        }
+        CHECK(largest(blocks) <= std::size_t{64} << 20);
+    }
+    // And as it was after, for whatever else asks for some.
+    CHECK(largest(blocks) >= std::size_t{260} << 20);
+    CHECK_EQ(blocks, std::size_t{1});
 }
 
 TEST(the_weights_loaded_are_the_ones_in_the_file) {

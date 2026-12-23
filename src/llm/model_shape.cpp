@@ -89,11 +89,11 @@ std::vector<bool> sliding_blocks(const gguf::File& gguf, const std::string& arch
 
     std::uint64_t every = 0;
     if (stated != nullptr) {
-        const std::vector<std::uint64_t> stated = unsigned_values(gguf, key);
-        if (stated.empty()) {
+        const std::vector<std::uint64_t> values = unsigned_values(gguf, key);
+        if (values.empty()) {
             return sliding;
         }
-        every = stated.front();
+        every = values.front();
     } else {
         static constexpr std::pair<std::string_view, std::uint64_t> kDefaults[] = {
             {"gpt-oss", 2}, {"gemma2", 2}, {"gemma3", 6}, {"cohere2", 4},
@@ -339,15 +339,15 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
             into.has_projection = true;
             // ne[1] of the K projection is n_head_kv * head_dim -- the cached
             // width per token, read without needing either factor.
-            if (suffix == "attn_k.weight" && ne != nullptr) {
+            if (suffix == "attn_k.weight") {
                 into.k_width = static_cast<std::uint64_t>(ne[1]);
-            } else if (suffix == "attn_v.weight" && ne != nullptr) {
+            } else if (suffix == "attn_v.weight") {
                 into.v_width = static_cast<std::uint64_t>(ne[1]);
             }
         }
         if (suffix.substr(0, 4) == "ssm_") {
             into.has_recurrent = true;
-            if (suffix == "ssm_conv1d.weight" && ne != nullptr) {
+            if (suffix == "ssm_conv1d.weight") {
                 into.conv_width    = static_cast<std::uint64_t>(ne[0]);
                 into.conv_channels = static_cast<std::uint64_t>(ne[1]);
             }

@@ -260,6 +260,9 @@ target_link_libraries(crucible_core
 # llama-ext.h, llama.cpp's staging header: the only place it says what a load
 # would put on each card. See measured_need in src/llm/model_host.cpp.
 target_include_directories(crucible_core SYSTEM PRIVATE "${llama_SOURCE_DIR}/src")
+# ggml-backend-impl.h, ggml's own: how large a block of a card's kind of memory
+# is asked for. See PinnedInPieces in src/llm/weights.cpp.
+target_include_directories(crucible_core SYSTEM PRIVATE "${llama_SOURCE_DIR}/ggml/src")
 # Pictures, for a model on this machine that has a projector beside it. See
 # LoadedModel::chat_with_pictures.
 if(TARGET mtmd)
