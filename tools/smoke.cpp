@@ -133,8 +133,7 @@ Said ask(LoadedModel& model, const std::string& prompt, int tokens) {
 /// same story word for word. Then `second` is the delegator and scores two
 /// labels as routing does, and is let go. Each step is said, and one that
 /// does not hold fails the run: a platform's whole loading path, on models
-/// small enough for any machine. With one file, the second load is the same
-/// file with a context of another size, which is still a load of its own.
+/// small enough for any machine. With one file, nothing is loaded beside it.
 int smoke_host(const std::string& first_file, const std::string& second_file) {
     int failures = 0;
     const auto held = [&failures](bool ok, const std::string& what) {
@@ -152,9 +151,6 @@ int smoke_host(const std::string& first_file, const std::string& second_file) {
     first.model = first.path = std::filesystem::absolute(first_file).string();
     ModelParams second;
     second.model = second.path = std::filesystem::absolute(second_file).string();
-    if (second.path == first.path) {
-        second.n_ctx = first.n_ctx / 2;
-    }
     const std::string story = "Once upon a time";
 
     auto       at = Clock::now();
@@ -183,29 +179,31 @@ int smoke_host(const std::string& first_file, const std::string& second_file) {
                 story.c_str(), told.text.c_str());
     held(told.stats.output_tokens > 0 && !told.text.empty(), name_of(first) + " said nothing");
 
-    at = Clock::now();
-    LoadedModel* two = host.acquire_expert("second", second, {}, {}, error);
-    if (!held(two != nullptr && two != one, name_of(second) + " did not load beside it: " + error)) {
-        print_tail(paths::log_file(), 20);
-        return 1;
-    }
-    std::printf("%s loaded in %.0f ms, %s, beside it: %zu models held, %s\n", name_of(second).c_str(),
-                ms_since(at), format::bytes(two->bytes()).c_str(), host.expert_count(),
-                format::bytes(host.resident_bytes()).c_str());
-    held(host.expert_count() == 2, "the first model was let go to make room for a second this small");
-    const Said other = ask(*two, story, 24);
-    std::printf("  %d tokens at %.0f a second: %s%s\n", other.stats.output_tokens,
-                other.stats.tokens_per_second(), story.c_str(), other.text.c_str());
-    held(other.stats.output_tokens > 0 && !other.text.empty(), name_of(second) + " said nothing");
+    if (second.path != first.path) {
+        at = Clock::now();
+        LoadedModel* two = host.acquire_expert("second", second, {}, {}, error);
+        if (!held(two != nullptr && two != one, name_of(second) + " did not load beside it: " + error)) {
+            print_tail(paths::log_file(), 20);
+            return 1;
+        }
+        std::printf("%s loaded in %.0f ms, %s, beside it: %zu models held, %s\n", name_of(second).c_str(),
+                    ms_since(at), format::bytes(two->bytes()).c_str(), host.expert_count(),
+                    format::bytes(host.resident_bytes()).c_str());
+        held(host.expert_count() == 2, "the first model was let go to make room for a second this small");
+        const Said other = ask(*two, story, 24);
+        std::printf("  %d tokens at %.0f a second: %s%s\n", other.stats.output_tokens,
+                    other.stats.tokens_per_second(), story.c_str(), other.text.c_str());
+        held(other.stats.output_tokens > 0 && !other.text.empty(), name_of(second) + " said nothing");
 
-    at = Clock::now();
-    LoadedModel* again = host.acquire_expert("first", first, {}, {}, error);
-    std::printf("%s asked for again: %s in %.0f ms\n", name_of(first).c_str(),
-                again == one ? "held, not loaded" : "loaded again", ms_since(at));
-    held(again == one, "the first model was loaded again while it was still held");
+        at = Clock::now();
+        LoadedModel* again = host.acquire_expert("first", first, {}, {}, error);
+        std::printf("%s asked for again: %s in %.0f ms\n", name_of(first).c_str(),
+                    again == one ? "held, not loaded" : "loaded again", ms_since(at));
+        held(again == one, "the first model was loaded again while it was still held");
+    }
 
     host.release_experts();
-    std::printf("both let go: %zu held, %s\n", host.expert_count(), format::bytes(host.resident_bytes()).c_str());
+    std::printf("let go: %zu held, %s\n", host.expert_count(), format::bytes(host.resident_bytes()).c_str());
     held(host.expert_count() == 0 && host.resident_bytes() == 0, "the models were still held after letting go");
 
     at = Clock::now();

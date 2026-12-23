@@ -9,89 +9,99 @@
 # Crucible fetches it once a day and runs on it from the next start. See
 # include/crucible/runtime/llama_versions.hpp.
 #
-# Run by hand from the Actions tab, with the llama.cpp tag (b13000) and, if
-# not the latest, the Crucible release to build it for. It goes out as a
-# pre-release of its own, runtime-<version>-<tag>: never Latest, and never
-# offered as an update to Crucible itself (src/app/update.cpp passes over
-# every tag that is not a version).
+# Every night it looks at llama.cpp's newest stable release, and builds it for
+# the latest Crucible when that one bundles an older llama.cpp and has none
+# published yet. Most nights there is nothing to do, which takes a few
+# seconds. .github/scripts/llama-which.sh decides, and says why. (GitHub turns
+# a schedule off after sixty days without a commit. The Actions tab turns it
+# on again.)
 #
-# The next Crucible release has to bundle a llama.cpp at least this new, or
-# the people on this one would go back to an older one when they update:
-# release.yml checks.
+# Or by hand, from the Actions tab: any llama.cpp, for any Crucible release.
+#
+# Nobody looks at what a night built before the app takes it, so it has to
+# pass Crucible's own tests on every system it is published for, and answer
+# with two small models. What still gets through is caught where it runs: a
+# runtime that takes Crucible down on somebody's card is gone back from at the
+# next start (include/crucible/runtime/trial.hpp).
+#
+# A llama.cpp that changed something the release's source calls does not
+# build, and is not published. Its fix goes in packaging/runtime/patches, on
+# main, and the next night takes it from there.
+#
+# It goes out as a pre-release of its own, runtime-<version>-<tag>: never
+# Latest, and never offered as an update to Crucible itself (src/app/update.cpp
+# passes over every tag that is not a version).
 name: llama.cpp runtime
 
 on:
+  schedule:
+    - cron: '43 4 * * *'
   workflow_dispatch:
     inputs:
       llama_tag:
-        description: The llama.cpp tag, like b13000
-        required: true
+        description: The llama.cpp to build, b13368 or v1.2.0 (empty for its newest stable release)
+        required: false
         type: string
       crucible:
-        description: The Crucible release to build it for, like v1.6.0 (empty for the latest)
+        description: The Crucible release to build it for, like v1.8.0 (empty for the latest)
         required: false
         type: string
 
+# contents, to publish. actions, to read what earlier nights came to.
 permissions:
   contents: write
+  actions: read
+
+# One at a time: two would publish to the same release.
+concurrency:
+  group: llama-runtime
+  cancel-in-progress: false
 
 jobs:
   which:
-    name: Which Crucible
+    name: Which one, for which Crucible
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
-      crucible: ${{ steps.which.outputs.crucible }}
+      go: ${{ steps.which.outputs.go }}
       version: ${{ steps.which.outputs.version }}
       sha: ${{ steps.which.outputs.sha }}
+      llama_tag: ${{ steps.which.outputs.llama_tag }}
+      title: ${{ steps.which.outputs.title }}
     steps:
+      - uses: actions/checkout@v7
+
+      # bash named, for its pipefail: tee would hide that the script failed.
       - id: which
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          ON: ${{ github.event_name }}
           LLAMA_TAG: ${{ inputs.llama_tag }}
           CRUCIBLE: ${{ inputs.crucible }}
-        run: |
-          [[ "$LLAMA_TAG" =~ ^b[0-9]+$ ]] || { echo "::error::$LLAMA_TAG is not a llama.cpp tag (b and a number)"; exit 1; }
-          gh api "repos/ggml-org/llama.cpp/git/ref/tags/$LLAMA_TAG" > /dev/null \
-            || { echo "::error::llama.cpp has no tag $LLAMA_TAG"; exit 1; }
-          crucible="$CRUCIBLE"
-          if [ -z "$crucible" ]; then
-            crucible="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
-          fi
-          [[ "$crucible" =~ ^v[0-9] ]] || { echo "::error::$crucible is not a Crucible release"; exit 1; }
-          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$crucible" --jq .sha)"
-          # A release from before runtimes of their own has nothing to load one.
-          gh api "repos/$GITHUB_REPOSITORY/contents/packaging/runtime/core.sh?ref=$sha" > /dev/null 2>&1 \
-            || { echo "::error::Crucible $crucible is older than runtimes of their own"; exit 1; }
-          # What it bundles needs no runtime of its own.
-          bundled="$(gh api "repos/$GITHUB_REPOSITORY/contents/cmake/CrucibleDependencies.cmake?ref=$sha" \
-                       --jq .content | base64 -d | grep -m1 'CRUCIBLE_LLAMA_TAG' \
-                       | sed -E 's/.*CRUCIBLE_LLAMA_TAG[[:space:]]+([^[:space:])]+).*/\1/')"
-          if [ "${LLAMA_TAG#b}" -le "${bundled#b}" ]; then
-            echo "::error::Crucible $crucible already runs llama.cpp $bundled"
-            exit 1
-          fi
-          echo "crucible=$crucible" >> "$GITHUB_OUTPUT"
-          echo "version=${crucible#v}" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "llama.cpp $LLAMA_TAG for Crucible $crucible ($sha), which bundles $bundled"
+        run: bash .github/scripts/llama-which.sh | tee -a "$GITHUB_OUTPUT"
 
   backends:
     name: Backends
     needs: which
+    if: needs.which.outputs.go == 'true'
     uses: ./.github/workflows/runtimes.yml
     with:
-      llama_tag: ${{ inputs.llama_tag }}
+      llama_tag: ${{ needs.which.outputs.llama_tag }}
       ref: ${{ needs.which.outputs.sha }}
 
-  # The program, built with it, on each system. A model loads and answers on
-  # it before anything is published: llama.cpp changes what Crucible calls
-  # often enough that a tag that builds is not one that works.
+  # The program, built with it, on each system, and held to the release's own
+  # tests: llama.cpp changes what Crucible calls often enough that one that
+  # builds is not one that works.
+  #
+  # The name says which Crucible and which llama.cpp. llama-which.sh reads it
+  # off earlier runs, to leave alone what failed twice.
   program:
-    name: Crucible on it (${{ matrix.platform }})
+    name: Crucible ${{ needs.which.outputs.version }} on ${{ needs.which.outputs.llama_tag }} (${{ matrix.platform }})
     needs: [which, backends]
     # Whatever backends built: a GPU's that failed is not published, and the
     # app compiles that one. The processor's is needed for the check below.
-    if: ${{ !cancelled() && needs.which.result == 'success' }}
+    if: ${{ !cancelled() && needs.which.outputs.go == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -100,11 +110,29 @@ jobs:
           - { platform: macos-arm64, runs-on: macos-latest }
           - { platform: windows-x64, runs-on: windows-latest }
     runs-on: ${{ matrix.runs-on }}
-    timeout-minutes: 90
+    timeout-minutes: 120
+    env:
+      LLAMA_TAG: ${{ needs.which.outputs.llama_tag }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.which.outputs.sha }}
+
+      # What the newer llama.cpp needs changed in it, kept on main: see
+      # packaging/runtime/patches/README.md.
+      - uses: actions/checkout@v7
+        with:
+          path: main
+          sparse-checkout: packaging/runtime
+
+      - name: Its patches
+        shell: bash
+        env:
+          VERSION: ${{ needs.which.outputs.version }}
+        run: |
+          bash main/packaging/runtime/patch.sh "$VERSION" "$LLAMA_TAG" .
+          rm -rf main
+          git status --short
 
       - name: Window headers
         if: runner.os == 'Linux'
@@ -115,22 +143,29 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
 
       # As the installers are built (build.yml), with the newer llama.cpp, and
-      # the smoke tool for the check.
+      # the tests and the smoke tool beside it.
       - name: Configure
         shell: bash
-        env:
-          LLAMA_TAG: ${{ inputs.llama_tag }}
         run: |
           extra=()
           if [ "$RUNNER_OS" = Windows ]; then
             extra=(-G Ninja -DCRUCIBLE_PRECOMPILE_HEADERS=OFF)
           fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCRUCIBLE_BACKEND_DL=ON \
-                -DCRUCIBLE_BUILD_TESTS=OFF -DCRUCIBLE_BUILD_TOOLS=ON \
+                -DCRUCIBLE_BUILD_TESTS=ON -DCRUCIBLE_BUILD_TOOLS=ON \
                 -DCRUCIBLE_LLAMA_TAG_OVERRIDE="$LLAMA_TAG" "${extra[@]}"
 
       - name: Build
         run: cmake --build build --config Release --parallel 4
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Crucible's tests
+        env:
+          CRUCIBLE_PYTHON: python
+        run: ctest --test-dir build -C Release --output-on-failure -V
 
       - name: The processor's backend for it
         uses: actions/download-artifact@v8
@@ -155,13 +190,15 @@ jobs:
             6151b1929d7f5aa3385d9ddef3393e55587c0a55de661562322bc51dfda93a04
 
       # The processor's backend where this llama.cpp's go, and the model host
-      # loads, asks, swaps and loads again on it. See tools/smoke.cpp.
-      - name: A model loads and answers on it
+      # loads, asks, swaps and loads again on it. See tools/smoke.cpp. Then
+      # every test that needs a model, where the release has a way to ask for
+      # those (1.7.1 and older name them one by one in their build.yml).
+      - name: Models load and answer on it
         shell: bash
         env:
+          CRUCIBLE_PYTHON: python
           XDG_DATA_HOME: ${{ runner.temp }}/crucible-data
           XDG_CONFIG_HOME: ${{ runner.temp }}/crucible-config
-          LLAMA_TAG: ${{ inputs.llama_tag }}
         run: |
           # The folder as Git Bash names it on Windows (cygpath), as it is
           # everywhere else: the same folder the smoke tool reads.
@@ -174,6 +211,9 @@ jobs:
           (cd "$backends" && tar -xzf "$archive")
           printf '{"cpu": {"llama_tag": "%s", "source": "downloaded"}}\n' "$LLAMA_TAG" > "$backends/manifest.json"
           build/bin/crucible-smoke --host tiny-models/stories260K-f32.gguf tiny-models/stories15M-q4_0.gguf
+          if grep -q MODEL_TEST tests/harness.hpp; then
+            CRUCIBLE_TEST_MODEL=tiny-models/stories15M-q4_0.gguf build/bin/crucible_tests --models
+          fi
 
       - name: The runtime
         shell: bash
@@ -185,11 +225,11 @@ jobs:
           path: dist/*.tar.gz
 
   # Whatever built: a system whose program failed is not offered this one,
-  # and its people stay on what they have.
+  # and its people stay on what they have. The next night tries that one again.
   publish:
     name: Publish
     needs: [which, backends, program]
-    if: ${{ !cancelled() && needs.which.result == 'success' }}
+    if: ${{ !cancelled() && needs.which.outputs.go == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -197,16 +237,31 @@ jobs:
           path: artifacts
 
       - name: A pre-release of its own
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          LLAMA_TAG: ${{ inputs.llama_tag }}
+          LLAMA_TAG: ${{ needs.which.outputs.llama_tag }}
           VERSION: ${{ needs.which.outputs.version }}
           SHA: ${{ needs.which.outputs.sha }}
+          TITLE: ${{ needs.which.outputs.title }}
         run: |
           tag="runtime-$VERSION-$LLAMA_TAG"
           files="$(find artifacts -type f \( -name 'runtime-*.tar.gz' -o -name 'runtime-*.recipe' \))"
           echo "$files"
-          echo "$files" | grep -q 'runtime-core-' || { echo "::error::no system's program built"; exit 1; }
+          if ! grep -q 'runtime-core-' <<< "$files"; then
+            # Nothing to load them, and they took an hour and a half: kept in
+            # the draft runtimes.yml looks in first, for the next try.
+            gh release view runtimes-staging --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 \
+              || gh release create runtimes-staging --repo "$GITHUB_REPOSITORY" --draft \
+                   --title "Runtimes for the next release" \
+                   --notes "Built on next when llama.cpp moved, for the next release to take. Never published."
+            if [ -n "$files" ]; then
+              # shellcheck disable=SC2086
+              gh release upload runtimes-staging --repo "$GITHUB_REPOSITORY" --clobber $files
+            fi
+            echo "::error::Crucible $VERSION does not work with llama.cpp $LLAMA_TAG on any system. packaging/runtime/patches/README.md says how to fix that."
+            exit 1
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # shellcheck disable=SC2086
             gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber $files
@@ -214,7 +269,7 @@ jobs:
             # shellcheck disable=SC2086
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
               --prerelease --latest=false \
-              --title "llama.cpp $LLAMA_TAG for Crucible $VERSION" \
-              --notes "llama.cpp $LLAMA_TAG for Crucible $VERSION, without a new Crucible. Settings, Runtimes lists it; with Auto-update on, Crucible fetches it and runs on it from the next start." \
+              --title "$TITLE" \
+              --notes "$TITLE, without a new Crucible. Settings, Runtimes lists it. With Auto-update on, Crucible fetches it and runs on it from the next start." \
               $files
           fi
