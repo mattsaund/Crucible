@@ -46,6 +46,20 @@ bool contains(std::string_view haystack, std::string_view needle) {
     return haystack.find(needle) != std::string_view::npos;
 }
 
+/// Whether `text` has `word` standing by itself, and not only in a name: the
+/// "context" of "context window", and not that of "repetition_context_size".
+bool has_word(std::string_view text, std::string_view word) {
+    const auto of_a_name = [text](std::size_t at) {
+        return at < text.size() && (std::isalnum(static_cast<unsigned char>(text[at])) != 0 || text[at] == '_');
+    };
+    for (std::size_t at = text.find(word); at != std::string_view::npos; at = text.find(word, at + 1)) {
+        if ((at == 0 || !of_a_name(at - 1)) && !of_a_name(at + word.size())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string_view trimmed(std::string_view text) {
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
         text.remove_prefix(1);
@@ -425,10 +439,12 @@ std::string openai_body(std::string_view model, const ChatRequest& request,
             // By both names it goes by: MLX, vLLM and most say the first,
             // llama.cpp's own server and what is made of it the second.
             body["repetition_penalty"] = tidy(request.params.repeat_penalty);
-            body["repeat_penalty"]     = tidy(request.params.repeat_penalty);
-            if (request.params.repeat_last_n > 0) {
-                body["repetition_context_size"] = request.params.repeat_last_n;
-                body["repeat_last_n"]           = request.params.repeat_last_n;
+            if (!quirks.one_penalty) {
+                body["repeat_penalty"] = tidy(request.params.repeat_penalty);
+                if (request.params.repeat_last_n > 0) {
+                    body["repetition_context_size"] = request.params.repeat_last_n;
+                    body["repeat_last_n"]           = request.params.repeat_last_n;
+                }
             }
         }
         if (quirks.same_lots) {
@@ -914,8 +930,9 @@ bool over_context(std::string_view message) {
         return std::any_of(phrases.begin(), phrases.end(),
                            [&said](const char* phrase) { return contains(said, phrase); });
     };
-    return (contains(said, "context") && any({"max_tokens", "maximum context", "context length", "context window",
-                                              "context size", "completion"}))
+    return (has_word(said, "context") && (any({"max_tokens", "maximum context", "context length", "context window",
+                                               "context size"})
+                                          || has_word(said, "completion")))
         // As mistral.rs, LiteRT-LM and Transformers put it, and then Claude,
         // Grok and Groq.
         || any({"kv cache capacity", "maximum number of tokens allowed", "max-model-len", "prompt is too long",
@@ -997,6 +1014,21 @@ bool adapt(Quirks& quirks, std::string_view kind, std::string_view message) {
     }
     if (contains(said, "stream_options") || contains(said, "include_usage")) {
         learn(quirks.no_stream_usage);
+    }
+    // One on this machine that takes no field it does not know: without the
+    // other names of the repetition penalty, or without any of what OpenAI
+    // has no setting for. What is wrong with a value is for the user to hear.
+    const auto any = [&said](std::initializer_list<const char*> phrases) {
+        return std::any_of(phrases.begin(), phrases.end(),
+                           [&said](const char* phrase) { return contains(said, phrase); });
+    };
+    if (quirks.local_sampling && any({"not permitted", "not supported", "unsupported", "unexpected", "unknown", "unrecognized"})) {
+        if (any({"repetition_penalty", "top_k", "min_p"})) {
+            quirks.local_sampling = false;
+            changed               = true;
+        } else if (any({"repeat_penalty", "repeat_last_n", "repetition_context_size"})) {
+            learn(quirks.one_penalty);
+        }
     }
     // The field a local server is told to switch thinking with, refused.
     if (contains(said, "chat_template_kwargs") || contains(said, "enable_thinking")) {

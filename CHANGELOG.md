@@ -9,7 +9,7 @@ now installs it and keeps your config, models and history.
 ## Unreleased
 
 Models that load in half the time, a window that starts at once and does not
-freeze, experts that no longer go round in circles, thirteen more runtimes to
+freeze, experts that no longer go round in circles, fourteen more runtimes to
 choose from, and the terminal brought up to the app.
 
 - **A model split over several cards loads to all of them at once.** They were
@@ -182,9 +182,9 @@ choose from, and the terminal brought up to the app.
 - **A new runtime is on trial until a model has answered on it.** If it takes
   Crucible down, the next start goes back to the one before and says so. Ones
   no longer used are deleted.
-- **Thirteen more runtimes to choose from.** Settings, Runtimes has SmaLLM,
+- **Fourteen more runtimes to choose from.** Settings, Runtimes has SmaLLM,
   llama.cpp's own server, KoboldCpp, llamafile, Ollama, mistral.rs,
-  Transformers, vLLM, SGLang, LMDeploy, ExLlamaV3, LiteRT-LM and OpenVINO
+  Transformers, vLLM, SGLang, LMDeploy, MAX, ExLlamaV3, LiteRT-LM and OpenVINO
   beside llama.cpp and MLX. Each has a version of its own and is installed,
   updated and deleted by itself.
   None of them waits for a new Crucible. One that does not run on your machine
@@ -194,7 +194,7 @@ choose from, and the terminal brought up to the app.
   first time they start, which takes a minute or two and is said while it goes
   on.
 - **Models from Hugging Face run as they are.** A folder of Safetensors runs on
-  mistral.rs, Transformers, vLLM, SGLang or LMDeploy, and an EXL3 model on
+  mistral.rs, Transformers, vLLM, SGLang, LMDeploy or MAX, and an EXL3 model on
   ExLlamaV3, with nothing to convert first. Google's LiteRT files run on
   LiteRT-LM, and Intel's OpenVINO models on Intel graphics or any processor.
 - **Experts call their tools the way their model was trained to on every

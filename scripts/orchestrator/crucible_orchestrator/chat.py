@@ -637,7 +637,8 @@ def unanswered(shown, parsed, ran_out, spent=True, halfway=False):
     asked_to_act = bool(call) and call.get("kind") in PROJECT_VERBS
     asked_to_search = bool(parsed.get("search"))
     if parsed.get("attempted") == "call":
-        return "wrote a tool call that could not be read"
+        return ("was still writing a tool call when %s ran out. Raise it in Settings, Generation" % ran_out
+                if ran_out else "wrote a tool call that could not be read")
     if shown and not asked_to_act and not asked_to_search:
         return ""
     if asked_to_act and not spent:
@@ -1308,6 +1309,17 @@ class Turn:
                     continue
             else:
                 parsed = self.core.call("tools.parse", {"answer": answer, "reasoning": reasoning}) or {}
+                if workshop and ran_out and parsed.get("attempted") == "call":
+                    # The same call from a runtime that leaves it in the words:
+                    # the half of it comes off, and what was said before stays.
+                    earlier = earlier if reviewing else paragraphs(earlier, parsed.get("prose") or "")
+                    self.show(reply=earlier)
+                    shown = earlier
+                    self.said_call(log, answer, None)
+                    self.answered(log, None, CUT_OFF)
+                    if cuts > NUDGES:
+                        break
+                    continue
             self.before_call = parsed.get("prose")
             call = (parsed.get("call") or {}) if workshop else {}
             kind = call.get("kind", "")

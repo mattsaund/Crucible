@@ -85,6 +85,8 @@ struct Quirks {
                                      ///< a server whose own default is short
     bool local_sampling    = false;  ///< a server on this machine, given top_k,
                                      ///< min_p and the repetition penalty too
+    bool one_penalty       = false;  ///< takes that penalty by one of its names
+                                     ///< and refuses the rest: MAX
     bool effort_switches   = false;  ///< hears no switch for thinking but the
                                      ///< effort "none": Ollama
     bool same_lots         = false;  ///< writes the same reply to the same prompt

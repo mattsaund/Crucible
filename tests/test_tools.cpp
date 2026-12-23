@@ -1061,7 +1061,7 @@ TEST(a_call_written_as_a_tag_of_the_tools_name_is_the_call_or_is_said_to_be_none
     // front of it. The tag stood as its answer, and no file was made.
     using tools::ToolKind;
     using tools::call_in_text;
-    using tools::starts_a_call;
+    using tools::start_of_a_call;
     for (const char* const close : {">", "/>", " />", "></write_file>", ">\n</write_file>\n"}) {
         const auto found = call_in_text(std::string("Writing it.\n<write_file path=\"facts.txt\" content=\"1. The Earth's <b>oceans</b>\n2. Fish\"") + close);
         CHECK(found.has_value());
@@ -1086,18 +1086,23 @@ TEST(a_call_written_as_a_tag_of_the_tools_name_is_the_call_or_is_said_to_be_none
           "<write_file path=\"a.txt\" content=\"x\">\nI made the file.", "<write_file>\n<path>a.txt</path>\n</write_file>",
           "<write_file path=a.txt>", "<write_file", "<write_file path=\"a.txt\">", "<read_file path=\"\">"}) {
         CHECK(!call_in_text(text).has_value());
-        CHECK(starts_a_call(text));
+        CHECK(start_of_a_call(text) != std::string_view::npos);
     }
     // And these are words, or a page.
     for (const char* const text : {"", "Just an answer.", "A tag like <write_file path=\"a.txt\"> is what it writes.",
                                    "```\n<write_file path=\"a.txt\" content=\"x\">\n```", "<write_files path=\"a.txt\">",
                                    "<git status=\"x\">", "<click>", "<note>Buy milk</note>", "a < b"}) {
         CHECK(!call_in_text(text).has_value());
-        CHECK(!starts_a_call(text));
+        CHECK(start_of_a_call(text) == std::string_view::npos);
     }
     for (const char* const text : {"<tool_call>", "<|tool_call_start|>[", "x <function=", "to=functions.read_file"}) {
-        CHECK(starts_a_call(text));
+        CHECK(start_of_a_call(text) != std::string_view::npos);
     }
+    // What was said before it is what the expert said.
+    CHECK_EQ(start_of_a_call("Here it is.\n<tool_call>\n<function=write_file>"), std::size_t{12});
+    CHECK_EQ(start_of_a_call("Reading it.<|start|>assistant<|channel|>commentary to=functions.read_file<|message|>{\"pa"),
+             std::size_t{11});
+    CHECK_EQ(start_of_a_call("<|channel|>commentary to=functions.read_file"), std::size_t{0});
 }
 
 TEST(the_second_of_two_calls_a_model_spelled_out_keeps_its_arguments_to_itself) {

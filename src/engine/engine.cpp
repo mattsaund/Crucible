@@ -2148,11 +2148,11 @@ runner::Placement Engine::runner_place(const runner::Runner& runner, const Model
             first.push_back(slot(index));
         }
     }
-    std::vector<runner::Card> cards = runner::usable(runner, runner::cards_here(first));
+    std::vector<runner::Card> cards = runner::cards_here(first);
     if (gpu.mode == "single" && cards.size() > 1 && !first.front().empty()) {
-        cards.resize(1);
+        cards.resize(1);   // and no other, where the runtime cannot use that one
     }
-    return runner::place(runner_bytes(runner, params), cards, runner.divides);
+    return runner::place(runner_bytes(runner, params), runner::usable(runner, std::move(cards)), runner.divides);
 }
 
 ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, const ModelParams& params,
@@ -2212,7 +2212,9 @@ ChatModel* Engine::serve_on(const runner::Runner& runner, const ExpertId& id, co
             ask.cards = place.cards;
         }
         if (ask.cards.empty() && runner.card_only) {
-            error = what + " runs on a graphics card and not on the processor";
+            const bool another = params.n_gpu_layers != 0 && !runner::usable(runner, runner::cards_here()).empty();
+            error = what + (another ? " does not run on the one card chosen under Settings, Hardware"
+                                    : " runs on a graphics card and not on the processor");
             return nullptr;
         }
         if (ask.cards.empty() && runner.source != runner::Source::Trainer) {

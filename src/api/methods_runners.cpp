@@ -46,7 +46,8 @@ json listing(const Scene& scene) {
     json rows = json::array();
     for (const runner::Runner& one : runner::catalog()) {
         // What it is good for, and what may be a surprise on this machine.
-        const std::string about = std::string(one.about) + (runner::passes_card_by(one) ? ", on the processor here" : "");
+        const std::string where = runner::surprise_here(one);
+        const std::string about = std::string(one.about) + (where.empty() ? "" : ", ") + where;
         json row{{"id", one.id},       {"name", one.name},     {"about", about}, {"page", one.page},
                  {"terms", one.terms}, {"formats", formats_of(one)}, {"runs", runs_of(one.id, scene.config)}};
         if (one.source == runner::Source::BuiltIn) {

@@ -37,6 +37,7 @@
 #include "crucible/tools/native_tools.hpp"
 #include "crucible/tools/web_search.hpp"
 #include "crucible/tools/workshop.hpp"
+#include "crucible/util/format.hpp"
 #include "crucible/util/text.hpp"
 
 namespace crucible {
@@ -293,8 +294,11 @@ json Engine::parse_reply(const json& params) {
         }
         // A call in the model's own format that could not be read. The bare
         // tag must never be left standing as what the expert answered.
-        if (attempted == tools::ToolKind::None && tools::starts_a_call(answer)) {
-            return json{{"call", nullptr}, {"attempted", "call"}, {"inline", false}, {"search", search}};
+        if (attempted == tools::ToolKind::None) {
+            if (const std::size_t at = tools::start_of_a_call(answer); at != std::string::npos) {
+                return json{{"call", nullptr}, {"attempted", "call"}, {"inline", false}, {"search", search},
+                            {"prose", format::trim(answer.substr(0, at))}};
+            }
         }
         return json{{"call", nullptr},
                     {"attempted", std::string(tools::tool_kind_name(attempted))},

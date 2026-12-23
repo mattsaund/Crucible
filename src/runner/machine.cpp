@@ -122,6 +122,9 @@ void read_nvidia(const std::string& printed, Machine& machine) {
             card.capability = major * 10 + minor;
         }
         machine.driver = std::max(machine.driver, std::atoi(cells[4].c_str()));
+        if (machine.nvidia.empty()) {
+            machine.first_capability = card.capability;
+        }
         machine.nvidia.push_back(std::move(card));
     }
     machine.cuda = cuda_of_driver(machine.driver);

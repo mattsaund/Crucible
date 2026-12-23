@@ -266,7 +266,7 @@ Every model, local or not, gets the same tools in a trusted folder:
 ### Runtimes
 
 - **Your models run on what you choose.** llama.cpp comes with Crucible and MLX
-  is there on Apple silicon. Settings, Runtimes has thirteen more.
+  is there on Apple silicon. Settings, Runtimes has fourteen more.
 
 | Runtime | Models | Runs on |
 |---|---|---|
@@ -280,6 +280,7 @@ Every model, local or not, gets the same tools in a trusted folder:
 | [vLLM](https://github.com/vllm-project/vllm) | Safetensors | NVIDIA on Linux, with gcc |
 | [SGLang](https://github.com/sgl-project/sglang) | Safetensors | NVIDIA on Linux, with g++ 15 or older |
 | [LMDeploy](https://github.com/InternLM/lmdeploy) | Safetensors | NVIDIA on Linux, with gcc |
+| [MAX](https://github.com/modular/modular) | Safetensors | NVIDIA on Linux |
 | [ExLlamaV3](https://github.com/theroyallab/tabbyAPI) | EXL3 | NVIDIA on Windows, or on Linux with gcc |
 | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | LiteRT | any graphics card, Apple silicon, or the processor |
 | [OpenVINO](https://github.com/openvinotoolkit/openvino.genai) | OpenVINO | Intel graphics or the processor, on Linux and Windows |
@@ -293,7 +294,7 @@ Every model, local or not, gets the same tools in a trusted folder:
 - llama.cpp and MLX update from the same page. A newer llama.cpp takes over at
   the next start, the way LM Studio keeps its runtimes current.
 
-![Runtimes: llama.cpp and its version, and thirteen more, each with its own install, update or delete](docs/images/runtimes.png)
+![Runtimes: llama.cpp and its version, and fourteen more, each with its own install, update or delete](docs/images/runtimes.png)
 
 ### Hardware
 

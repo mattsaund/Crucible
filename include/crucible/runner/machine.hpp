@@ -29,6 +29,10 @@ struct Machine {
     int driver = 0;   ///< the NVIDIA driver's major version: 580, or 0
     int cuda   = 0;   ///< the newest CUDA that driver runs: 130 for 13.0, or 0
 
+    /// The compute capability of the first card the driver lists, whether or
+    /// not this program is shown it, or 0: see max_uses in catalog.cpp.
+    int first_capability = 0;
+
     bool amd   = false;   ///< an AMD graphics card is here
     bool intel = false;   ///< an Intel one, or a processor's own Intel graphics
 

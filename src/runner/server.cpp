@@ -204,7 +204,7 @@ std::string telling_line(const std::deque<std::string>& lines, bool sure) {
         if (holds("out of memory") || holds("outofmemory") || holds(" [type=")) {
             rank = 4;   // the last is what a setting was refused for
         } else if (holds("see root cause above") || holds("see stack trace") || holds("process is not alive")
-                   || holds("validation error for ")) {
+                   || holds("worker crashed") || holds("validation error for ")) {
             rank = 1;   // points at another line, which says more
         } else if (holds("error: ") || holds("exception: ") || holds("error loading") || holds("unsupported")
                    || holds("not supported") || holds("unknown model")) {

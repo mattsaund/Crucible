@@ -1006,14 +1006,17 @@ std::optional<CallInText> call_in_text(std::string_view answer) {
     return std::nullopt;
 }
 
-bool starts_a_call(std::string_view answer) {
-    for (const std::string_view mark : {kBlockOpen, std::string_view("<|tool_call_start|>"), kFunctionOpen,
-                                        std::string_view("to=functions.")}) {
-        if (answer.find(mark) != std::string_view::npos) {
-            return true;
-        }
+std::size_t start_of_a_call(std::string_view answer) {
+    std::size_t first = tool_tag_from(answer, fence_lines(answer), 0);
+    for (const std::string_view mark : {kBlockOpen, std::string_view("<|tool_call_start|>"), kFunctionOpen}) {
+        first = std::min(first, answer.find(mark));
     }
-    return tool_tag_from(answer, fence_lines(answer), 0) != std::string_view::npos;
+    // gpt-oss names the tool in the header of a message, which starts before it.
+    if (const std::size_t named = answer.find("to=functions."); named < first) {
+        const std::size_t header = std::min(answer.rfind("<|start|>", named), answer.rfind("<|channel|>", named));
+        first = std::min(named, header);
+    }
+    return first;
 }
 
 namespace {

@@ -81,6 +81,16 @@ std::string needs_sglang(const Machine& machine) {
     return !first.empty() ? first : machine.gxx.empty() ? "Needs g++ 15 or older" : std::string();
 }
 
+/// MAX runs on the first card the driver lists and on ones like it: see
+/// max_uses. That one may be hidden from this program.
+std::string needs_max(const Machine& machine) {
+    const std::string first = linux_with_cuda(machine);
+    const bool        any   = std::any_of(machine.nvidia.begin(), machine.nvidia.end(), [&machine](const NvidiaCard& one) {
+        return one.capability == machine.first_capability;
+    });
+    return !first.empty() ? first : any ? std::string() : "Needs the first of the NVIDIA cards";
+}
+
 /// One file for every system starts, on a Mac, by compiling the part of
 /// itself that starts it.
 std::string needs_llamafile(const Machine& machine) {
@@ -278,6 +288,14 @@ bool intel_alone(const Machine&, const Card& card) {
 /// For Windows there is its build for the processor and no other.
 bool mistralrs_uses(const Machine& machine, const Card& card) {
     return !machine.windows() && nvidia_alone(machine, card);
+}
+
+/// It builds its kernels for the first card the driver lists, whichever it is
+/// told to run on, and another generation has none it can run then.
+bool max_uses(const Machine& machine, const Card& card) {
+    return std::any_of(machine.nvidia.begin(), machine.nvidia.end(), [&](const NvidiaCard& one) {
+        return !card.uuid.empty() && one.uuid == card.uuid && one.capability == machine.first_capability;
+    });
 }
 
 /// The build for NVIDIA's cards knows no others, and a machine with one gets
@@ -627,6 +645,83 @@ std::vector<std::string> installed_script(const Launch& launch, const std::strin
 #endif
 }
 
+/// The part of a model folder's config.json that is about words. One that also
+/// sees or hears keeps the figures of that apart. An empty object without one.
+json text_config(const fs::path& folder) {
+    std::ifstream in(folder / "config.json", std::ios::binary);
+    json          config = in ? json::parse(in, nullptr, /*allow_exceptions=*/false) : json();
+    if (!config.is_object()) {
+        return json::object();
+    }
+    const auto text = config.find("text_config");
+    return text != config.end() && text->is_object() ? json(*text) : config;
+}
+
+std::uint64_t count_in(const json& config, const char* key) {
+    const auto found = config.find(key);
+    return found != config.end() && found->is_number_unsigned() ? found->get<std::uint64_t>() : 0;
+}
+
+/// How many tokens MAX is to read in a step. It writes out every score of one,
+/// four bytes for each head, token of the step and token of the context. Its
+/// own 8192 at a time would be 32 GB for a long chat with a middling model, and
+/// 512 read nearly as fast.
+int max_step(const Launch& launch) {
+    const std::uint64_t each = 4 * std::max<std::uint64_t>(count_in(text_config(launch.model), "num_attention_heads"), 1)
+                             * static_cast<std::uint64_t>(std::max(launch.context, 0));
+    int step = 512;
+    while (step > 128 && each * static_cast<std::uint64_t>(step) > (std::uint64_t{512} << 20)) {
+        step /= 2;
+    }
+    return step;
+}
+
+/// The share of a card MAX is told. It counts from nineteen twentieths of what
+/// is free as it starts, takes off the weights and six gigabytes for its steps,
+/// which with these it never fills, and gives the context what is left. So this
+/// may be more than one.
+double max_share(const Launch& launch) {
+    if (launch.cards.empty() || launch.cards.front().total == 0) {
+        return 0.9;
+    }
+    const Card&  card    = launch.cards.front();
+    const double all     = 0.95 * static_cast<double>(card.free > 0 ? card.free : card.total);
+    const double weights = static_cast<double>(model_bytes(launch.model));
+    const double context = static_cast<double>(detail::context_bytes_per_token(launch.model)) * launch.context;
+    // A tenth over the context, which it deals out in blocks, and half a
+    // gigabyte, since what is free changes until it has started.
+    return (weights + (context > 0 ? context * 1.1 : 2.0e9) + 5.0e8 + 6.0 * (1ULL << 30)) / all;
+}
+
+bool command_max(const Launch& launch, Command& out, std::string&) {
+    out.argv = installed_script(launch, "max");
+    out.argv.insert(out.argv.end(), {"serve", "--model", launch.model.string(), "--served-model-name", out.model,
+                                     "--host", "127.0.0.1", "--port", std::to_string(launch.port),
+                                     "--max-length", std::to_string(launch.context), "--max-batch-size", "1",
+                                     "--max-batch-input-tokens", std::to_string(max_step(launch)),
+                                     "--device-memory-utilization", figure(max_share(launch)),
+                                     // For pictures, which it is never sent from here.
+                                     "--vision-cache-utilization", "0",
+                                     // It took all that was left of the card for Qwen3.5, and made nothing faster.
+                                     "--no-device-graph-capture",
+                                     // It leaves the penalties of a request out without this.
+                                     "--enable-penalties",
+                                     // Its other engine keeps six gigabytes free for every model.
+                                     "--legacy",
+                                     // NVIDIA's library for multiplying matrices is not in its packages.
+                                     "--disable-vendor-blas-fallback"});
+    // It reports each start to its maker otherwise. What it builds for the card
+    // is as large as a small model, and of no use to its next version. Left to
+    // measure its steps, it tries one with the largest picture there is, which
+    // wants more than most cards have.
+    out.env = {"MAX_SERVE_DISABLE_TELEMETRY=1", "MODULAR_TELEMETRY_ENABLED=0", "MODULAR_CRASH_REPORTING_ENABLED=0",
+               "OTEL_SDK_DISABLED=true", "MODULAR_CACHE_DIR=" + (launch.folder / "kept").string(),
+               "MAX_MEMORY_MEASURE_DISABLE=1"};
+    in_environment(launch, out);
+    show_cards(launch, out);
+    return true;
+}
+
 bool command_transformers(const Launch& launch, Command& out, std::string&) {
     out.argv = installed_script(launch, "transformers");
     out.argv.insert(out.argv.end(), {"serve", launch.model.string(), "--host", "127.0.0.1", "--port",
@@ -753,6 +848,9 @@ bool command_exllamav3(const Launch& launch, Command& out, std::string& error) {
 Packages packages_vllm(const Machine&) { return {"vllm", {}, "3.12", {}, false, {}}; }
 Packages packages_sglang(const Machine&) { return {"sglang", {}, "3.12", {}, false, {}}; }
 Packages packages_lmdeploy(const Machine&) { return {"lmdeploy", {}, "3.12", {}, false, {}}; }
+
+/// Qwen 3's text models are in the second of its parts.
+Packages packages_max(const Machine&) { return {"max", "serve,contrib", "3.12", {}, false, {}}; }
 
 Packages packages_litert(const Machine&) { return {"litert-lm", {}, "3.12", {}, false, {}}; }
 Packages packages_openvino(const Machine&) { return {"openvino-genai", {}, "3.12", {}, false, {}}; }
@@ -895,6 +993,15 @@ std::vector<Runner> make_catalog() {
     }
     {
         Runner& r = add();
+        r.id = "max", r.name = "MAX", r.about = "Small and quick to load, not open source";
+        r.page  = "https://github.com/modular/modular", r.terms = "Modular's MAX license";
+        r.reads = {Format::Safetensors}, r.source = Source::Packages, r.needs = needs_max;
+        r.packages = packages_max, r.command = command_max, r.card_only = true, r.uses = max_uses;
+        r.slow_first = true, r.download = 310'000'000ULL;
+        r.refuses  = {"awq", "gptq", "bitsandbytes", "compressed-tensors"};
+    }
+    {
+        Runner& r = add();
         r.id = "exllamav3", r.name = "ExLlamaV3", r.about = "EXL3 models, through TabbyAPI", r.terms = "AGPL-3.0";
         r.page  = "https://github.com/theroyallab/tabbyAPI";
         r.reads = {Format::Exl3}, r.source = Source::Packages, r.needs = needs_exllamav3;
@@ -936,7 +1043,7 @@ std::vector<Card> usable(const Runner& runner, std::vector<Card> cards, const Ma
     return cards;
 }
 
-bool passes_card_by(const Runner& runner, const Machine& machine) {
+std::string surprise_here(const Runner& runner, const Machine& machine) {
     std::vector<Card> cards;
     for (const NvidiaCard& one : machine.nvidia) {
         cards.push_back({one.name, one.uuid, one.pci, 0, 0});
@@ -944,7 +1051,22 @@ bool passes_card_by(const Runner& runner, const Machine& machine) {
     if (cards.empty() && machine.amd) {
         cards.emplace_back();
     }
-    return !cards.empty() && usable(runner, cards, machine).empty();
+    const std::vector<Card> used = usable(runner, cards, machine);
+    if (used.size() == cards.size() || (used.empty() && runner.card_only)) {
+        return {};   // one that runs on nothing else says what it needs
+    }
+    std::vector<std::string> names;
+    for (const Card& card : used) {
+        const std::string name = starts(card.name, "NVIDIA ") ? card.name.substr(7) : card.name;
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+            names.push_back(name);
+        }
+    }
+    std::string where;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        where += (i == 0 ? "" : i + 1 == names.size() ? " and " : ", ") + names[i];
+    }
+    return "on the " + (where.empty() ? std::string("processor") : where) + " here";
 }
 
 bool Runner::takes(std::string_view method) const {
@@ -984,19 +1106,8 @@ const Runner& uv() {
 namespace detail {
 
 std::uint64_t context_bytes_per_token(const fs::path& folder) {
-    std::ifstream in(folder / "config.json", std::ios::binary);
-    json          config = in ? json::parse(in, nullptr, /*allow_exceptions=*/false) : json();
-    if (!config.is_object()) {
-        return 0;
-    }
-    // A model that also sees or hears keeps its text model's figures apart.
-    if (const auto text = config.find("text_config"); text != config.end() && text->is_object()) {
-        config = json(*text);
-    }
-    const auto number = [&config](const char* key) -> std::uint64_t {
-        const auto found = config.find(key);
-        return found != config.end() && found->is_number_unsigned() ? found->get<std::uint64_t>() : 0;
-    };
+    const json          config = text_config(folder);
+    const auto          number = [&config](const char* key) { return count_in(config, key); };
     const std::uint64_t layers = number("num_hidden_layers");
     const std::uint64_t heads  = number("num_attention_heads");
     const std::uint64_t kept   = number("num_key_value_heads") > 0 ? number("num_key_value_heads") : heads;

@@ -405,6 +405,7 @@ TEST(a_prompt_that_does_not_fit_is_known_in_every_servers_words) {
              "This model's maximum prompt length is 131072 but the request contains 204800 tokens.",
              "Please reduce the length of the messages or completion.",
              "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+             "Prompt is too long: 9101 tokens exceeds the configured maximum context length of 8192 tokens.",
          }) {
         if (!wire::over_context(said)) {
             harness::report_failure(__FILE__, __LINE__, std::string("not known to be too long: ") + said);
@@ -413,6 +414,9 @@ TEST(a_prompt_that_does_not_fit_is_known_in_every_servers_words) {
     CHECK(!wire::over_context("This model does not support tools"));
     CHECK(!wire::over_context("max_tokens must be at least 1"));
     CHECK(!wire::over_context(""));
+    // Names that have the words in them: MAX, of fields it does not know.
+    CHECK(!wire::over_context("1 validation error for CreateChatCompletionRequest\nrepetition_context_size\n"
+                              "  Extra inputs are not permitted [type=extra_forbidden, input_value=64, input_type=int]"));
 
     CHECK_EQ(wire::largest_number("request (4599 tokens) exceeds the available context size (2048 tokens)"), 4599);
     CHECK_EQ(wire::largest_number("Input length (4579) must be smaller than the model context length (2048)."), 4579);
@@ -697,6 +701,36 @@ TEST(a_reply_that_came_whole_is_read_as_its_stream_would_have_been) {
 }
 
 // --- learning what a provider takes ----------------------------------------
+
+TEST(a_server_here_that_takes_no_field_it_does_not_know_is_asked_without) {
+    ModelParams params;
+    Quirks      quirks;
+    quirks.local_sampling = true;
+    json sent = openai(conversation(), params, quirks);
+    for (const char* field : {"top_k", "min_p", "repetition_penalty", "repeat_penalty", "repeat_last_n", "repetition_context_size"}) {
+        CHECK(sent.contains(field));
+    }
+    // MAX: the penalty by one name, and no window for it.
+    const char* const names = "3 validation errors for CreateChatCompletionRequest\nrepeat_last_n\n  Extra inputs are not "
+                              "permitted [type=extra_forbidden, input_value=64, input_type=int]\nrepeat_penalty\n  Extra inputs "
+                              "are not permitted\nrepetition_context_size\n  Extra inputs are not permitted";
+    CHECK(wire::adapt(quirks, "openai", names));
+    CHECK(quirks.one_penalty && quirks.local_sampling);
+    CHECK(!wire::adapt(quirks, "openai", names));
+    sent = openai(conversation(), params, quirks);
+    CHECK(sent.contains("repetition_penalty") && sent.contains("top_k") && sent.contains("min_p"));
+    CHECK(!sent.contains("repeat_penalty") && !sent.contains("repeat_last_n") && !sent.contains("repetition_context_size"));
+    // One that has no such settings at all.
+    CHECK(wire::adapt(quirks, "openai", "Unexpected fields in the request: {'min_p', 'repetition_penalty', 'top_k'}"));
+    CHECK(!quirks.local_sampling);
+    sent = openai(conversation(), params, quirks);
+    CHECK(sent.contains("temperature") && !sent.contains("repetition_penalty") && !sent.contains("top_k"));
+    // A value it does not take is the user's to put right.
+    Quirks other;
+    other.local_sampling = true;
+    CHECK(!wire::adapt(other, "openai", "top_k must be 0 (disable), or at least 1, got -7."));
+    CHECK(other.local_sampling && !other.one_penalty);
+}
 
 TEST(a_refused_field_is_learned_once) {
     Quirks quirks;

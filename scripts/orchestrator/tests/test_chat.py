@@ -45,6 +45,8 @@ def parse(answer):
         # A verb with no colon, a word after it or none: "DONE" on a line of its own.
         near = re.search(r"^(%s)(?: \S| *$)" % "|".join(VERBS), answer, re.M)
         inside = re.search(r"^.*\S (WRITE|EDIT): ?\S.*\n(```|<{5,9} ?SEARCH)", answer, re.M)
+        if "<tool_call>" in answer:
+            return {"call": None, "attempted": "call", "search": "", "prose": answer.split("<tool_call>")[0].strip()}
         if not near and inside:
             return {"call": None, "attempted": inside.group(1).lower(), "inline": True, "search": ""}
         return {"call": None, "attempted": near.group(1).lower() if near else "none", "search": ""}
@@ -877,8 +879,10 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         self.assertEqual(chat.unanswered("READ: a", repeated, False, spent=False),
                          "kept trying the same thing and was stopped")
         self.assertIn("used all the actions", chat.unanswered("READ: a", repeated, False, spent=True))
-        self.assertEqual(chat.unanswered("<tool_call>", {"attempted": "call"}, False),
+        self.assertEqual(chat.unanswered("<tool_call>", {"attempted": "call"}, ""),
                          "wrote a tool call that could not be read")
+        self.assertEqual(chat.unanswered("<tool_call>", {"attempted": "call"}, '"Context"'),
+                         'was still writing a tool call when "Context" ran out. Raise it in Settings, Generation')
 
     def test_it_is_checked_only_so_many_times(self):
         rounds = []
@@ -997,9 +1001,25 @@ class ItsOwnToolFormat(unittest.TestCase):
         core = run(self.core(dict(self.half(), hit_limit=False), said("Written.")), prompt="hello")
         self.assertEqual(core.sent[1][1]["content"], chat.BAD_CALL.format("its arguments are not valid JSON"))
 
+    IN_THE_WORDS = '<tool_call>\n{"name": "write_file", "arguments": {"path": "a.html", "content": "<h1>Hel'
+
+    def test_so_is_one_that_a_runtime_left_in_the_words(self):
+        # MAX and others hand a call on as it was written, and the half of one
+        # was called unreadable three times over, with no word of the limit.
+        half = said("Here it is.\n" + self.IN_THE_WORDS, hit_limit=True, output_tokens=900)
+        core = run(self.core(half, calling("write_file", path="a.html", content="<h1>Hi"), said("Written.")),
+                   prompt="hello")
+        self.assertEqual(core.ran, [("write", "a.html")])
+        self.assertEqual(core.sent[1], [{"role": "assistant", "content": half["answer"]},
+                                        {"role": "user", "content": chat.CUT_OFF}])
+        self.assertEqual(core.reply, "Here it is.\n\nWritten.")
+        # One that was not cut off is one that could not be read.
+        core = run(self.core(dict(half, hit_limit=False), said("Written.")), prompt="hello")
+        self.assertEqual(core.sent[1][1]["content"], chat.steps.nudge_for({"attempted": "call"}))
+
     def test_a_file_that_is_cut_off_each_time_is_given_up_on(self):
         words = said("WRITE: a.html\n```\n<h1>Hel", hit_limit=True, output_tokens=900)
-        for one in (self.half(), words):
+        for one in (self.half(), words, dict(words, answer=self.IN_THE_WORDS)):
             core = run(self.core(*[one] * 9), prompt="hello")
             self.assertEqual(len(core.sent), 3)
             self.assertEqual(core.ran, [])

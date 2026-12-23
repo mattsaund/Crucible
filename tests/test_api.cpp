@@ -380,7 +380,7 @@ TEST(a_model_says_which_runtimes_do_not_read_it_and_a_format_what_it_takes) {
     CHECK(!named(here["models"], "name", "plain").contains("refused"));
     CHECK(!named(here["models"], "name", "plain").contains("cannot"));
     const json awq = named(here["models"], "name", "awq");
-    CHECK(awq["refused"] == json({"mistralrs", "transformers"}));
+    CHECK(awq["refused"] == json({"mistralrs", "transformers", "max"}));
     const std::string why = awq["cannot"].get<std::string>();
     CHECK(why.rfind("Needs ", 0) == 0 || why == "Nothing here runs AWQ models");
     host.config_.experts["writing"].path = (temp.path() / "models" / "awq").string();

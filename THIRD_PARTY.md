@@ -206,6 +206,7 @@ under its own license:
 | [vLLM](https://github.com/vllm-project/vllm) | Apache-2.0 | PyPI |
 | [SGLang](https://github.com/sgl-project/sglang) | Apache-2.0 | PyPI |
 | [LMDeploy](https://github.com/InternLM/lmdeploy) | Apache-2.0 | PyPI |
+| [MAX](https://github.com/modular/modular) | Modular's own MAX license, which is not an open source one | PyPI |
 | [ExLlamaV3](https://github.com/turboderp-org/exllamav3), served by [TabbyAPI](https://github.com/theroyallab/tabbyAPI) | MIT, AGPL-3.0 | PyPI and their GitHub repositories |
 | [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | Apache-2.0 | PyPI |
 | [OpenVINO](https://github.com/openvinotoolkit/openvino) and [OpenVINO GenAI](https://github.com/openvinotoolkit/openvino.genai) | Apache-2.0 | PyPI |
@@ -214,7 +215,7 @@ The ones from PyPI are installed by [uv](https://github.com/astral-sh/uv) (MIT
 or Apache-2.0), fetched from its GitHub releases, into a Python of their own
 that uv fetches from
 [python-build-standalone](https://github.com/astral-sh/python-build-standalone).
-They bring [PyTorch](https://pytorch.org) (BSD-3-Clause) and, for an NVIDIA
+Most bring [PyTorch](https://pytorch.org) (BSD-3-Clause) and, for an NVIDIA
 card, NVIDIA's libraries under NVIDIA's license, from PyPI or PyTorch's own
 index. Delete takes away a runtime and everything it brought.
 

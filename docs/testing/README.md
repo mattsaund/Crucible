@@ -199,8 +199,10 @@ that are Python, and takes a few gigabytes.
    folder in place of GitHub and PyPI, laid out as `tests/test_runners.cpp`
    does it.
 
-The ones that compile for the card (KoboldCpp, llamafile, Ollama, vLLM, SGLang)
-take one to two and a half minutes the first time, and say so.
+The ones that compile for the card (KoboldCpp, llamafile, Ollama, vLLM, SGLang,
+MAX) take one to two and a half minutes the first time, and say so. MAX compiles
+for the first card in the machine whichever it is given, and its row says so
+where the cards are of different kinds.
 
 ## Where to look when something goes wrong
 

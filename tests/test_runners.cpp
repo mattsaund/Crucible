@@ -61,6 +61,7 @@ Machine linux_with(int cuda, const std::vector<int>& cards = {}) {
     for (const int capability : cards) {
         machine.nvidia.push_back({"NVIDIA card", "GPU-" + std::to_string(capability), "0000:01:00.0", capability});
     }
+    machine.first_capability = cards.empty() ? 0 : cards.front();
     return machine;
 }
 
@@ -280,6 +281,7 @@ TEST(what_the_nvidia_driver_says_of_the_cards_is_read) {
     CHECK_EQ(machine.driver, 620);
     CHECK_EQ(machine.cuda, 130);
     CHECK_EQ(machine.least_capability(), 89);
+    CHECK_EQ(machine.first_capability, 89);
     CHECK_EQ(machine.nvidia[1].name, std::string("NVIDIA GeForce RTX 5060 Ti"));
     CHECK_EQ(machine.nvidia[1].uuid, std::string("GPU-bbb"));
 
@@ -383,16 +385,98 @@ TEST(a_runtime_is_given_the_cards_it_can_use_and_no_others) {
     CHECK_EQ(names("transformers", windows), std::string("GeForce"));
 
     // Which is worth saying before somebody waits for its answers.
-    const auto by = [](const char* id, const Machine& machine) { return runner::passes_card_by(*runner::find(id), machine); };
-    CHECK(by("mistralrs", windows));
-    CHECK(!by("mistralrs", nvidia));
-    CHECK(by("mistralrs", amd));
-    CHECK(by("transformers", amd));
-    CHECK(!by("transformers", windows));
-    CHECK(!by("smallm", amd));
-    CHECK(!by("llama-server", amd));
-    CHECK(!by("transformers", some("linux", "x64")));   // no card to leave alone
-    CHECK(!by("transformers", some("macos", "arm64")));
+    const auto said = [](const char* id, const Machine& machine) { return runner::surprise_here(*runner::find(id), machine); };
+    const std::string processor = "on the processor here";
+    CHECK_EQ(said("mistralrs", windows), processor);
+    CHECK_EQ(said("mistralrs", nvidia), std::string());
+    CHECK_EQ(said("mistralrs", amd), processor);
+    CHECK_EQ(said("transformers", amd), processor);
+    CHECK_EQ(said("transformers", windows), std::string());
+    CHECK_EQ(said("smallm", amd), std::string());
+    CHECK_EQ(said("llama-server", amd), std::string());
+    CHECK_EQ(said("transformers", some("linux", "x64")), std::string());   // no card to leave alone
+    CHECK_EQ(said("transformers", some("macos", "arm64")), std::string());
+}
+
+TEST(max_runs_on_the_first_card_and_on_ones_like_it) {
+    // It builds for the first card the driver lists, whichever it is given:
+    // on one of another generation it ends with "no binary for this GPU".
+    Machine machine = linux_with(0);
+    runner::detail::read_nvidia("NVIDIA GeForce RTX 4070, GPU-aaa, 00000000:01:00.0, 8.9, 620.85.02\n"
+                                "NVIDIA GeForce RTX 5060 Ti, GPU-bbb, 00000000:06:00.0, 12.0, 620.85.02\n"
+                                "NVIDIA GeForce RTX 4060, GPU-ccc, 00000000:07:00.0, 8.9, 620.85.02\n",
+                                machine);
+    const runner::Runner&           max = *runner::find("max");
+    const std::vector<runner::Card> cards{{"Radeon", "", "0000:03:00.0", 24 * kGiB, 23 * kGiB},
+                                          {"5060", "GPU-bbb", "", 16 * kGiB, 15 * kGiB},
+                                          {"4060", "GPU-ccc", "", 8 * kGiB, 7 * kGiB},
+                                          {"4070", "GPU-aaa", "", 12 * kGiB, 9 * kGiB}};
+    const auto used = [&](const Machine& on) {
+        std::string all;
+        for (const runner::Card& card : runner::usable(max, cards, on)) {
+            all += card.name + " ";
+        }
+        return all;
+    };
+    CHECK_EQ(used(machine), std::string("4060 4070 "));
+    CHECK_EQ(max.needs(machine), std::string());
+    CHECK_EQ(runner::surprise_here(max, machine), std::string("on the GeForce RTX 4070 and GeForce RTX 4060 here"));
+    CHECK_EQ(runner::surprise_here(*runner::find("vllm"), machine), std::string());
+
+    // Hidden from Crucible, the first is still the one it builds for.
+    Machine other = machine;
+    runner::detail::keep_shown("1", other);
+    CHECK_EQ(used(other), std::string());
+    CHECK_EQ(max.needs(other), std::string("Needs the first of the NVIDIA cards"));
+    CHECK_EQ(runner::surprise_here(max, other), std::string());
+    runner::detail::keep_shown("2", machine);
+    CHECK_EQ(used(machine), std::string("4060 "));
+    CHECK_EQ(max.needs(machine), std::string());
+    CHECK_EQ(runner::surprise_here(max, machine), std::string());
+}
+
+TEST(max_is_told_to_give_the_context_what_it_needs) {
+    const TempDir  dir;
+    runner::Launch launch;
+    launch.folder  = dir.path() / "26.8.0";
+    launch.program = launch.folder / "bin" / "python";
+    launch.format  = Format::Safetensors;
+    launch.model   = dir.path() / "model";
+    launch.context = 8192;
+    launch.cards   = {{"NVIDIA card", "GPU-x", "", 16 * kGiB, 15 * kGiB}};
+    write(launch.model / "model.safetensors", weights("pt"));
+    const auto started = [&launch](const std::string& config) {
+        write(launch.model / "config.json", config);
+        runner::Command command;
+        std::string     error;
+        CHECK(runner::find("max")->command(launch, command, error));
+        // Nothing it does here is anybody else's to know, and it is shown no
+        // picture to find out what one would take.
+        for (const char* const one : {"MAX_SERVE_DISABLE_TELEMETRY=1", "MAX_MEMORY_MEASURE_DISABLE=1"}) {
+            CHECK(std::find(command.env.begin(), command.env.end(), one) != command.env.end());
+        }
+        const auto after = [&command](const char* name) {
+            const auto at = std::find(command.argv.begin(), command.argv.end(), name);
+            return at == command.argv.end() || at + 1 == command.argv.end() ? std::string() : *(at + 1);
+        };
+        return std::pair{std::stoi(after("--max-batch-input-tokens")), std::stod(after("--device-memory-utilization"))};
+    };
+    // Of the 14.25 GiB it counts from, what is left without the model and the
+    // six it sets aside is to hold the context.
+    const auto left = [](double share) { return share * 0.95 * 15 - 6.0; };
+    const std::string small = R"({"num_hidden_layers":28,"num_attention_heads":16,"num_key_value_heads":8,"head_dim":128})";
+    const auto [step, share] = started(small);
+    CHECK_EQ(step, 512);
+    CHECK(left(share) > 0.875 * 1.1 + 0.4 && left(share) < 0.875 * 1.1 + 0.6);
+    CHECK(started(R"({"text_config": )" + small + R"(, "vision_config": {"depth": 12}})") == (std::pair{step, share}));
+    // A long chat is read in smaller steps, or one would take gigabytes.
+    launch.context = 32768;
+    CHECK_EQ(started(small).first, 256);
+    launch.context = 131072;
+    CHECK_EQ(started(small).first, 128);
+    CHECK(left(started(small).second) > 14.0);
+    CHECK(started(small).second > 1.0);   // which is no matter to it: the six are never filled
+    CHECK(left(started("{}").second) > 2.0);
 }
 
 TEST(mistralrs_built_for_the_processor_is_not_asked_for_a_cards_cache) {
@@ -977,7 +1061,7 @@ TEST(what_a_runtime_needs_is_said_before_it_is_fetched) {
     Machine    good = linux_with(135, {120});
     good.cc = true, good.gxx = "/usr/bin/g++";
     for (const char* id : {"smallm", "llama-server", "koboldcpp", "llamafile", "ollama", "mistralrs", "transformers", "vllm",
-                           "sglang", "lmdeploy", "exllamav3"}) {
+                           "sglang", "lmdeploy", "max", "exllamav3"}) {
         CHECK_EQ(needs(id, good), std::string());
     }
     // A desktop has no compiler until somebody installs one.
@@ -987,6 +1071,9 @@ TEST(what_a_runtime_needs_is_said_before_it_is_fetched) {
     CHECK_EQ(needs("sglang", bare), std::string("Needs g++ 15 or older"));
     CHECK_EQ(needs("exllamav3", bare), std::string("Needs gcc or clang"));
     CHECK_EQ(needs("transformers", bare), std::string());
+    CHECK_EQ(needs("max", bare), std::string());
+    CHECK_EQ(needs("max", linux_with(128, {120})), std::string("Needs a newer NVIDIA driver, 580 or later"));
+    CHECK_EQ(needs("max", some("macos", "arm64")), std::string("Linux only"));
     CHECK_EQ(needs("transformers", some("macos", "arm64")), std::string());
     CHECK_EQ(needs("transformers", some("macos", "x64")), std::string("Apple silicon, Linux and Windows only"));
     CHECK_EQ(needs("koboldcpp", bare), std::string());
@@ -1501,6 +1588,9 @@ TEST(what_went_wrong_is_the_line_that_says_so) {
     CHECK_EQ(told({"2026-12-23 06:16:07,373 - lmdeploy - ERROR - base.py:54 - RuntimeError: Failed to find C compiler.",
                    "zmq_rpc.RPCServerDeadError: PyTorch ZMQ engine process is not alive."}),
              std::string("RuntimeError: Failed to find C compiler."));
+    CHECK_EQ(told({"RuntimeError: The model leaves no memory for a KV cache at device_memory_utilization=0.62.",
+                   "13:33:40.732 ERROR: Worker crashed (1), shutting down..."}),
+             std::string("RuntimeError: The model leaves no memory for a KV cache at device_memory_utilization=0.62."));
     // As it would look on a screen, and never a byte the page cannot be told.
     CHECK_EQ(told({"\x1b[1m\x1b[31mError\x1b[0m: the file ends early\x1b[0m"}), std::string("Error: the file ends early"));
     CHECK_EQ(told({"Loading:   0%|          | 0/1\rLoading: 100%|####| 1/1\r"}), std::string("Loading: 100%|####| 1/1"));

@@ -170,9 +170,11 @@ bool any_reads(Format format);
 /// Those of `cards` that `runner` can use, in the same order.
 std::vector<Card> usable(const Runner& runner, std::vector<Card> cards, const Machine& machine = machine_here());
 
-/// Whether `runner` leaves the graphics card of `machine` alone, and runs a
-/// model on the processor. False where there is no card to speak of.
-bool passes_card_by(const Runner& runner, const Machine& machine = machine_here());
+/// Where `runner` runs a model on `machine`, when that may surprise somebody:
+/// "on the processor here" when it leaves the graphics card alone, "on the
+/// GeForce RTX 4070 here" when it leaves another one alone. Empty when it uses
+/// what there is.
+std::string surprise_here(const Runner& runner, const Machine& machine = machine_here());
 
 /// uv, which installs the Python ones: fetched like a runtime, never listed.
 const Runner& uv();
