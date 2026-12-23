@@ -68,6 +68,7 @@ const LIGHT: Palette = Palette {
 };
 
 static LIGHT_ON: AtomicBool = AtomicBool::new(false);
+static PAINTED: AtomicBool = AtomicBool::new(false);
 
 pub fn set_light(on: bool) {
     LIGHT_ON.store(on, Ordering::Relaxed);
@@ -75,6 +76,28 @@ pub fn set_light(on: bool) {
 
 pub fn is_light() -> bool {
     LIGHT_ON.load(Ordering::Relaxed)
+}
+
+/// Whether the window's own color is painted, for a theme that is not the
+/// terminal's: dark words on a dark window are not there to be read.
+pub fn set_painted(on: bool) {
+    PAINTED.store(on, Ordering::Relaxed);
+}
+
+/// Everything in the frame that was left to the terminal's own colors.
+pub fn paint(buffer: &mut Buffer) {
+    if !PAINTED.load(Ordering::Relaxed) {
+        return;
+    }
+    for cell in &mut buffer.content {
+        if cell.bg == Color::Reset {
+            // The color of words on a band is that of the window under it.
+            cell.bg = p().ink;
+        }
+        if cell.fg == Color::Reset {
+            cell.fg = p().text;
+        }
+    }
 }
 
 pub fn p() -> &'static Palette {

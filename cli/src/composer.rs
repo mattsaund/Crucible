@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The text box: a small editor with a caret, word moves and history.
 
-use crate::text::char_width;
+use crate::text::pieces;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Default)]
@@ -91,14 +91,16 @@ impl Composer {
         out
     }
 
-    pub fn remember(&mut self, entry: &str) {
+    /// Keep what was sent, for the up arrow. False when it is there already.
+    pub fn remember(&mut self, entry: &str) -> bool {
         if entry.trim().is_empty() || self.history.last().is_some_and(|l| l == entry) {
-            return;
+            return false;
         }
         self.history.push(entry.to_string());
         if self.history.len() > 300 {
             self.history.remove(0);
         }
+        true
     }
 
     fn older(&mut self) -> bool {
@@ -133,29 +135,71 @@ impl Composer {
         true
     }
 
-    /// The byte range of each row the text takes at this width.
+    /// The byte range of each row the text takes at this width. A row ends
+    /// between two words where it can, and the space there hangs off the end
+    /// of it.
     pub fn rows(&self, cols: usize) -> Vec<(usize, usize)> {
         let cols = cols.max(1);
         let mut out = Vec::new();
-        let mut start = 0;
-        let mut used = 0;
-        for (i, c) in self.text.char_indices() {
-            if c == '\n' {
+        // Where the row starts and the last word on it does, and how much of
+        // the row is used up to here and up to that word.
+        let (mut start, mut word) = (0, 0);
+        let (mut used, mut before) = (0, 0);
+        let mut i = 0;
+        for (piece, w) in pieces(&self.text) {
+            if piece == "\n" {
                 out.push((start, i));
-                start = i + 1;
-                used = 0;
-                continue;
+                (start, word) = (i + 1, i + 1);
+                (used, before) = (0, 0);
+            } else {
+                let space = piece == " ";
+                if used + w > cols && !(space && used == cols) {
+                    (start, used) = if word > start {
+                        out.push((start, word));
+                        (word, used - before)
+                    } else {
+                        out.push((start, i));
+                        (i, 0)
+                    };
+                    (word, before) = (start, 0);
+                }
+                used += w;
+                if space {
+                    (word, before) = (i + 1, used);
+                }
             }
-            let w = char_width(c);
-            if used + w > cols {
-                out.push((start, i));
-                start = i;
-                used = 0;
-            }
-            used += w;
+            i += piece.len();
         }
         out.push((start, self.text.len()));
+        // After a space that hangs there is no cell for the caret but the
+        // first of another row.
+        if used > cols {
+            out.push((self.text.len(), self.text.len()));
+        }
         out
+    }
+
+    /// The byte that a column of a row is at. The end of a row that goes on
+    /// to the next is the start of that one, and is not a place on this.
+    fn place_of(&self, rows: &[(usize, usize)], row: usize, col: usize) -> usize {
+        let (start, end) = rows[row];
+        let goes_on = rows.get(row + 1).is_some_and(|next| next.0 == end);
+        let (mut at, mut used) = (start, 0);
+        for (piece, w) in pieces(&self.text[start..end]) {
+            if used >= col || (goes_on && at + piece.len() == end) {
+                break;
+            }
+            used += w;
+            at += piece.len();
+        }
+        at
+    }
+
+    /// The caret to where somebody clicked.
+    pub fn click(&mut self, cols: usize, row: usize, col: usize) {
+        let rows = self.rows(cols);
+        self.at = if row < rows.len() { self.place_of(&rows, row, col) } else { self.text.len() };
+        self.want = None;
     }
 
     /// Which row the caret is on, and how far along it.
@@ -170,8 +214,7 @@ impl Composer {
                 }
             }
         }
-        let col = self.text[rows[row].0..self.at.max(rows[row].0)].chars().map(char_width).sum();
-        (row, col)
+        (row, crate::text::width(&self.text[rows[row].0..self.at.max(rows[row].0)]))
     }
 
     fn move_row(&mut self, cols: usize, by: isize) -> bool {
@@ -182,17 +225,7 @@ impl Composer {
             return false;
         }
         let want = *self.want.get_or_insert(col);
-        let (start, end) = rows[target as usize];
-        let mut at = start;
-        let mut used = 0;
-        for (i, c) in self.text[start..end].char_indices() {
-            if used >= want {
-                break;
-            }
-            used += char_width(c);
-            at = start + i + c.len_utf8();
-        }
-        self.at = at;
+        self.at = self.place_of(&rows, target as usize, want);
         true
     }
 
@@ -204,12 +237,14 @@ impl Composer {
         self.text[self.at..].find('\n').map_or(self.text.len(), |i| self.at + i)
     }
 
+    /// The start of the character before the caret, and the end of the one
+    /// after it: whole ones, so that an emoji of several parts goes at once.
     fn back(&self) -> usize {
-        self.text[..self.at].char_indices().next_back().map_or(0, |(i, _)| i)
+        self.at - pieces(&self.text[..self.at]).last().map_or(0, |(p, _)| p.len())
     }
 
     fn forward(&self) -> usize {
-        self.text[self.at..].chars().next().map_or(self.at, |c| self.at + c.len_utf8())
+        self.at + pieces(&self.text[self.at..]).next().map_or(0, |(p, _)| p.len())
     }
 
     fn cut(&mut self, from: usize, to: usize) {
@@ -232,8 +267,9 @@ impl Composer {
             KeyCode::Char('f') if ctrl => { self.at = self.forward(); true }
             KeyCode::Char('b') if alt => { self.at = word_left(&self.text, self.at); true }
             KeyCode::Char('f') if alt => { self.at = word_right(&self.text, self.at); true }
-            KeyCode::Char('u') if ctrl => { let s = self.line_start(); self.cut(s, self.at); true }
-            KeyCode::Char('k') if ctrl => { let e = self.line_end(); self.cut(self.at, e); true }
+            // Pressed again at the end of its line, on to the next one.
+            KeyCode::Char('u') if ctrl => { let s = self.line_start(); self.cut(if s == self.at { s.saturating_sub(1) } else { s }, self.at); true }
+            KeyCode::Char('k') if ctrl => { let e = self.line_end(); self.cut(self.at, if e == self.at { (e + 1).min(self.text.len()) } else { e }); true }
             KeyCode::Char('w') if ctrl => { let s = word_left(&self.text, self.at); self.cut(s, self.at); true }
             KeyCode::Char('d') if alt => { let e = word_right(&self.text, self.at); self.cut(self.at, e); true }
             KeyCode::Char('j') if ctrl && self.multi => { self.insert("\n"); true }
@@ -304,6 +340,22 @@ mod tests {
     }
 
     #[test]
+    fn clearing_goes_on_over_the_end_of_a_line() {
+        let mut c = Composer::multiline();
+        c.set("one\ntwo");
+        for want in ["one\n", "one", "", ""] {
+            press(&mut c, KeyCode::Char('u'), KeyModifiers::CONTROL);
+            assert_eq!(c.text, want);
+        }
+        c.set("one\ntwo");
+        c.at = 0;
+        for want in ["\ntwo", "two", "", ""] {
+            press(&mut c, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            assert_eq!(c.text, want);
+        }
+    }
+
+    #[test]
     fn up_and_down_walk_rows_then_history() {
         let mut c = Composer::multiline();
         c.remember("first");
@@ -331,6 +383,63 @@ mod tests {
         assert_eq!(c.caret(4), (2, 2));
         c.at = 4;
         assert_eq!(c.caret(4).0, 1);
+    }
+
+    #[test]
+    fn rows_end_between_words() {
+        let mut c = Composer::multiline();
+        let rows = |c: &Composer, cols| c.rows(cols).iter().map(|(a, b)| c.text[*a..*b].to_string()).collect::<Vec<_>>();
+        c.set("the quick brown fox");
+        assert_eq!(rows(&c, 10), ["the quick ", "brown fox"]);
+        // The space after a row that is full hangs off its end.
+        assert_eq!(rows(&c, 9), ["the quick ", "brown fox"]);
+        assert_eq!(rows(&c, 8), ["the ", "quick ", "brown ", "fox"]);
+        // A word longer than a row is cut where it has to be.
+        c.set("a incomprehensible b");
+        assert_eq!(rows(&c, 6), ["a ", "incomp", "rehens", "ible b"]);
+        c.set("日本語 の文");
+        assert_eq!(rows(&c, 8), ["日本語 ", "の文"]);
+        // Every one of them can be typed after, and none is lost.
+        for text in ["one two  three   four", "x ", "abcd ", "abcde fg\n\nh ij", " lead"] {
+            for cols in 1..8 {
+                c.set(text);
+                assert_eq!(rows(&c, cols).concat(), text.replace('\n', ""), "{text:?} at {cols}");
+                for at in 0..=text.len() {
+                    c.at = at;
+                    let (row, col) = c.caret(cols);
+                    assert!(col <= cols && row < c.rows(cols).len(), "{text:?} at {cols}, {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn up_down_and_a_click_stay_on_the_row_they_mean() {
+        let mut c = Composer::multiline();
+        c.set("the big brown fox jumps");
+        // "the big ", "brown fox ", "jumps", and from the end of the last up.
+        assert_eq!(c.caret(9), (2, 5));
+        c.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 9);
+        assert_eq!(c.caret(9), (1, 5));
+        c.click(9, 0, 9);
+        assert_eq!(c.caret(9), (0, 7), "at the end of its words, and not the start of the next row");
+        c.click(9, 1, 6);
+        assert!(c.text[c.at..].starts_with("fox"));
+        c.click(9, 7, 0);
+        assert_eq!(c.at, c.text.len());
+    }
+
+    #[test]
+    fn an_emoji_of_several_parts_is_one_step_and_one_backspace() {
+        let mut c = Composer::multiline();
+        c.insert("a👩\u{200d}💻b");
+        press(&mut c, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(c.caret(20), (0, 3));
+        press(&mut c, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!((c.text.as_str(), c.at), ("ab", 1));
+        press(&mut c, KeyCode::Left, KeyModifiers::NONE);
+        press(&mut c, KeyCode::Delete, KeyModifiers::NONE);
+        assert_eq!(c.text, "b");
     }
 
     #[test]

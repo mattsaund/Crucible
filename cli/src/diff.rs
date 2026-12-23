@@ -2,7 +2,7 @@
 //! A change to a file, drawn as rows with both line numbers.
 
 use crate::highlight;
-use crate::text::{self, band, line_width, wrap};
+use crate::text::{band, count, line_width, wrap};
 use crate::theme::{self, p};
 use ratatui::text::{Line, Span};
 use similar::{ChangeTag, TextDiff};
@@ -61,8 +61,6 @@ pub fn of_written(body: &str) -> Option<(Vec<Row>, String)> {
     let number: usize = head.strip_prefix("@@ line ")?.strip_suffix(" @@")?.parse().ok()?;
     let mut cut = String::new();
     let (mut old, mut new) = (String::new(), String::new());
-    let mut lead = 0;
-    let mut seen_change = false;
     let mut kept: Vec<(char, &str)> = Vec::new();
     for line in lines {
         if line.starts_with("... (") {
@@ -75,12 +73,6 @@ pub fn of_written(body: &str) -> Option<(Vec<Row>, String)> {
             Some(' ') => (' ', &line[1..]),
             _ => (' ', line),
         };
-        if tag == ' ' && !seen_change {
-            lead += 1;
-        }
-        if tag != ' ' {
-            seen_change = true;
-        }
         kept.push((tag, rest));
         if tag != '+' {
             old.push_str(rest);
@@ -91,7 +83,6 @@ pub fn of_written(body: &str) -> Option<(Vec<Row>, String)> {
             new.push('\n');
         }
     }
-    let _ = lead;
     // Cut short, the stretch can't be matched up again: as it was kept.
     if !cut.is_empty() {
         let (mut o, mut n) = (number, number);
@@ -198,11 +189,10 @@ pub fn draw(rows: &[Row], path: &str, cols: usize, limit: usize, indent: &[Span<
     let left = rows.len().saturating_sub(shown);
     if left > 0 && shown >= limit {
         out.push(with(vec![
-            Span::styled(format!("{:>w$}  … +{left} lines", "", w = digits), theme::dim()),
+            Span::styled(format!("{:>w$}  … +{}", "", count(left, "line"), w = digits), theme::dim()),
             Span::styled("  ctrl+o", theme::faint()),
         ]));
     }
-    let _ = text::width;
     out
 }
 

@@ -7,6 +7,7 @@ use crate::theme::{self, p};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::rc::Rc;
 
 /// A block of code on its own band of color, its language in the corner.
 pub fn code_block(code: &str, lang: &str, cols: usize, indent: &[Span<'static>]) -> Vec<Line<'static>> {
@@ -57,9 +58,29 @@ struct Writer {
     table: Option<Table>,
     links: Vec<String>,
     gap: bool,
+    /// Whether there is something above this already, drawn before it.
+    under: bool,
 }
 
 impl Writer {
+    fn new(cols: usize, gap: bool) -> Writer {
+        Writer {
+            out: Vec::new(),
+            cols: cols.max(8),
+            spans: Vec::new(),
+            styles: vec![theme::text()],
+            lists: Vec::new(),
+            indents: Vec::new(),
+            bullet: None,
+            quote: 0,
+            code: None,
+            table: None,
+            links: Vec::new(),
+            gap,
+            under: gap,
+        }
+    }
+
     fn style(&self) -> Style {
         *self.styles.last().unwrap_or(&theme::text())
     }
@@ -81,7 +102,7 @@ impl Writer {
     }
 
     fn before_block(&mut self) {
-        if self.gap && !self.out.is_empty() {
+        if self.gap && (self.under || !self.out.is_empty()) {
             let margin = if self.quote > 0 {
                 vec![Span::styled("▎ ".repeat(self.quote), theme::flame())]
             } else {
@@ -161,10 +182,12 @@ impl Writer {
             let mid: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
             format!("{l}{}{r}", mid.join(m))
         };
+        // Columns past what the narrowest of each leaves room for are cut at
+        // the edge, where the ellipsis says so.
         let with_margin = |spans: Vec<Span<'static>>| {
             let mut all = margin.clone();
             all.extend(spans);
-            Line::from(all)
+            Line::from(text::fit_spans(all, self.cols))
         };
         self.out.push(with_margin(vec![Span::styled(rule("┌", "┬", "┐"), edge)]));
         for (n, row) in t.rows.iter().enumerate() {
@@ -412,34 +435,78 @@ impl Writer {
     }
 }
 
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM
+}
+
 /// Markdown as rows for a column `cols` wide.
 pub fn render(source: &str, cols: usize) -> Vec<Line<'static>> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM;
-    let mut writer = Writer {
-        out: Vec::new(),
-        cols: cols.max(8),
-        spans: Vec::new(),
-        styles: vec![theme::text()],
-        lists: Vec::new(),
-        indents: Vec::new(),
-        bullet: None,
-        quote: 0,
-        code: None,
-        table: None,
-        links: Vec::new(),
-        gap: false,
-    };
     // Whole, before it is parsed: the parser splits text at a bracket, and an
     // escape code cut in two no longer looks like one.
     let source = text::clean(source);
-    for event in Parser::new_ext(&source, options) {
+    let mut writer = Writer::new(cols, false);
+    for event in Parser::new_ext(&source, options()) {
         writer.event(event);
     }
     writer.flush();
     writer.out
+}
+
+/// A reply still arriving, drawn a block at a time.
+///
+/// What arrives next can only change the last block, so every one before it
+/// is parsed and drawn once and kept. A long reply was otherwise made again in
+/// full for every few words of it.
+#[derive(Default)]
+pub struct Growing {
+    cols: usize,
+    light: bool,
+    /// The source of the finished blocks, and their rows.
+    source: String,
+    done: Rc<Vec<Line<'static>>>,
+    gap: bool,
+}
+
+impl Growing {
+    /// The rows of the finished blocks of `source`, and of the one after them.
+    /// `source` is clean already: a turn's reply is, as it is taken in.
+    pub fn draw(&mut self, source: &str, cols: usize) -> (Rc<Vec<Line<'static>>>, Rc<Vec<Line<'static>>>) {
+        if self.cols != cols || self.light != theme::is_light() || !source.starts_with(self.source.as_str()) {
+            *self = Growing { cols, light: theme::is_light(), ..Default::default() };
+        }
+        // By its whole lines. The one still arriving can yet turn out to be
+        // more of what is above it, as a row of a table does.
+        let rest = &source[self.source.len()..];
+        let whole = &rest[..rest.rfind('\n').map_or(0, |i| i + 1)];
+        let mut depth = 0usize;
+        let mut last = 0;
+        for (event, range) in Parser::new_ext(whole, options()).into_offset_iter() {
+            if depth == 0 && !matches!(event, Event::End(_)) {
+                last = range.start;
+            }
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if last > 0 {
+            let mut writer = Writer::new(cols, self.gap);
+            for event in Parser::new_ext(&rest[..last], options()) {
+                writer.event(event);
+            }
+            writer.flush();
+            self.gap = writer.gap;
+            Rc::make_mut(&mut self.done).append(&mut writer.out);
+            self.source.push_str(&rest[..last]);
+        }
+        let mut writer = Writer::new(cols, self.gap);
+        for event in Parser::new_ext(&source[self.source.len()..], options()) {
+            writer.event(event);
+        }
+        writer.flush();
+        (Rc::clone(&self.done), Rc::new(writer.out))
+    }
 }
 
 #[cfg(test)]
@@ -493,6 +560,51 @@ mod tests {
         let widths: Vec<usize> = out.iter().map(|l| text::width(l)).collect();
         assert!(widths.windows(2).all(|w| w[0] == w[1]), "{out:?}");
         assert!(out[1].contains("name"));
+    }
+
+    #[test]
+    fn a_table_wider_than_the_page_is_cut_and_says_so() {
+        let head: Vec<String> = (0..14).map(|i| format!("column {i}")).collect();
+        let source = format!("| {} |\n|{}\n| {} |\n", head.join(" | "), "---|".repeat(14), head.join(" | "));
+        for line in rows(&source, 40) {
+            assert!(text::width(&line) <= 40, "{line}");
+        }
+        assert!(rows(&source, 40)[1].ends_with('…'));
+    }
+
+    const LONG: &str = "# One\n\nA paragraph with **bold** in it\nand a second line.\n\n- a\n- b\n\n  more of b\n\n1. x\n2. y\n\n> quoted\n> text\n\n```rust\nfn a() {\n\n    1\n}\n```\n\n| a | b |\n|---|--:|\n| 1 | 2 |\n\nSetext\n===\n\n---\n\n<b>html</b>\n\nThe end, 日本語 👩\u{200d}💻 and `code`.\n";
+
+    #[test]
+    fn a_reply_drawn_as_it_arrives_ends_as_one_drawn_whole() {
+        for step in [1usize, 3, 17] {
+            let mut growing = Growing::default();
+            let mut to = 0;
+            let mut got = Vec::new();
+            while to < LONG.len() {
+                to = (to + step).min(LONG.len());
+                while !LONG.is_char_boundary(to) {
+                    to += 1;
+                }
+                let (done, tail) = growing.draw(&LONG[..to], 30);
+                got = done.iter().chain(tail.iter()).cloned().collect();
+                // At every step, not only the last: what is on screen is
+                // what the text so far would be drawn as.
+                assert_eq!(got, render(&LONG[..to], 30), "after {to} bytes, {step} at a time");
+            }
+            assert_eq!(got, render(LONG, 30));
+        }
+    }
+
+    #[test]
+    fn a_reply_written_over_starts_again() {
+        let mut growing = Growing::default();
+        growing.draw("one\n\ntwo\n\nthree", 30);
+        let (done, tail) = growing.draw("other\n\ntext", 30);
+        let all: Vec<_> = done.iter().chain(tail.iter()).cloned().collect();
+        assert_eq!(all, render("other\n\ntext", 30));
+        let (done, tail) = growing.draw("other\n\ntext", 12);
+        let all: Vec<_> = done.iter().chain(tail.iter()).cloned().collect();
+        assert_eq!(all, render("other\n\ntext", 12));
     }
 
     #[test]
