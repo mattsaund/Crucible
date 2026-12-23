@@ -243,7 +243,8 @@ impl Feed {
         if self.scroll > 0 {
             let label = format!(" {} below, esc ", text::count(self.scroll, "row"));
             let x = area.right().saturating_sub(width(&label) as u16 + 1).max(area.x);
-            buf.set_string(x, area.bottom().saturating_sub(1), label, Style::default().fg(p().ink).bg(p().lit));
+            // Over a row that is there already, whose bold would show in it.
+            buf.set_string(x, area.bottom().saturating_sub(1), label, Style::reset().fg(p().ink).bg(p().lit));
         }
     }
 
@@ -350,6 +351,21 @@ mod tests {
         state.apply(json!({"turns": turns}));
         let after = rig.draw(&state);
         assert_eq!(before[..10], after[..10]);
+    }
+
+    #[test]
+    fn how_far_it_is_scrolled_is_said_in_one_style() {
+        let mut state = State::default();
+        state.apply(json!({"turns": [{"rev": 1, "prompt": "a", "reply": "**bold words over the whole of a row**\n\n".repeat(30)}]}));
+        let mut rig = Rig::new(40, 10);
+        rig.draw(&state);
+        for up in 1..3 {
+            rig.feed.scroll = up;
+            let mut buf = Buffer::empty(rig.area);
+            rig.feed.draw(&mut buf, rig.area, &What { state: &state, local: &[], shown: &rig.shown, open: false, thinking: false }, Vec::new());
+            let label: Vec<_> = (0..40).map(|x| &buf[(x, 9)]).filter(|cell| cell.bg == p().lit).map(|cell| cell.style()).collect();
+            assert!(label.len() > 10 && label.iter().all(|style| *style == label[0]), "{label:?}");
+        }
     }
 
     #[test]

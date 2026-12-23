@@ -199,15 +199,17 @@ fn slide(app: &mut App, path: &str, value: Value) {
 
 /// Do something, say so if it failed, and ask again for what it changed.
 fn doing(app: &mut App, method: &str, params: Value, changed: &'static [&'static str]) {
-    app.call(method, params, move |app, result| {
-        if let Err(error) = result {
-            app.fail(&error);
-        }
-        for name in changed {
-            app.fetch(name);
-        }
-        app.reload_config();
-    });
+    app.call(method, params, move |app, result| done(app, result, changed));
+}
+
+fn done(app: &mut App, result: Result<Value, String>, changed: &'static [&'static str]) {
+    if let Err(error) = result {
+        app.fail(&error);
+    }
+    for name in changed {
+        app.fetch(name);
+    }
+    app.reload_config();
 }
 
 /// Look `name` up again after something was made, and go to its row.
@@ -709,11 +711,21 @@ fn llama(app: &mut App, tag: &str) {
     }
 }
 
-/// Ask first, and then do it.
+/// Ask first, and then do it. What goes can be tens of thousands of files, so
+/// that it is under way is said until it is over.
 fn sure(app: &mut App, title: &str, body: &str, yes: &str, method: &'static str, params: Value, changed: &'static [&'static str]) {
+    let going = match yes {
+        "Eject" => "Ejecting",
+        "Delete" => "Deleting",
+        _ => "Removing",
+    };
     app.ask(title, &[body], yes, "Keep", move |app, sure| {
         if sure {
-            doing(app, method, params, changed);
+            app.say_until_done(going);
+            app.call(method, params, move |app, result| {
+                app.unsay(going);
+                done(app, result, changed);
+            });
         }
     });
 }
@@ -1011,6 +1023,26 @@ mod tests {
 
     fn asked(app: &App) -> Vec<String> {
         app.engine.asked.iter().map(|(_, method, _)| method.clone()).collect()
+    }
+
+    #[test]
+    fn a_removal_is_said_until_it_is_over() {
+        use crate::engine::Msg;
+        let mut app = app("training");
+        let said = |app: &App| app.note.as_ref().map(|(said, _, _)| said.clone()).unwrap_or_default();
+        for (reply, after) in [(Ok(json!({})), ""), (Err("it is in use".to_string()), "It is in use")] {
+            act(&mut app, "@trainer-remove");
+            crate::overlay::key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(app.engine.asked.last().unwrap().1, "trainer.remove");
+            // Past the few seconds that anything else said stays for.
+            let at = app.note.as_mut().map(|(_, _, at)| at).unwrap();
+            *at -= Duration::from_secs(60);
+            app.handle(Msg::Tick);
+            assert_eq!(said(&app), "Removing");
+            let id = app.engine.asked.iter().rfind(|(_, method, _)| method == "trainer.remove").unwrap().0;
+            app.handle(Msg::Reply(app.engine.run, id, reply));
+            assert_eq!(said(&app), after);
+        }
     }
 
     #[test]

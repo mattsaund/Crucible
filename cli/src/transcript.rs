@@ -113,7 +113,8 @@ fn output_rows(body: &str, look: &Look<'_>, failed: bool, out: &mut Vec<Line<'st
     if body.is_empty() {
         return;
     }
-    let first = [Span::styled("  ⎿ ", theme::faint())];
+    // Of the characters boxes are drawn with, which terminals draw themselves.
+    let first = [Span::styled("  └ ", theme::faint())];
     let rest = [Span::raw("    ")];
     let limit = if look.open { usize::MAX } else { OUTPUT_ROWS };
     let row = |line: &str| wrap(&[Span::styled(line.to_string(), theme::dim())], look.cols, &rest, &rest);
@@ -158,11 +159,28 @@ fn output_rows(body: &str, look: &Look<'_>, failed: bool, out: &mut Vec<Line<'st
 /// folder is on screen already, and it can take up whole lines. Commands are
 /// left exactly as they were run.
 fn from_project(summary: &str, root: &str) -> String {
+    let root = root.trim_end_matches(['/', '\\']);
     if root.is_empty() {
         return summary.to_string();
     }
-    let inner = format!("{}/", root.trim_end_matches('/'));
-    summary.replace(&inner, "").replace(root, ".")
+    // A longer path that only has it in it is another one.
+    let of_a_path = |c: char| c.is_alphanumeric() || "/\\._-".contains(c);
+    let mut out = String::new();
+    let mut rest = summary;
+    while let Some(at) = rest.find(root) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + root.len()..];
+        let inner = rest.strip_prefix(['/', '\\']).filter(|inner| inner.starts_with(|c: char| !c.is_whitespace()));
+        if out.ends_with(of_a_path) || inner.is_none() && rest.trim_start_matches(['/', '\\']).starts_with(of_a_path) {
+            out.push_str(root);
+        } else if let Some(inner) = inner {
+            rest = inner;
+        } else {
+            out.push('.');
+            rest = rest.trim_start_matches(['/', '\\']);
+        }
+    }
+    out + rest
 }
 
 /// The command that was run, over as many rows as it has lines, up to a few.
@@ -243,7 +261,7 @@ fn action_rows(action: &Action, look: &Look<'_>) -> Vec<Line<'static>> {
     if !action.picture.is_empty() {
         let room = look.cols.saturating_sub(4);
         let shown = text::fit_left(&from_project(&action.picture, look.root), room);
-        out.push(Line::from(vec![Span::styled("  ⎿ ", theme::faint()), Span::styled(shown, theme::dim())]));
+        out.push(Line::from(vec![Span::styled("  └ ", theme::faint()), Span::styled(shown, theme::dim())]));
     }
     if look.open {
         output_rows(&action.body, look, false, &mut out);
@@ -312,7 +330,9 @@ fn who_row(turn: &Turn, state: &State, cols: usize) -> Option<Line<'static>> {
     if ["keywords", "fallback"].contains(&route.source.as_str()) {
         spans.push(Span::styled(format!("  {}", route.source), theme::faint()));
     }
-    if turn.load_ms > 0.0 {
+    // One that failed has its time as well, and most often it is that the
+    // model did not come in.
+    if turn.load_ms > 0.0 && !turn.failed {
         spans.push(Span::styled(format!("  swapped in {:.1}s", turn.load_ms / 1000.0), theme::faint()));
     }
     Some(Line::from(text::fit_spans(spans, cols)))
@@ -350,7 +370,7 @@ fn tail_rows(kind: &str, tail: &str, language: &str, look: &Look<'_>, most: usiz
             .iter()
             .enumerate()
             .map(|(i, line)| {
-                let lead = if i == 0 { Span::styled("  ⎿ ", theme::faint()) } else { Span::raw("    ") };
+                let lead = if i == 0 { Span::styled("  └ ", theme::faint()) } else { Span::raw("    ") };
                 Line::from(vec![lead, Span::styled(text::fit(line, room), theme::dim())])
             })
             .collect();
@@ -722,7 +742,7 @@ mod tests {
         let turn = json!({"rev": 1, "prompt": "go", "streaming": true, "reply": "On it."});
         let out = live(arriving(turn.clone(), json!({"kind": "run", "label": "Running", "detail": "make", "tail": tail, "language": "shell"})), &LOOK, 5);
         let at = |needle: &str| out.iter().position(|l| l.trim() == needle);
-        assert!(at("On it.") < at("⎿ line 16"), "{out:?}");
+        assert!(at("On it.") < at("└ line 16"), "{out:?}");
         assert!(at("line 20").is_some() && at("line 15").is_none());
         let out = live(arriving(turn, json!({"kind": "write", "label": "Writing", "detail": "a.py", "tail": "x = 1\ny = ", "language": "a.py"})), &LOOK, 5);
         assert!(out.iter().any(|l| l == "   x = 1") && out.iter().any(|l| l == "   y ="), "{out:?}");
@@ -754,7 +774,7 @@ mod tests {
         assert!(out.iter().any(|l| l == "● $ npm te") && !out.iter().any(|l| l.contains("RUN")), "{out:?}");
         let out = live(arriving(turn("Checking. RUN: npm test"), json!({"kind": "run", "label": "Running", "detail": "npm test", "language": "shell", "tail": "ok 1\n"})), &LOOK, 5);
         assert_eq!(out.iter().filter(|l| l.contains("$ npm test")).count(), 1);
-        assert!(out.windows(2).any(|w| w[0] == "● $ npm test" && w[1] == "  ⎿ ok 1"), "{out:?}");
+        assert!(out.windows(2).any(|w| w[0] == "● $ npm test" && w[1] == "  └ ok 1"), "{out:?}");
         let out = live(arriving(turn(""), json!({"kind": "run", "label": "git", "detail": "status", "language": "shell"})), &LOOK, 5);
         assert!(out.iter().any(|l| l == "● $ git status"), "{out:?}");
     }
@@ -812,7 +832,7 @@ mod tests {
         let body: String = (0..30).map(|i| format!("line {i}\n")).collect();
         let out = action("ls  (exit 0)", &body, "");
         assert_eq!(out.len(), 10);
-        assert!(out[1].ends_with("⎿ line 0"));
+        assert!(out[1].ends_with("└ line 0"));
         assert!(out.last().unwrap().contains("+22 lines"));
         // One that failed says why at its end.
         let out = action("ls  (exit 2)", &body, "");
@@ -832,6 +852,14 @@ mod tests {
     fn the_project_folder_comes_off_a_steps_path() {
         assert_eq!(action("read /work/app/src/a.py", "", ""), vec!["● Read src/a.py"]);
         assert_eq!(action("listed /work/app (3 entries)", "", ""), vec!["● Listed . (3 entries)"]);
+        assert_eq!(action("listed /work/app/ (3 entries)", "", ""), vec!["● Listed . (3 entries)"]);
+        // The name of another can start the same, or have it further in.
+        for other in ["read /work/application/a.py", "read /work/app-2/a.py", "read /work/app.bak", "read /home/work/app/a.py", "read /work/app 2"] {
+            assert_eq!(from_project(other, "/work/app"), other.replace("/work/app 2", ". 2"));
+        }
+        assert_eq!(from_project("moved /work/app/a.py to /work/app/b/a.py", "/work/app/"), "moved a.py to b/a.py");
+        assert_eq!(from_project("read /etc/hosts", "/"), "read /etc/hosts");
+        assert_eq!(from_project(r"read C:\work\app\src\a.py", r"C:\work\app"), r"read src\a.py");
         assert_eq!(action("$ cat /work/app/a  (exit 0)", "", "")[0], "● $ cat /work/app/a");
         assert_eq!(action("bash$ echo $ x  (exit 0)", "", "")[0], "● bash$ echo $ x");
         assert_eq!(action("python: print(1)  (exit 0)", "", "")[0], "● python print(1)");
@@ -846,13 +874,14 @@ mod tests {
 
     #[test]
     fn who_answered_says_no_more_than_the_app_does() {
-        let with = |source: &str, load: f64| {
-            let out = drawn(json!({"rev": 1, "prompt": "p", "reply": "r", "load_ms": load, "route": {"expert": "a", "confidence": 0.56, "source": source}}), &LOOK);
+        let with = |source: &str, load: f64, failed: bool| {
+            let out = drawn(json!({"rev": 1, "prompt": "p", "reply": "r", "load_ms": load, "failed": failed, "route": {"expert": "a", "confidence": 0.56, "source": source}}), &LOOK);
             out.into_iter().find(|l| l.starts_with('◆')).unwrap()
         };
-        assert_eq!(with("router model", 0.0), "◆ Programming");
-        assert_eq!(with("pinned", 0.0), "◆ Programming");
-        assert_eq!(with("keywords", 1234.0), "◆ Programming  keywords  swapped in 1.2s");
+        assert_eq!(with("router model", 0.0, false), "◆ Programming");
+        assert_eq!(with("pinned", 0.0, false), "◆ Programming");
+        assert_eq!(with("keywords", 1234.0, false), "◆ Programming  keywords  swapped in 1.2s");
+        assert_eq!(with("keywords", 1234.0, true), "◆ Programming  keywords");
     }
 
     #[test]

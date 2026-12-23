@@ -168,9 +168,11 @@ pub fn files_like<'a>(files: impl Iterator<Item = &'a String>, query: &str, most
 
 fn paths_like(app: &App, typed: &str) -> Vec<Choice> {
     let folders_only = !app.input.text.starts_with("/attach");
-    let whole = app.folder.join(shellish(typed));
-    let (folder, start) = if typed.is_empty() || typed.ends_with('/') { (whole.clone(), String::new()) } else { (whole.parent().unwrap_or(&whole).to_path_buf(), whole.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()) };
-    let lead = &typed[..typed.rfind('/').map_or(0, |i| i + 1)];
+    let (folder, start, lead) = begun(typed, &app.folder);
+    if names_a_folder(start, lead) {
+        return vec![Choice { name: format!("{typed}/"), what: String::new() }];
+    }
+    let start = start.to_lowercase();
     let mut out: Vec<Choice> = std::fs::read_dir(folder)
         .into_iter()
         .flatten()
@@ -299,6 +301,7 @@ pub fn after_typing(app: &mut App) {
     if wants_files && stale {
         app.refresh_files();
     }
+    app.load_for_typing();
 }
 
 // --- each command ---------------------------------------------------------------
@@ -521,7 +524,8 @@ fn pick_chats(app: &mut App, title: &str, items: Vec<Item>, again: fn(&mut App))
 }
 
 fn resume(app: &mut App) {
-    app.call("recents", json!({"chats": 60}), |app, result| {
+    // As many as the engine gives. What is older is in its project's history.
+    app.call("recents", json!({"chats": 100}), |app, result| {
         let reply = match result {
             Ok(reply) => reply,
             Err(error) => return app.fail(&error),
@@ -531,6 +535,7 @@ fn resume(app: &mut App) {
             return app.say("No earlier chats");
         }
         pick_chats(app, "Chats", items, resume);
+        app.pick_none("Not lately, try /history");
     });
 }
 
@@ -742,6 +747,41 @@ pub fn homely(path: &str) -> String {
     }
 }
 
+/// A path as this machine gives it, as anybody would write it. Windows names
+/// what is really there "\\?\C:\work", which is not known for a home folder
+/// and is more than many programs can open. One too long for them is left.
+pub fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(unmarked) {
+        Some(plain) => PathBuf::from(plain),
+        None => path,
+    }
+}
+
+fn unmarked(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    let plain = match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        None => return None,
+    };
+    (plain.len() < 260).then_some(plain)
+}
+
+/// A path as far as it is typed: the folder it has come to, the start of a
+/// name in there, and all that was typed before that name.
+pub fn begun<'a>(typed: &'a str, base: &Path) -> (PathBuf, &'a str, &'a str) {
+    let slash = typed.rfind(|c: char| c == '/' || cfg!(windows) && c == '\\');
+    let quote = typed.len() - typed.trim_start_matches([' ', '"', '\'']).len();
+    let (lead, name) = typed.split_at(slash.map_or(quote, |i| i + 1));
+    (base.join(shellish(lead)), name, lead)
+}
+
+/// The home folder and the one above, which go on with a slash: they are not
+/// the start of the name of something.
+pub fn names_a_folder(name: &str, lead: &str) -> bool {
+    name == ".." || name == "~" && !lead.contains(['/', '\\'])
+}
+
 /// A path as typed: ~ for home, and quotes around one with spaces.
 pub fn shellish(raw: &str) -> String {
     let raw = raw.trim().trim_matches(['"', '\'']);
@@ -794,7 +834,7 @@ fn open_folder(app: &mut App, args: &str) {
     let Ok(path) = std::fs::canonicalize(&path) else {
         return app.fail(&format!("{args} is not there"));
     };
-    open_path(app, path);
+    open_path(app, plain(path));
 }
 
 fn open_path(app: &mut App, path: PathBuf) {
@@ -1048,7 +1088,29 @@ mod tests {
         typed(&mut app, "/open alpha");
         run_chosen(&mut app);
         assert_eq!(app.input.text, "");
+        // What the home folder is called is not in this one.
+        assert_eq!(typed(&mut app, "/open ~"), vec!["~/"]);
+        assert_eq!(typed(&mut app, "/open alpha/.."), vec!["alpha/../"]);
+        assert_eq!(typed(&mut app, "/open alpha/../al"), vec!["alpha/../alpha/"]);
+        typed(&mut app, "/open ~");
+        run_chosen(&mut app);
+        assert_eq!(app.input.text, "", "written out whole");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_path_windows_gives_is_written_as_anybody_would() {
+        for (given, wanted) in [
+            (r"\\?\C:\work\tides", r"C:\work\tides"),
+            (r"\\?\UNC\box\share\a", r"\\box\share\a"),
+            (r"\\?\Volume{4c1b}\a", r"\\?\Volume{4c1b}\a"),
+            (r"C:\work", r"C:\work"),
+            ("/home/me/tides", "/home/me/tides"),
+        ] {
+            assert_eq!(plain(given.into()), PathBuf::from(wanted));
+        }
+        let long = format!(r"\\?\C:\{}", "deep".repeat(80));
+        assert_eq!(plain(long.clone().into()), PathBuf::from(long));
     }
 
     #[test]
@@ -1072,6 +1134,37 @@ mod tests {
         run(&mut app, "tax");
         assert_eq!(app.route_target(), None);
         assert_eq!(app.engine.asked.last().unwrap().2, json!({"expert": "", "load": true}));
+    }
+
+    #[test]
+    fn whoever_reads_the_next_prompt_is_loaded_as_it_is_typed() {
+        let mut app = app();
+        app.first_push = false;
+        let loads = |app: &App| app.engine.asked.iter().filter(|(_, m, _)| m == "route.pick").map(|(_, _, p)| s(p, "expert")).collect::<Vec<_>>();
+        // Another chat each time, which is another prompt.
+        let hello = |app: &mut App, provider: &str, more: Value| {
+            let mut state = json!({"experts": [{"id": "programming", "name": "Programming", "phase": "dormant", "provider": provider}]});
+            state.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            app.state.apply(state);
+            app.session += "|";
+            typed(app, "hello");
+        };
+        for command in ["/", "/models", "!ls", " ", ""] {
+            typed(&mut app, command);
+        }
+        assert!(loads(&app).is_empty(), "nothing for a command");
+        typed(&mut app, "w");
+        typed(&mut app, "why is the sea");
+        assert_eq!(loads(&app), [""], "the delegator, once");
+        hello(&mut app, "", json!({"local_models": [{"seat": "", "file": "d.gguf", "delegator": true}]}));
+        assert_eq!(loads(&app).len(), 1, "it is there already");
+        app.route = "programming".into();
+        hello(&mut app, "", json!({"local_models": [{"seat": "", "file": "d.gguf", "delegator": true}]}));
+        assert_eq!(loads(&app), ["", "programming"]);
+        hello(&mut app, "", json!({"local_models": [{"seat": "programming", "file": "p.gguf", "delegator": false}]}));
+        hello(&mut app, "", json!({"busy": true}));
+        hello(&mut app, "Brain", json!({}));
+        assert_eq!(loads(&app).len(), 2, "there already, at work, and a provider's");
     }
 
     #[test]

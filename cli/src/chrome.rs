@@ -128,10 +128,16 @@ pub fn row(spans: Vec<Span<'static>>, cols: usize, here: bool) -> Line<'static> 
     if here { text::band(spans, cols, p().hover) } else { Line::from(spans) }
 }
 
-/// What a list or a page says when there is nothing in it, or not yet.
+/// What a list or a page says when there is nothing in it, or not yet, or
+/// why it has not: that is read to its end, over as many rows as it takes.
 pub fn empty(frame: &mut Frame, area: Rect, said: &str) {
-    let room = (area.width as usize).saturating_sub(EDGE + 1);
-    frame.buffer_mut().set_string(area.x + EDGE as u16, area.y, fit(said, room), theme::dim());
+    let margin = [Span::raw(" ".repeat(EDGE))];
+    let cols = (area.width as usize).saturating_sub(1);
+    let said = if area.height > 1 { text::one_line(said) } else { fit(said, cols.saturating_sub(EDGE)) };
+    let rows = text::wrap(&[Span::styled(said, theme::dim())], cols, &margin, &margin);
+    for (y, row) in (area.y..area.bottom()).zip(&rows) {
+        frame.buffer_mut().set_line(area.x, y, row, area.width);
+    }
 }
 
 pub fn heading(words: &str) -> Line<'static> {
@@ -258,6 +264,22 @@ mod tests {
             assert_eq!(tab_hit(&names, 40, at, 1), None);
         }
         assert_eq!(tab_hit(&names, 40, 3, 0), None);
+    }
+
+    #[test]
+    fn why_there_is_nothing_is_read_to_its_end() {
+        let why = "Hugging Face could not be reached (curl: (6) Could not resolve host: huggingface.co)";
+        let shown = |height: u16| {
+            let mut screen = ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 6)).unwrap();
+            screen.draw(|frame| empty(frame, Rect { x: 0, y: 1, width: 36, height }, why)).unwrap();
+            let buf = screen.backend().buffer().clone();
+            (0..6).map(|y| (0..40).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect::<Vec<_>>()
+        };
+        let rows = shown(5);
+        assert_eq!(rows[1..5].iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ").trim(), why);
+        assert!(rows.iter().all(|r| r.is_empty() || r.starts_with("   ") && width(r) <= 35), "{rows:#?}");
+        assert_eq!(shown(1)[1], "   Hugging Face could not be reach…");
+        assert!(shown(1)[2].is_empty() && shown(0).iter().all(String::is_empty));
     }
 
     #[test]

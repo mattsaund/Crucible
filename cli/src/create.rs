@@ -479,12 +479,15 @@ fn delete(app: &mut App, id: String) {
         if !yes {
             return;
         }
+        // Its checkpoints are gigabytes, which take a moment to go.
+        app.say_until_done("Deleting");
+        if let Some(x) = page(app) {
+            x.open = None;
+        }
         app.call("lab.delete", json!({"id": id}), |app, result| {
+            app.unsay("Deleting");
             if let Err(error) = result {
-                return app.fail(&error);
-            }
-            if let Some(x) = page(app) {
-                x.open = None;
+                app.fail(&error);
             }
             reload(app);
         });

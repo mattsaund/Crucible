@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 /// How long a step has to last to be shown.
 const HOLD: Duration = Duration::from_millis(280);
 
-const SPIN: [&str; 6] = ["✶", "✸", "✹", "✺", "✹", "✸"];
+/// All of one size. A terminal's own font seldom has them, and the plain star
+/// with six points was found in a wider one than the others, and jumped.
+const SPIN: [&str; 6] = ["✻", "✸", "✹", "✺", "✹", "✸"];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Step {
@@ -44,7 +46,8 @@ pub fn step(state: &State) -> Step {
     let Some(doing) = &state.activity else {
         return match state.mood.as_str() {
             "routing" => plain("Routing", "Choosing an expert"),
-            "talking" => plain("Answering", "Writing the answer"),
+            // The reply itself is the one step the engine has no name for.
+            "talking" => Step { label: "Answering".into(), ..plain("Answering", "Writing the answer") },
             _ => plain("Thinking", "Working on your prompt"),
         };
     };
@@ -77,6 +80,8 @@ pub struct Shown {
     /// When what is shown began, in milliseconds since the epoch.
     pub since: f64,
     next: Option<(Step, Instant)>,
+    /// The turn it is of, and who had it.
+    whose: (usize, String),
 }
 
 impl Shown {
@@ -84,6 +89,12 @@ impl Shown {
     pub fn follow(&mut self, state: &State, at: Instant) {
         let now_is = step(state);
         let since = state.activity.as_ref().map_or(0.0, |a| a.since);
+        // What the delegator was doing is not what the expert it chose is.
+        let whose = (state.turns.len(), state.turns.last().and_then(|t| who(state, t)).map_or(String::new(), |e| e.id.clone()));
+        if whose != self.whose {
+            *self = Shown { step: now_is, since, next: None, whose };
+            return;
+        }
         if now_is == self.step {
             self.since = since;
             self.next = None;
@@ -246,6 +257,24 @@ mod tests {
         assert_eq!(shown.step.said, "Writing style.css");
         shown.follow(&state(json!({"busy": false})), later(610));
         assert_eq!(shown.step, Step::default());
+    }
+
+    #[test]
+    fn a_step_goes_with_whoever_was_doing_it() {
+        let at = Instant::now();
+        let mut shown = Shown::default();
+        let mut v = doing("route", "Choosing an expert", "");
+        v["mood"] = json!("routing");
+        shown.follow(&state(v), at);
+        assert_eq!(shown.step.label, "Choosing an expert");
+        let s = state(doing("read", "Waiting", ""));
+        shown.follow(&s, at + Duration::from_millis(5));
+        assert!(said(&header(&s.turns[0], &s, &shown, 100)).starts_with("◆ Programming  Waiting"));
+        // The reply has no name of its own from the engine.
+        let s = state(json!({"busy": true, "mood": "talking", "experts": [{"id": "a", "name": "Programming"}], "linked": "a", "turns": [{"rev": 1, "streaming": true}]}));
+        shown.follow(&s, at + Duration::from_millis(400));
+        shown.follow(&s, at + Duration::from_millis(700));
+        assert_eq!(said(&header(&s.turns[0], &s, &shown, 100)), "◆ Programming  Answering");
     }
 
     #[test]

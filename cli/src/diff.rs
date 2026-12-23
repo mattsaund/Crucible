@@ -53,7 +53,9 @@ pub fn of_files(before: &str, after: &str) -> Vec<Row> {
     between(before, after, 1, 1, 3)
 }
 
-/// What a finished write kept: "@@ line N @@", then the changed stretch.
+/// What a finished write kept: "@@ line N @@", then the changed stretch with a
+/// line or two of what is around it. N is the first line that changed, so the
+/// ones before it count down from there. See util::unified_diff.
 /// Returns the rows, and the note when some were cut.
 pub fn of_written(body: &str) -> Option<(Vec<Row>, String)> {
     let mut lines = body.lines();
@@ -83,6 +85,7 @@ pub fn of_written(body: &str) -> Option<(Vec<Row>, String)> {
             new.push('\n');
         }
     }
+    let number = number.saturating_sub(kept.iter().take_while(|(tag, _)| *tag == ' ').count()).max(1);
     // Cut short, the stretch can't be matched up again: as it was kept.
     if !cut.is_empty() {
         let (mut o, mut n) = (number, number);
@@ -170,7 +173,8 @@ pub fn draw(rows: &[Row], path: &str, cols: usize, limit: usize, indent: &[Span<
         };
         let number = row.new.or(row.old).map_or(String::new(), |n| n.to_string());
         let first = vec![
-            Span::styled(format!("{number:>digits$} "), theme::faint()),
+            // On its band, as quiet as the others are off one.
+            Span::styled(format!("{number:>digits$} "), if bg.is_some() { theme::dim() } else { theme::faint() }),
             Span::styled(format!("{} ", row.tag), sign_style),
         ];
         let rest = vec![Span::raw(" ".repeat(gutter))];
@@ -220,13 +224,17 @@ mod tests {
 
     #[test]
     fn what_a_write_kept_is_read_back() {
-        let body = "@@ line 12 @@\n keep\n-old\n+new\n after\n";
+        // Line 12 is the one that changed, and two before it are kept.
+        let body = "@@ line 12 @@\n above\n keep\n-old\n+new\n after\n";
         let (rows, cut) = of_written(body).unwrap();
         assert!(cut.is_empty());
         assert_eq!(counts(&rows), (1, 1));
-        assert_eq!(rows[0].old, Some(12));
+        assert_eq!(rows[0].old, Some(10));
         let added = rows.iter().find(|r| r.tag == '+').unwrap();
-        assert_eq!(added.new, Some(13));
+        assert_eq!(added.new, Some(12));
+        // The very first line has none before it.
+        let (rows, _) = of_written("@@ line 1 @@\n-old\n+new\n after\n").unwrap();
+        assert_eq!((rows[0].old, rows[1].new, rows[2].new), (Some(1), Some(1), Some(2)));
     }
 
     #[test]

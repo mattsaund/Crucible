@@ -77,6 +77,8 @@ pub struct App {
     /// and this remember it in the one place.
     pub route: String,
     routed: bool,
+    /// The prompt a model was last loaded for as it was typed.
+    loaded_for: String,
     pub profiles: Profiles,
     pub menu: commands::Menu,
     pub menu_at: usize,
@@ -153,6 +155,7 @@ impl App {
             show_thinking: false,
             route: String::new(),
             routed: false,
+            loaded_for: String::new(),
             profiles: Profiles::default(),
             menu: commands::Menu::default(),
             menu_at: 0,
@@ -272,6 +275,19 @@ impl App {
         self.note = Some((text::capitalized(text), true, Instant::now()));
     }
 
+    /// Say what is under way, for as long as it takes. What is said otherwise
+    /// goes by itself after a few seconds.
+    pub fn say_until_done(&mut self, text: &str) {
+        self.note = Some((text.to_string(), false, Instant::now() + Duration::from_secs(3600)));
+    }
+
+    /// Take back what was said of something under way, now that it is over.
+    pub fn unsay(&mut self, text: &str) {
+        if self.note.as_ref().is_some_and(|(said, _, _)| said == text) {
+            self.note = None;
+        }
+    }
+
     // --- going between screens --------------------------------------------------
 
     /// To `screen`, with the one showing kept under it.
@@ -327,6 +343,11 @@ impl App {
             // From an engine that was replaced.
             Msg::Push(..) | Msg::Reply(..) | Msg::Gone(..) => return,
             Msg::Work(work) => work(self),
+            Msg::Window(color) => {
+                theme::begin(theme::Window::of(color));
+                theme::choose(&self.theme_choice);
+                self.recolor();
+            }
             Msg::Quit => self.quitting = true,
             Msg::Tick => {
                 settings::tick(self);
@@ -392,8 +413,8 @@ impl App {
                 self.status_at = None;
             }
         } else {
-            if self.began.take().is_some() && self.note.as_ref().is_some_and(|(said, _, _)| said == "Stopping") {
-                self.note = None;
+            if self.began.take().is_some() {
+                self.unsay("Stopping");
             }
             if self.outbox.is_none() {
                 if let Some(next) = self.queue.pop_front() {
@@ -429,7 +450,7 @@ impl App {
         self.fetch("runtimes");
         self.call("prefs", json!({}), |app, result| {
             let Ok(prefs) = result else { return };
-            app.input.history = state::words(&prefs, "cli_history");
+            app.input.recall(state::words(&prefs, "cli_history"));
             app.route = s(&prefs, "route");
             app.routed = false;
             app.tell_route();
@@ -457,6 +478,32 @@ impl App {
         if let Some(expert) = self.route_target() {
             self.routed = true;
             self.call("route.pick", json!({"expert": expert, "load": false}), |_, _| {});
+        }
+    }
+
+    /// Whoever will read the next prompt, loaded while it is being typed, as
+    /// the app does (loadForTyping in ui/chat.js). Nothing is loaded for a
+    /// terminal that was only opened, since the card may be wanted for
+    /// something else. Somebody typing is about to ask for one, and the
+    /// seconds it takes are spent on the typing and not after it. Once for
+    /// each prompt, and never for a command.
+    pub fn load_for_typing(&mut self) {
+        let said = self.input.text.trim_start();
+        if said.is_empty() || said.starts_with(['/', '!']) || self.first_push || self.state.busy || self.testing.is_some() {
+            return;
+        }
+        let target = self.route_target().unwrap_or_default();
+        let prompt = format!("{target}|{}|{}", self.session, self.state.turns.len());
+        if self.loaded_for == prompt {
+            return;
+        }
+        self.loaded_for = prompt;
+        let here = list(&self.state.raw, "local_models").iter().any(|m| if target.is_empty() { b(m, "delegator") } else { s(m, "seat") == target && !b(m, "delegator") });
+        // A provider's model is a request away, and one whose file is gone
+        // would only say so.
+        let nothing = self.state.expert(&target).is_some_and(|e| !e.provider.is_empty() || e.phase == "missing");
+        if !here && !nothing {
+            self.call("route.pick", json!({"expert": target, "load": true}), |_, _| {});
         }
     }
 
@@ -542,18 +589,16 @@ impl App {
 
     pub fn set_theme(&mut self, choice: &str) {
         self.theme_choice = choice.to_string();
-        let light = match choice {
-            "light" => true,
-            "dark" => false,
-            _ => crate::detected_light(),
-        };
-        theme::set_painted(["light", "dark"].contains(&choice) && light != crate::detected_light());
-        if light != theme::is_light() {
-            theme::set_light(light);
-            crate::highlight::forget();
-            self.feed.clear();
-            self.edit_drawn = None;
+        if theme::choose(choice) {
+            self.recolor();
         }
+    }
+
+    /// Everything that was kept is in the colors of before.
+    fn recolor(&mut self) {
+        crate::highlight::forget();
+        self.feed.clear();
+        self.edit_drawn = None;
     }
 
     // --- sending --------------------------------------------------------------
@@ -566,7 +611,7 @@ impl App {
             return;
         }
         if self.input.remember(&shown) {
-            self.remember("cli_history", json!(self.input.history));
+            self.remember("cli_history", json!(self.input.kept()));
         }
         self.input.clear();
         self.menu_at = 0;

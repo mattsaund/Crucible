@@ -354,7 +354,9 @@ fn remove(app: &mut App, path: String, dir: bool) {
         if !yes {
             return;
         }
+        app.say_until_done("Deleting");
         app.call("project.delete", json!({"path": path}), move |app, result| {
+            app.unsay("Deleting");
             if let Err(error) = result {
                 app.fail(&error);
             } else if let Some(x) = page(app) {

@@ -23,6 +23,10 @@ pub const SCALE: [(&str, &str); 6] =
 /// key yet, is asked for again after this long.
 const AGAIN: Duration = Duration::from_secs(30);
 
+/// The experts prompts do not go to are asked about this long after the
+/// start, when what is on screen first has been seen to.
+const AHEAD: Duration = Duration::from_millis(1200);
+
 pub fn effort_name(level: &str) -> &str {
     SCALE.iter().find(|(id, _)| *id == level).map_or(level, |(_, name)| *name)
 }
@@ -141,6 +145,9 @@ pub struct Profiles {
     /// How many times they have all been forgotten. An answer to a question
     /// asked before that is not kept.
     round: u32,
+    /// When the experts were last gone through with nothing left to ask. It
+    /// is not done again after every key.
+    none_due: Option<Instant>,
 }
 
 impl Profiles {
@@ -181,23 +188,47 @@ pub fn profile(app: &App) -> Option<Profile> {
     }
 }
 
-/// Ask for the profile of where prompts go, when it is not known or was not
-/// settled. Called after everything that happens, and asks once.
-pub fn follow(app: &mut App) {
-    let Some(id) = app.route_target() else { return };
-    if app.config.is_null() {
-        return;
-    }
-    let key = key_of(app, &id);
-    let due = match (app.profiles.known.get(&key), app.profiles.asked.get(&key)) {
+/// Whether the profile with this key is to be asked for: when it is not known,
+/// or was not settled a while ago.
+fn due(app: &App, key: &str) -> bool {
+    match (app.profiles.known.get(key), app.profiles.asked.get(key)) {
         (_, Some(Asked::Now)) => false,
         (None, _) => true,
         (Some(known), Some(Asked::At(when))) => !known.settled && when.elapsed() > AGAIN,
         (Some(known), None) => !known.settled,
-    };
-    if !due {
+    }
+}
+
+/// Ask for the profile of where prompts go, and a moment after the start for
+/// every expert's with a model here, so that what one takes is known when it
+/// is picked. Not a provider's, which is a request to somebody's server for
+/// what nobody has asked to see. Called after everything that happens, and
+/// asks for each once.
+pub fn follow(app: &mut App) {
+    if app.config.is_null() {
         return;
     }
+    if let Some(id) = app.route_target() {
+        let key = key_of(app, &id);
+        if due(app, &key) {
+            ask(app, key, id);
+        }
+    }
+    // The others one at a time, each a file to be opened. All at once, the
+    // engine would have a list of models to answer behind every one of them.
+    let waiting = app.profiles.asked.values().any(|asked| matches!(asked, Asked::Now));
+    if waiting || app.born.elapsed() < AHEAD || app.profiles.none_due.is_some_and(|at| at.elapsed() < AHEAD) {
+        return;
+    }
+    let here = app.state.seated().filter(|e| e.provider.is_empty() && e.phase != "missing");
+    let next = here.map(|e| (key_of(app, &e.id), e.id.clone())).find(|(key, _)| due(app, key));
+    match next {
+        Some((key, id)) => ask(app, key, id),
+        None => app.profiles.none_due = Some(Instant::now()),
+    }
+}
+
+fn ask(app: &mut App, key: String, id: String) {
     app.profiles.asked.insert(key.clone(), Asked::Now);
     let round = app.profiles.round;
     app.call("reasoning.profile", json!({"expert": id}), move |app, result| {
@@ -353,6 +384,38 @@ mod tests {
         let e = effort_of(&Profile::of_box(), "", "", "");
         assert_eq!((e.effective.as_str(), e.levels.len()), ("", 6));
         assert_eq!(effort_of(&Profile::of_box(), "", "high", "high").effective, "high");
+    }
+
+    #[test]
+    fn what_a_model_here_takes_is_known_before_it_is_picked() {
+        let mut app = App::new(crate::engine::Engine::none(), "/".into(), false);
+        app.state.apply(json!({"experts": [
+            {"id": "a", "name": "A", "model": "a.gguf", "phase": "dormant"}, {"id": "b", "name": "B", "model": "b.gguf", "phase": "missing"},
+            {"id": "c", "name": "C", "model": "gpt", "provider": "Brain", "phase": "dormant"}, {"id": "d", "name": "D", "phase": "unconfigured"},
+            {"id": "e", "name": "E", "model": "e.gguf", "phase": "dormant"}]}));
+        app.config = json!({"experts": [], "providers": []});
+        let asked = |app: &App| app.engine.asked.iter().map(|(_, _, p)| s(p, "expert")).collect::<Vec<_>>();
+        let answer = |app: &mut App| {
+            let id = app.engine.asked.last().unwrap().0;
+            let takes = json!({"levels": ["low"], "thinking": "none", "settled": true});
+            app.handle(crate::engine::Msg::Reply(app.engine.run, id, Ok(takes)));
+        };
+        follow(&mut app);
+        assert!(asked(&app).is_empty(), "not as it starts");
+        app.born -= AHEAD * 2;
+        follow(&mut app);
+        follow(&mut app);
+        assert_eq!(asked(&app), ["a"], "one at a time");
+        answer(&mut app);
+        follow(&mut app);
+        answer(&mut app);
+        follow(&mut app);
+        follow(&mut app);
+        assert_eq!(asked(&app), ["a", "e"], "each with a model that is here, once");
+        // A provider's when prompts go to it, and not before.
+        app.route = "c".into();
+        follow(&mut app);
+        assert_eq!(asked(&app), ["a", "e", "c"]);
     }
 
     #[test]

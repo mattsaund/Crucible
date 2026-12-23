@@ -5,7 +5,7 @@
 
 use crate::app::{App, Screen};
 use crate::chrome;
-use crate::commands::{homely, shellish};
+use crate::commands::{homely, plain, shellish};
 use crate::list::List;
 use crate::picture::Picture;
 use crate::screens::{self, open_outside, Page};
@@ -290,7 +290,7 @@ fn picture_of(app: &mut App, path: String, seen: Value, mut raw: Vec<u8>) {
 fn on_disk(app: &App, path: &str) -> Option<PathBuf> {
     let root = std::fs::canonicalize(app.state.root()).ok()?;
     let file = std::fs::canonicalize(root.join(path)).ok()?;
-    file.starts_with(&root).then_some(file)
+    file.starts_with(&root).then(|| plain(file))
 }
 
 fn saved(app: &mut App, thing: &Thing, result: Result<String, String>) {
@@ -342,6 +342,23 @@ fn save_as(app: &mut App, thing: Thing) {
     });
 }
 
+/// Whether two paths are the one file, whatever it is called by each.
+fn one_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// A copy empties what it writes over before it reads a word, so a file saved
+/// over itself would be lost. It is where it was to go already.
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if one_file(from, to) { Ok(()) } else { std::fs::copy(from, to).map(|_| ()) }
+}
+
 fn save_to(app: &mut App, thing: Thing, to: PathBuf) {
     let shown = to.to_string_lossy().to_string();
     if let Some(x) = page(app) {
@@ -352,7 +369,7 @@ fn save_to(app: &mut App, thing: Thing, to: PathBuf) {
         let from = on_disk(app, &thing.path);
         app.engine.away(move || {
             let done = match from {
-                Some(from) => place(&to).and_then(|()| std::fs::copy(from, &to)).map(|_| shown).map_err(|e| e.to_string()),
+                Some(from) => place(&to).and_then(|()| copy(&from, &to)).map(|()| shown).map_err(|e| e.to_string()),
                 None => Err(format!("{} is not there any more", thing.path)),
             };
             Box::new(move |app| saved(app, &thing, done))
@@ -461,7 +478,7 @@ pub fn key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('d') if !ctrl => download(app, thing),
         KeyCode::Char('s') if !ctrl => save_as(app, thing),
         KeyCode::Char('o') if !ctrl => {
-            let outside = if thing.build { std::fs::canonicalize(app.state.root()).ok() } else { on_disk(app, &thing.path) };
+            let outside = if thing.build { std::fs::canonicalize(app.state.root()).ok().map(plain) } else { on_disk(app, &thing.path) };
             match outside.ok_or_else(|| "It is not there any more".to_string()).and_then(|path| open_outside(&path.to_string_lossy())) {
                 Ok(()) => app.say("Opened"),
                 Err(error) => app.fail(&error),
@@ -808,6 +825,34 @@ mod tests {
                 assert!(width(said(&head).trim_end()) <= cols && width(said(&body[0]).trim_end()) <= cols, "{cols} from {from}");
             }
         }
+    }
+
+    #[test]
+    fn a_file_saved_over_itself_is_still_there() {
+        let folder = std::env::temp_dir().join(format!("crucible-over-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("in")).unwrap();
+        let (file, other) = (folder.join("a.txt"), folder.join("b.txt"));
+        std::fs::write(&file, "the tides").unwrap();
+        std::fs::write(&other, "something else").unwrap();
+        let said = |path: &Path| std::fs::read_to_string(path).unwrap();
+        for itself in [file.clone(), folder.join("in/../a.txt")] {
+            copy(&file, &itself).unwrap();
+            assert_eq!(said(&file), "the tides", "{itself:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&file, folder.join("link.txt")).unwrap();
+            std::fs::hard_link(&file, folder.join("twin.txt")).unwrap();
+            for itself in ["link.txt", "twin.txt"] {
+                copy(&file, &folder.join(itself)).unwrap();
+                assert_eq!(said(&file), "the tides", "{itself}");
+            }
+        }
+        copy(&file, &other).unwrap();
+        assert_eq!(said(&other), "the tides");
+        assert!(copy(&folder.join("gone.txt"), &other).is_err());
+        assert_eq!(said(&other), "the tides", "nothing to copy, and nothing lost");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use crate::app::App;
 use crate::chrome::{self, hints, Key};
+use crate::commands::{begun, names_a_folder, shellish};
 use crate::composer::Composer;
 use crate::state::{list, n, s, words};
 use crate::text::{self, bytes, fit, fit_left, width, wrap};
@@ -16,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Widget};
 use ratatui::Frame;
 use serde_json::json;
+use std::path::PathBuf;
 
 #[derive(Clone, Default)]
 pub struct Item {
@@ -67,8 +69,14 @@ pub struct Picker {
     /// How what is typed narrows the list, when it is not by which of them
     /// have it in them.
     by: Option<Found>,
+    /// What is said when nothing matches what is typed.
+    none: &'static str,
     /// Whether what is typed can be the answer, when nothing matches it.
     free: bool,
+    /// In a list of what is in a folder: where a path that is typed goes on
+    /// from, whether a file will do, and whether the one typed is there.
+    base: Option<(PathBuf, bool)>,
+    there: bool,
     /// Where each row was drawn, for a click.
     placed: Vec<(u16, usize)>,
     area: Rect,
@@ -106,6 +114,21 @@ impl Picker {
         if !shown.contains(&self.at) {
             self.at = shown.first().copied().unwrap_or(0);
         }
+        self.there = self.base.as_ref().is_none_or(|(folder, files)| {
+            let path = folder.join(shellish(&self.filter));
+            path.is_dir() || *files && path.exists()
+        });
+    }
+
+    /// What is typed, gone on with as far as there is one way to.
+    fn complete(&mut self) -> bool {
+        let more = self.base.as_ref().filter(|_| !self.filter.is_empty()).and_then(|(folder, _)| complete_path(&self.filter, folder));
+        if let Some(more) = more {
+            self.filter = more;
+            self.settle();
+            return true;
+        }
+        false
     }
 
     fn step(&mut self, by: isize) {
@@ -202,7 +225,10 @@ impl App {
             then: Some(Box::new(then)),
             other: None,
             by: None,
+            none: "Nothing",
             free: false,
+            base: None,
+            there: true,
             placed: Vec::new(),
             area: Rect::default(),
         }));
@@ -223,6 +249,13 @@ impl App {
         }
     }
 
+    /// Where to look instead, when the list just opened is not all there is.
+    pub fn pick_none(&mut self, said: &'static str) {
+        if let Some(Overlay::Picker(m)) = &mut self.overlay {
+            m.none = said;
+        }
+    }
+
     /// Take what is typed as it is, when nothing in the list is it.
     pub fn pick_free(&mut self) {
         if let Some(Overlay::Picker(m)) = &mut self.overlay {
@@ -240,6 +273,8 @@ impl App {
     }
 
     pub fn ask(&mut self, title: &str, body: &[&str], yes: &str, no: &str, then: impl FnOnce(&mut App, bool) + 'static) {
+        // What was said was about what was done before this.
+        self.note = None;
         self.overlay = Some(Overlay::Ask(Ask {
             title: title.into(),
             body: body.iter().map(|s| (*s).to_string()).collect(),
@@ -316,6 +351,8 @@ impl App {
             let from = items.iter().position(|i| !wanted.from.is_empty() && i.value == wanted.from);
             let at = from.or_else(|| items.iter().position(|i| wanted.folder && !wanted.either || !matches!(i.value.as_str(), "." | "..")));
             let again = title.clone();
+            let (listed, files) = (items.iter().map(|i| i.value.clone()).collect::<Vec<_>>(), !wanted.folder || wanted.either);
+            let base = PathBuf::from(&here);
             app.pick(&title, items, move |app, item| {
                 let base = std::path::Path::new(&here);
                 let mut wanted = Wanted { from: String::new(), ..wanted };
@@ -328,15 +365,14 @@ impl App {
                         wanted.from = base.file_name().map(|name| format!("{}/", name.to_string_lossy())).unwrap_or_default();
                         app.browse(&again, &s(&found, "parent"), wanted, then);
                     }
-                    name if name.ends_with('/') => {
-                        let into = base.join(name.trim_end_matches('/')).to_string_lossy().to_string();
-                        app.browse(&again, &into, wanted, then);
-                    }
                     typed => {
-                        let path = base.join(crate::commands::shellish(typed));
+                        // One of the list is what it is called. A path that
+                        // was typed is read as a shell would.
+                        let whole = if listed.iter().any(|name| name == typed) { base.join(typed) } else { base.join(shellish(typed)) };
+                        let path: PathBuf = whole.components().collect(); // without a slash at its end
                         if path.is_dir() {
                             app.browse(&again, &path.to_string_lossy(), wanted, then);
-                        } else if path.exists() && (!wanted.folder || wanted.either) {
+                        } else if path.exists() && files {
                             app.browsed = path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
                             then(app, path.to_string_lossy().to_string());
                         } else {
@@ -345,9 +381,9 @@ impl App {
                     }
                 }
             });
-            app.pick_free();
-            if let (Some(Overlay::Picker(m)), Some(at)) = (&mut app.overlay, at) {
-                m.at = at;
+            if let Some(Overlay::Picker(m)) = &mut app.overlay {
+                (m.free, m.base) = (true, Some((base, files)));
+                m.at = at.unwrap_or(m.at);
             }
         });
     }
@@ -356,19 +392,21 @@ impl App {
 /// As much more of the path typed so far as there is only one way to go on
 /// with, and what there is when there are several.
 pub fn complete_path(typed: &str, base: &std::path::Path) -> Option<String> {
-    let whole = base.join(crate::commands::shellish(typed));
-    let (folder, start) = if typed.ends_with(['/', '\\']) { (whole, String::new()) } else { (whole.parent()?.to_path_buf(), whole.file_name()?.to_string_lossy().to_string()) };
+    let (folder, start, lead) = begun(typed, base);
+    if names_a_folder(start, lead) {
+        return Some(format!("{typed}/"));
+    }
     let mut found: Vec<String> = std::fs::read_dir(folder)
         .ok()?
         .flatten()
         .filter(|e| start.starts_with('.') || !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.file_name().to_string_lossy().to_string() + if e.path().is_dir() { "/" } else { "" })
-        .filter(|name| name.starts_with(&start))
+        .filter(|name| name.starts_with(start))
         .collect();
     found.sort();
     let first = found.first()?.clone();
     let common = found.iter().fold(first, |so_far, name| so_far.chars().zip(name.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a).collect());
-    (common.len() > start.len()).then(|| format!("{}{common}", &typed[..typed.len() - start.len()]))
+    (common.len() > start.len()).then(|| format!("{lead}{common}"))
 }
 
 /// A key for whatever is open. It is put back unless the key finished it.
@@ -393,7 +431,11 @@ pub fn key(app: &mut App, key: KeyEvent) {
                 KeyCode::Char('p') if ctrl => m.step(-1),
                 KeyCode::Char('n') if ctrl => m.step(1),
                 KeyCode::BackTab => m.step(-1),
-                KeyCode::Tab => m.step(1),
+                KeyCode::Tab => {
+                    if !m.complete() {
+                        m.step(1);
+                    }
+                }
                 KeyCode::PageUp => m.step(-8),
                 KeyCode::PageDown => m.step(8),
                 KeyCode::Home => m.step(-100_000),
@@ -476,7 +518,7 @@ pub fn key(app: &mut App, key: KeyEvent) {
 fn choose(app: &mut App, mut m: Picker) {
     let item = if m.landing().contains(&m.at) {
         m.items[m.at].clone()
-    } else if m.free && !m.filter.trim().is_empty() {
+    } else if m.free && m.there && !m.filter.trim().is_empty() {
         Item::new(m.filter.trim(), m.filter.trim())
     } else {
         app.overlay = Some(Overlay::Picker(m));
@@ -559,14 +601,18 @@ fn draw_picker(frame: &mut Frame, screen: Rect, m: &mut Picker) {
     let shown = m.shown();
     let widest = |of: fn(&Item) -> usize| m.items.iter().filter(|i| !i.head).map(of).max().unwrap_or(0);
     let (labels, hints_) = (widest(|i| width(&i.label)), widest(|i| width(&i.hint)));
-    let keys: Vec<Key<'_>> = match &m.other {
-        Some((called, _)) => vec![("enter", "choose"), ("ctrl+x", *called), ("esc", "back")],
-        None => vec![("enter", "choose"), ("esc", "back")],
-    };
+    let mut keys: Vec<Key<'_>> = vec![("enter", "choose")];
+    if m.base.is_some() && !m.filter.is_empty() {
+        keys.push(("tab", "complete"));
+    }
+    if let Some((called, _)) = &m.other {
+        keys.push(("ctrl+x", *called));
+    }
+    keys.push(("esc", "back"));
     let searches = usize::from(m.searches());
     // As wide as the widest of either column in it, whatever is filtered, so
     // that it holds still as it is typed into.
-    let cols = (labels + hints_ + 13).max(width(&m.title) + 8).clamp(42, 100);
+    let cols = (labels + hints_ + 13).max(width(&m.title) + 8).clamp(48, 100);
     let area = centered(screen, cols, m.items.len().clamp(1, 18) + searches + 4);
     let inner = panel(frame, area, &m.title);
     let cols = inner.width as usize;
@@ -575,7 +621,8 @@ fn draw_picker(frame: &mut Frame, screen: Rect, m: &mut Picker) {
         let line = if m.filter.is_empty() {
             Line::from(Span::styled("   type to filter", theme::faint()))
         } else {
-            Line::from(vec![Span::styled("   ", theme::flame()), Span::styled(format!("{}▏", m.filter), theme::lit())])
+            // The end of a long one, which is what is being typed.
+            Line::from(vec![Span::raw("   "), Span::styled(format!("{}▏", fit_left(&m.filter, cols.saturating_sub(5))), theme::lit())])
         };
         frame.buffer_mut().set_line(inner.x, y, &line, inner.width);
         y += 1;
@@ -609,7 +656,12 @@ fn draw_picker(frame: &mut Frame, screen: Rect, m: &mut Picker) {
         m.placed.push((y, *index));
     }
     if m.landing().is_empty() {
-        let said = if m.free && !m.filter.is_empty() { "Enter goes there" } else { "Nothing" };
+        let said = match m.free && !m.filter.trim().is_empty() {
+            true if m.base.is_none() => "Enter uses it",
+            true if m.there => "Enter goes there",
+            true => "Not there",
+            false => m.none,
+        };
         frame.buffer_mut().set_string(inner.x + 3, y, said, theme::faint());
     }
     chrome::scrollbar(frame.buffer_mut(), Rect { x: inner.x, y, width: inner.width, height: height as u16 }, top, shown.len());
@@ -714,6 +766,17 @@ mod tests {
         assert_eq!(complete_path("models/small.", &folder).as_deref(), Some("models/small.gguf"));
         assert_eq!(complete_path("models/.h", &folder).as_deref(), Some("models/.hidden"));
         assert_eq!(complete_path("nothing", &folder), None);
+        // The home folder and the one above are a name of their own, and not
+        // of anything that is in this one.
+        assert_eq!(complete_path("~", &folder).as_deref(), Some("~/"));
+        assert_eq!(complete_path("models/..", &folder).as_deref(), Some("models/../"));
+        assert_eq!(complete_path("models/../mo", &folder).as_deref(), Some("models/../models/"));
+        // A quote it starts with stays, and one that closes it is the end.
+        assert_eq!(complete_path("\"mo", &folder).as_deref(), Some("\"models/"));
+        assert_eq!(complete_path("'models/small.'", &folder), None);
+        for odd in ["", " ", "\"", "''", "/", "~/", ".", "./", "models/.", "models//", "~nobody", "日本/語", "mo "] {
+            complete_path(odd, &folder);
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -745,5 +808,51 @@ mod tests {
         assert_eq!(m.at, 1);
         m.typed("zz");
         assert!(m.landing().is_empty());
+    }
+
+    #[test]
+    fn a_path_typed_into_a_list_of_files_is_gone_to() {
+        let root = std::env::temp_dir().join(format!("crucible-browse-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("docs/tides")).unwrap();
+        std::fs::write(root.join("docs/notes.txt"), "").unwrap();
+        let mut app = App::new(crate::engine::Engine::none(), root.clone(), false);
+        let answer = |_: &str, params: &serde_json::Value| {
+            let here = PathBuf::from(s(params, "path"));
+            let entries: Vec<String> = std::fs::read_dir(&here).map_err(|e| e.to_string())?.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+            Ok(json!({"path": here.to_string_lossy(), "parent": here.parent().map(|p| p.to_string_lossy().to_string()), "entries": entries, "files": []}))
+        };
+        let press = |app: &mut App, code: KeyCode| {
+            key(app, KeyEvent::from(code));
+            crate::pretend::settle_with(app, answer);
+        };
+        let list = |app: &App| match &app.overlay {
+            Some(Overlay::Picker(m)) => (m.filter.clone(), m.there, m.landing().len()),
+            _ => panic!("no list"),
+        };
+        let chosen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let keep = chosen.clone();
+        app.browse("Work in", &root.to_string_lossy(), Wanted { folder: true, ..Default::default() }, move |_, path| *keep.borrow_mut() = path);
+        crate::pretend::settle_with(&mut app, answer);
+        for c in "docs/ti".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert_eq!(list(&app), ("docs/ti".into(), false, 0));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(list(&app).0, "docs/ti", "what is not there is not gone to");
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(list(&app), ("docs/tides/".into(), true, 0));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(list(&app), (String::new(), true, 2), "in it: this folder, and the one it is in");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.overlay.is_none());
+        assert_eq!(PathBuf::from(&*chosen.borrow()), root.join("docs/tides"));
+        // A file is not a folder to work in.
+        app.browse("Work in", &root.to_string_lossy(), Wanted { folder: true, ..Default::default() }, |_, _| {});
+        crate::pretend::settle_with(&mut app, answer);
+        for c in "docs/notes.txt".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(!list(&app).1);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

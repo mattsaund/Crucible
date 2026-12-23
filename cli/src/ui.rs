@@ -137,8 +137,10 @@ fn working(app: &App, cols: usize) -> Line<'static> {
     if app.first_push {
         return doing::indicator(ms, "Starting", "", "", cols);
     }
+    // Words of their own start where the words beside a mark do.
+    let words = |said: &str, style: Style| Line::from(vec![Span::raw("  "), Span::styled(fit(&text::one_line(said), cols.saturating_sub(2)), style)]);
     if let Some((said, bad, _)) = &app.note {
-        return Line::from(Span::styled(fit(&text::one_line(said), cols), if *bad { theme::bad() } else { theme::lit() }));
+        return words(said, if *bad { theme::bad() } else { theme::lit() });
     }
     if let Some(setup) = state.raw.get("setup").filter(|x| b(x, "running")) {
         if let Some(now) = list(setup, "items").iter().find(|i| s(i, "state") == "working") {
@@ -157,12 +159,11 @@ fn working(app: &App, cols: usize) -> Line<'static> {
     // News for a moment, and an error until something else happens.
     let fresh = app.status_at.is_some_and(|at| at.elapsed().as_secs() < 6);
     if !state.status.is_empty() && (state.mood == "error" || fresh) {
-        let style = if state.mood == "error" { theme::bad() } else { theme::dim() };
-        return Line::from(Span::styled(fit(&text::capitalized(&text::one_line(&state.status)), cols), style));
+        return words(&text::capitalized(&state.status), if state.mood == "error" { theme::bad() } else { theme::dim() });
     }
     let problem = s(&state.raw, "delegator_problem");
     if !problem.is_empty() {
-        return Line::from(Span::styled(fit(&format!("Delegator: {problem}"), cols), theme::bad()));
+        return words(&format!("Delegator: {problem}"), theme::bad());
     }
     Line::default()
 }
@@ -477,8 +478,16 @@ fn chat(frame: &mut Frame, app: &mut App, area: Rect) {
         };
         frame.buffer_mut().set_string(inner.x + 2, inner.y, fit(hint, inner_cols), theme::faint());
     }
+    let chips = app.input.chips();
     for (i, (start, end)) in box_rows.iter().skip(top).take(box_inner as usize).enumerate() {
-        frame.buffer_mut().set_string(inner.x + 2, inner.y + i as u16, &app.input.text[*start..*end], theme::text());
+        let (x, y) = (inner.x + 2, inner.y + i as u16);
+        frame.buffer_mut().set_string(x, y, &app.input.text[*start..*end], theme::text());
+        // What a chip stands for is not in the box, so it is told apart from
+        // the words that are.
+        for (from, to) in chips.iter().map(|(from, to)| (*from.max(start), *to.min(end))).filter(|(from, to)| from < to) {
+            let (before, wide) = (width(&app.input.text[*start..from]) as u16, width(&app.input.text[from..to]) as u16);
+            frame.buffer_mut().set_style(Rect { x: x + before, y, width: wide, height: 1 }.intersection(box_area), theme::lit());
+        }
     }
     app.box_at = (Rect { x: inner.x + 2, y: inner.y, width: inner_cols as u16 + 1, height: box_inner }, top);
     if app.overlay.is_none() {
@@ -595,6 +604,19 @@ mod tests {
                 }
             }
             back_out(&mut app, command.name);
+        }
+    }
+
+    #[test]
+    fn a_chat_that_is_not_among_the_latest_is_looked_for_in_the_history() {
+        for (command, said) in [("resume", "Not lately, try /history"), ("history", "Nothing")] {
+            let mut app = pretend::app();
+            commands::run(&mut app, command);
+            pretend::settle(&mut app);
+            press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+            press(&mut app, KeyCode::Char('q'), KeyModifiers::NONE);
+            let shown = drawn(&mut app, 100, 30);
+            assert!(shown.iter().any(|row| row.contains(said)), "/{command}: {shown:#?}");
         }
     }
 

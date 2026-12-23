@@ -25,6 +25,8 @@ pub enum Msg {
     Reply(u32, u64, Result<Value, String>),
     Gone(u32, String),
     Work(Work),
+    /// The color of the terminal's window, said later than it was asked.
+    Window([u8; 3]),
     /// The program was told to end: the terminal was closed, say.
     Quit,
     Tick,
@@ -51,7 +53,7 @@ pub fn find() -> Option<PathBuf> {
         return Some(PathBuf::from(path));
     }
     let me = std::env::current_exe().ok()?;
-    let me = std::fs::canonicalize(&me).unwrap_or(me);
+    let me = std::fs::canonicalize(&me).map_or(me, crate::commands::plain);
     let here = me.parent()?;
     let mut places = vec![here.join(ENGINE), here.join("../lib/crucible-cli").join(ENGINE)];
     for up in here.ancestors().take(5) {

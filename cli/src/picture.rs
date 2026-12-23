@@ -129,7 +129,7 @@ impl Picture {
         let w = ((f64::from(self.picture.width()) * scale).round() as u32).max(1);
         let h = ((f64::from(self.picture.height()) * scale).round() as u32).max(1);
         let filter = if scale > 1.0 { FilterType::Nearest } else { FilterType::Triangle };
-        let under = if theme::is_light() { [255, 255, 255] } else { [8, 8, 10] };
+        let under = theme::window();
         let small = flat(&self.picture.resize_exact(w, h, filter), under);
         let color = |x: u32, y: u32| small.get_pixel_checked(x, y).map_or(Color::Rgb(under[0], under[1], under[2]), |c| Color::Rgb(c[0], c[1], c[2]));
         (0..h.div_ceil(2))

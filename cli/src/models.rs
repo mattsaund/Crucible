@@ -880,7 +880,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if let Some(right) = right {
         if m.open.is_empty() {
-            return chrome::empty(frame, right, "Enter opens one");
+            let some = m.results.as_ref().is_some_and(|found| !found.is_empty());
+            return chrome::empty(frame, right, if some { "Enter opens one" } else { "" });
         }
         m.form.draw(frame.buffer_mut(), right, &rows);
     }

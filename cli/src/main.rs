@@ -43,20 +43,21 @@ use app::{App, External};
 use engine::{Engine, Msg};
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent,
+    KeyModifiers, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::crossterm::{cursor, execute, queue};
 use ratatui::Terminal;
 use serde_json::json;
+use std::fs::OpenOptions;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
@@ -86,44 +87,36 @@ pub fn update_command() -> String {
     if cfg!(windows) { INSTALL_PS1.to_string() } else { INSTALL_SH.to_string() }
 }
 
-static LIGHT_TERMINAL: AtomicBool = AtomicBool::new(false);
-
-pub fn detected_light() -> bool {
-    LIGHT_TERMINAL.load(Ordering::Relaxed)
+/// What a terminal says when it is asked about itself.
+#[derive(Debug, Default, PartialEq)]
+struct Said {
+    /// The color of its window.
+    color: Option<[u8; 3]>,
+    /// Whether it can tell Shift+Enter from Enter.
+    keys: bool,
+    /// Whether it has got to the last question, which every terminal answers.
+    all: bool,
+    /// What was typed in the meantime.
+    typed: String,
 }
 
-/// Whether the terminal's background is a light one. It is asked, and a
-/// terminal that does not answer is taken at its COLORFGBG, or as dark.
-fn background_is_light() -> bool {
-    #[cfg(unix)]
-    {
-        if let Some(light) = ask_background() {
-            return light;
-        }
-    }
-    std::env::var("COLORFGBG")
-        .ok()
-        .and_then(|v| v.rsplit(';').next().and_then(|b| b.parse::<u8>().ok()))
-        .is_some_and(|bg| bg == 7 || bg == 15)
-}
-
+/// Ask the terminal about itself, all at once. One that does not know what it
+/// is asked is found out by its answer to the last and not by waiting. One
+/// that has only just started, or is at the other end of a slow line, can take
+/// its time: see Late.
 #[cfg(unix)]
-fn ask_background() -> Option<bool> {
-    // The second question is one every terminal answers, so one that does
-    // not know the first is found out at once and not by waiting.
+fn ask_the_terminal() -> Said {
     let mut out = io::stdout();
-    out.write_all(b"\x1b]11;?\x07\x1b[c").ok()?;
-    out.flush().ok()?;
-    let deadline = Instant::now() + Duration::from_millis(150);
+    if out.write_all(b"\x1b]11;?\x07\x1b[?u\x1b[c").and_then(|()| out.flush()).is_err() {
+        return Said::default();
+    }
+    let deadline = Instant::now() + Duration::from_millis(600);
     let mut got = Vec::new();
-    loop {
+    while !hear(&got).all {
         let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
-        if left <= 0 {
-            break;
-        }
         let mut fds = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
         // SAFETY: one valid pollfd, for the length given.
-        if unsafe { libc::poll(&mut fds, 1, left) } <= 0 {
+        if left <= 0 || unsafe { libc::poll(&mut fds, 1, left) } <= 0 {
             break;
         }
         let mut chunk = [0u8; 256];
@@ -133,21 +126,109 @@ fn ask_background() -> Option<bool> {
             break;
         }
         got.extend_from_slice(&chunk[..read as usize]);
-        // The end of the answer to the second question.
-        if got.windows(2).any(|w| w == b"[?") && got.ends_with(b"c") {
-            break;
+    }
+    hear(&got)
+}
+
+#[cfg(not(unix))]
+fn ask_the_terminal() -> Said {
+    Said::default()
+}
+
+/// The answers in what came back, and what was typed among them.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn hear(got: &[u8]) -> Said {
+    let text = String::from_utf8_lossy(got);
+    let mut said = Said::default();
+    let mut rest = text.as_ref();
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if c != '\x1b' {
+            if !c.is_control() {
+                said.typed.push(c);
+            }
+            continue;
+        }
+        let Some(kind) = rest.chars().next() else { break };
+        rest = &rest[kind.len_utf8()..];
+        match kind {
+            // Words, up to a bell or an escape and a backslash.
+            ']' | 'P' | '_' | '^' => {
+                let Some(end) = rest.find(['\x07', '\x1b']) else { break };
+                if kind == ']' {
+                    said.color = color_said(&rest[..end]).or(said.color);
+                }
+                rest = rest[end..].strip_prefix("\x1b\\").unwrap_or(&rest[end + 1..]);
+            }
+            '[' => {
+                let Some(end) = rest.find(|c| ('@'..='~').contains(&c)) else { break };
+                match (rest.starts_with('?'), &rest[end..=end]) {
+                    (true, "u") => said.keys = true,
+                    (true, "c") => said.all = true,
+                    _ => {}
+                }
+                rest = &rest[end + 1..];
+            }
+            _ => {}
         }
     }
-    let said = String::from_utf8_lossy(&got);
-    let at = said.find("rgb:")?;
-    let mut parts = said[at + 4..].split(['/', '\x07', '\x1b']);
-    let mut channel = || -> Option<f64> {
-        let hex = parts.next()?;
-        let value = u32::from_str_radix(hex, 16).ok()? as f64;
-        Some(value / ((1u64 << (hex.len() * 4)) - 1) as f64)
+    said
+}
+
+/// The color in an answer to what the window's is: `11;rgb:2323/2626/2727`,
+/// with one to four digits to a channel, or `rgba:` with one more of them.
+fn color_said(said: &str) -> Option<[u8; 3]> {
+    let (_, color) = said.strip_prefix("11;rgb")?.split_once(':')?;
+    let mut parts = color.split('/');
+    let mut channel = || -> Option<u8> {
+        let hex = parts.next().filter(|hex| (1..=4).contains(&hex.len()))?;
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        Some((value * 255 / ((1 << (hex.len() * 4)) - 1)) as u8)
     };
-    let (r, g, b) = (channel()?, channel()?, channel()?);
-    Some(0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5)
+    Some([channel()?, channel()?, channel()?])
+}
+
+/// An answer that came when it was no longer waited for. It is read as keys,
+/// Alt and ], what it says, and Ctrl+G or Alt and \ at its end, and is not to
+/// be typed into the box.
+#[derive(Default)]
+struct Late(Vec<Event>);
+
+impl Late {
+    /// What there is to pass on, now that `next` has come.
+    fn take(&mut self, next: Event) -> Vec<Msg> {
+        let pressed = |event: &Event| match event {
+            Event::Key(KeyEvent { code: KeyCode::Char(c), modifiers, .. }) => Some((*c, *modifiers)),
+            _ => None,
+        };
+        let key = pressed(&next);
+        if self.0.is_empty() && key != Some((']', KeyModifiers::ALT)) {
+            return vec![Msg::Term(next)];
+        }
+        let said: String = self.0.iter().skip(1).filter_map(pressed).map(|(c, _)| c).collect();
+        if matches!(key, Some(('g', KeyModifiers::CONTROL) | ('\\', KeyModifiers::ALT))) {
+            self.0.clear();
+            return color_said(&said).map(Msg::Window).into_iter().collect();
+        }
+        self.0.push(next);
+        if key.is_some() && self.0.len() < 40 && (said.starts_with("11;rgb") || "11;rgb".starts_with(&said)) {
+            return Vec::new();
+        }
+        // It was typed after all.
+        std::mem::take(&mut self.0).into_iter().map(Msg::Term).collect()
+    }
+}
+
+/// The terminal's window as far as it says, or as COLORFGBG has it, or dark.
+fn window_of(said: &Said) -> theme::Window {
+    if let Some(color) = said.color {
+        return theme::Window::of(color);
+    }
+    let light = std::env::var("COLORFGBG")
+        .ok()
+        .and_then(|v| v.rsplit(';').next().and_then(|b| b.parse::<u8>().ok()))
+        .is_some_and(|bg| bg == 7 || bg == 15);
+    theme::Window { light, color: None }
 }
 
 /// Into the clipboard, by whatever this machine has. The escape code is for
@@ -194,9 +275,10 @@ pub fn copy_to_clipboard(content: &str) {
 
 // --- the terminal -----------------------------------------------------------------
 
-/// Whether this terminal can tell Shift+Enter from Enter. Asked once: asking
-/// waits on an answer.
-static CAN_ENHANCE: OnceLock<bool> = OnceLock::new();
+/// Whether this terminal is to be told to tell Shift+Enter from Enter, and
+/// whether it has been. One that has not said whether it can is told: one
+/// that cannot takes no notice.
+static CAN_ENHANCE: AtomicBool = AtomicBool::new(false);
 static ENHANCED: AtomicBool = AtomicBool::new(false);
 
 fn enter() -> io::Result<()> {
@@ -204,7 +286,7 @@ fn enter() -> io::Result<()> {
     let mut out = io::stdout();
     // The window's title is put aside, to be put back by leave.
     execute!(out, Print("\x1b[22;0t"), EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
-    if *CAN_ENHANCE.get_or_init(|| matches!(terminal::supports_keyboard_enhancement(), Ok(true))) {
+    if CAN_ENHANCE.load(Ordering::Relaxed) {
         let _ = execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
         ENHANCED.store(true, Ordering::Relaxed);
     }
@@ -273,7 +355,7 @@ fn terminal_is_gone() -> bool {
 
 /// Read what is typed, on a thread of its own, until there is no terminal to
 /// read it from.
-fn listen(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>) {
+fn listen(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>, mut late: Option<Late>) {
     std::thread::spawn(move || {
         let mut failed = 0;
         loop {
@@ -301,14 +383,28 @@ fn listen(tx: mpsc::Sender<Msg>, paused: Arc<AtomicBool>) {
                 // Every movement of the mouse is told, and none is wanted.
                 Ok(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved => {}
                 Ok(next) => {
-                    if tx.send(Msg::Term(next)).is_err() {
-                        return;
+                    let heard = match &mut late {
+                        Some(late) => late.take(next),
+                        None => vec![Msg::Term(next)],
+                    };
+                    for one in heard {
+                        if tx.send(one).is_err() {
+                            return;
+                        }
                     }
                 }
                 Err(_) => failed += 1,
             }
         }
     });
+}
+
+/// Draw all of it again, on an empty screen. The library's own clear() asks
+/// the terminal where its cursor is and waits to be told, and at the end of a
+/// slow line the program ended over it.
+fn start_over<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    let size = terminal.size()?;
+    terminal.resize(size.into())
 }
 
 /// Hand the terminal to something else, and take it back after.
@@ -318,7 +414,7 @@ fn with_terminal_away<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>, 
     leave();
     work();
     let _ = enter();
-    let _ = terminal.clear();
+    let _ = start_over(terminal);
     paused.store(false, Ordering::SeqCst);
 }
 
@@ -368,6 +464,27 @@ fn install_newest(command: &str) -> bool {
     status.is_ok_and(|s| s.success())
 }
 
+/// The prompt in a file of its own, for an editor. Its name says what it is,
+/// so that it is colored as it is written. The folder is one that everybody
+/// on the machine shares, so only this person can read it, and a name that is
+/// taken is left alone: it could lead somewhere else.
+fn prompt_file(folder: &Path, said: &str) -> io::Result<PathBuf> {
+    let mut how = OpenOptions::new();
+    how.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut how, 0o600);
+    let mut n = std::time::UNIX_EPOCH.elapsed().map_or(0, |now| now.subsec_nanos());
+    for _ in 0..50 {
+        let path = folder.join(format!("crucible-prompt-{}-{n:x}.md", std::process::id()));
+        match how.open(&path) {
+            Ok(mut file) => return file.write_all(said.as_bytes()).map(|()| path),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => n = n.wrapping_add(1),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
 fn run_external<B: ratatui::backend::Backend>(app: &mut App, terminal: &mut Terminal<B>, paused: &AtomicBool, what: External) {
     let mut failed = None;
     match what {
@@ -383,12 +500,10 @@ fn run_external<B: ratatui::backend::Backend>(app: &mut App, terminal: &mut Term
             screens::after_editor(app);
         }
         External::Prompt => {
-            // A name that says what it is, so that an editor colors it as it
-            // is written, and one per program that is running.
-            let path = std::env::temp_dir().join(format!("crucible-prompt-{}.md", std::process::id()));
-            if let Err(error) = std::fs::write(&path, app.input.expanded() + "\n") {
-                return app.fail(&error.to_string());
-            }
+            let path = match prompt_file(&std::env::temp_dir(), &(app.input.expanded() + "\n")) {
+                Ok(path) => path,
+                Err(error) => return app.fail(&error.to_string()),
+            };
             with_terminal_away(terminal, paused, || failed = edit(&path, 0).err());
             if let Ok(written) = std::fs::read_to_string(&path) {
                 app.input.set(written.trim_end());
@@ -400,7 +515,7 @@ fn run_external<B: ratatui::backend::Backend>(app: &mut App, terminal: &mut Term
             let folder = if root.is_empty() { app.folder.clone() } else { PathBuf::from(root) };
             let shell = std::env::var(if cfg!(windows) { "COMSPEC" } else { "SHELL" }).unwrap_or_else(|_| if cfg!(windows) { "cmd".into() } else { "sh".into() });
             with_terminal_away(terminal, paused, || {
-                println!("Your shell, in {}. exit goes back.\n", folder.display());
+                println!("Your shell, in {}. exit goes back.\n", commands::homely(&folder.to_string_lossy()));
                 failed = run_here(Command::new(&shell).current_dir(&folder)).err().map(|error| format!("{shell}: {error}"));
             });
             app.refresh_files();
@@ -442,19 +557,23 @@ fn run_tui(engine_path: PathBuf, folder: PathBuf, resume: bool) -> Result<(), St
     install_panic_hook();
     listen_for_the_end();
     terminal::enable_raw_mode().map_err(|e| e.to_string())?;
-    let light = background_is_light();
-    LIGHT_TERMINAL.store(light, Ordering::Relaxed);
-    theme::set_light(light);
-    let _ = terminal::disable_raw_mode();
-    enter().map_err(|e| e.to_string())?;
+    let said = ask_the_terminal();
+    theme::begin(window_of(&said));
+    CAN_ENHANCE.store(cfg!(unix) && (said.keys || !said.all), Ordering::Relaxed);
+    if let Err(error) = enter() {
+        leave();
+        return Err(error.to_string());
+    }
 
     let paused = Arc::new(AtomicBool::new(false));
-    listen(tx, Arc::clone(&paused));
+    // Its color can come after the rest too, from a terminal in a terminal.
+    listen(tx, Arc::clone(&paused), (cfg!(unix) && said.color.is_none()).then(Late::default));
 
     let backend = CrosstermBackend::new(io::BufWriter::with_capacity(1 << 16, io::stdout()));
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
-    terminal.clear().map_err(|e| e.to_string())?;
+    start_over(&mut terminal).map_err(|e| e.to_string())?;
     let mut app = App::new(engine, folder, resume);
+    app.input.set(&said.typed);
     let mut titled = PathBuf::new();
     let mut ticked = Instant::now();
 
@@ -626,7 +745,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let folder = match folder.map_or_else(std::env::current_dir, Ok).and_then(std::fs::canonicalize) {
+    let folder = match folder.map_or_else(std::env::current_dir, Ok).and_then(std::fs::canonicalize).map(commands::plain) {
         Ok(path) if path.is_dir() => path,
         Ok(path) => {
             eprintln!("cruciblecli: {} is not a folder", path.display());
@@ -682,5 +801,87 @@ mod tests {
         assert!(built.len() > 100, "{built:?}");
         let (new, gone) = (built.difference(&named).collect::<Vec<_>>(), named.difference(&built).collect::<Vec<_>>());
         assert!(new.is_empty() && gone.is_empty(), "run packaging/cli/notices.py: new {new:?}, gone {gone:?}");
+    }
+
+    #[test]
+    fn the_terminals_own_color_is_read_however_it_is_written() {
+        let said = super::color_said;
+        assert_eq!(said("11;rgb:2323/2626/2727"), Some([0x23, 0x26, 0x27]));
+        assert_eq!(said("11;rgb:23/26/27"), Some([0x23, 0x26, 0x27]));
+        assert_eq!(said("11;rgba:0000/0000/0000/cccc"), Some([0, 0, 0]));
+        assert_eq!(said("11;rgb:f/8/0"), Some([255, 136, 0]));
+        for none in ["", "11;", "11;rgb:", "11;rgb:12/34", "11;rgb:zz/00/00", "11;rgb:123456/0/0", "10;rgb:0/0/0"] {
+            assert_eq!(said(none), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminals_answers_are_told_from_what_is_typed() {
+        use super::{hear, Said};
+        // Kitty, Konsole and one that knows none of it.
+        let kitty = hear(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\\x1b[?0u\x1b[?62;52;c");
+        assert_eq!(kitty, Said { color: Some([0x1e, 0x1e, 0x2e]), keys: true, all: true, typed: String::new() });
+        let konsole = hear(b"\x1b]11;rgb:2323/2626/2727\x07\x1b[?62;1;4c");
+        assert_eq!((konsole.color, konsole.keys, konsole.all), (Some([0x23, 0x26, 0x27]), false, true));
+        assert_eq!(hear(b"\x1b[?1;2c"), Said { all: true, ..Said::default() });
+        // Somebody who did not wait. An arrow key and one with Alt are not text.
+        let ahead = hear("h\x1b[Aé\x1b]11;rgb:0/0/0\x07y\x1bx\r\x1b[?1c日".as_bytes());
+        assert_eq!((ahead.typed.as_str(), ahead.color, ahead.all), ("héy日", Some([0; 3]), true));
+        // Cut anywhere, it is not done and nothing of an answer is typed.
+        let whole = b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\\x1b[?0u\x1b[?62;52;c";
+        for end in 0..whole.len() {
+            let part = hear(&whole[..end]);
+            assert!(!part.all && part.typed.is_empty(), "{end}: {part:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_comes_late_is_not_typed_into_the_box() {
+        use super::Late;
+        use crate::engine::Msg;
+        use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let key = |c: char, with: KeyModifiers| Event::Key(KeyEvent::new(KeyCode::Char(c), with));
+        // What is passed on: a color, or the letters typed.
+        let hear = |events: Vec<Event>| {
+            let (mut late, mut color, mut typed) = (Late::default(), None, String::new());
+            for event in events {
+                for msg in late.take(event) {
+                    match msg {
+                        Msg::Window(said) => color = Some(said),
+                        Msg::Term(Event::Key(KeyEvent { code: KeyCode::Char(c), .. })) => typed.push(c),
+                        Msg::Term(_) => typed.push('*'),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            (color, typed)
+        };
+        let words = |said: &str| said.chars().map(|c| key(c, KeyModifiers::NONE)).collect::<Vec<_>>();
+        let start = || key(']', KeyModifiers::ALT);
+        for end in [key('g', KeyModifiers::CONTROL), key('\\', KeyModifiers::ALT)] {
+            let all = [words("a"), vec![start()], words("11;rgb:1e1e/1e1e/2e2e"), vec![end], words("bc")].concat();
+            assert_eq!(hear(all), (Some([0x1e, 0x1e, 0x2e]), "abc".into()));
+        }
+        // Alt and ] pressed by a person, and what is typed after it.
+        assert_eq!(hear([vec![start()], words("1 and 2")].concat()), (None, "]1 and 2".into()));
+        let paste = Event::Paste("x".into());
+        assert_eq!(hear([vec![start()], words("11;"), vec![paste]].concat()), (None, "]11;*".into()));
+        let long = "11;rgb:".to_string() + &"0".repeat(60);
+        assert_eq!(hear([vec![start()], words(&long)].concat()), (None, format!("]{long}")));
+    }
+
+    #[test]
+    fn a_prompt_being_edited_is_in_a_file_only_its_writer_can_read() {
+        let folder = std::env::temp_dir().join(format!("crucible-prompts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let made: Vec<_> = (0..5).map(|i| super::prompt_file(&folder, &format!("prompt {i}")).unwrap()).collect();
+        for (i, path) in made.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), format!("prompt {i}"), "each in one of its own");
+            assert_eq!(path.extension().unwrap(), "md");
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777, 0o600);
+        }
+        assert!(super::prompt_file(&folder.join("gone"), "").is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
