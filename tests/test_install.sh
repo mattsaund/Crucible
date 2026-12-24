@@ -1551,6 +1551,8 @@ for _wf in build release runtimes llama; do
     check "in the runs of $_name" \
           bash -c 'sed -n "s/^ *workflows: \[\(.*\)\]$/, \1,/p" "$1" | grep -qF ", $2,"' _ "$WF/again.yml" "$_name"
 done
+check     "and a release asked for again keeps the notes written for it" \
+          grep -q 'generate_release_notes: ${{ github.run_attempt == 1 }}' "$WF/release.yml"
 check     "and a night without one is not a llama.cpp that failed" \
           grep -qF 'select(.steps | length > 0)' "$ROOT/.github/scripts/llama-which.sh"
 # What the scripts decide, with a gh that answers from files.

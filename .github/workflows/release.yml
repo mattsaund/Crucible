@@ -160,7 +160,9 @@ jobs:
           # (a pre-release of a version is older than the version).
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          # The first time only. A run asked for again (again.yml) finds the
+          # release out, with the notes somebody wrote for it since.
+          generate_release_notes: ${{ github.run_attempt == 1 }}
 
   # A llama.cpp newer than the one this release bundles may be out as a runtime
   # of its own for the release before it (llama.yml), and people run on it.
