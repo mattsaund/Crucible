@@ -1774,6 +1774,16 @@ check     "and the ones that ask a model" \
           grep -q 'crucible_tests --models' "$LL"
 check     "with the changes this llama.cpp needs in the release's source" \
           grep -q 'packaging/runtime/patch.sh' "$LL"
+# With no Mac for the processor's backend there is nothing to ask a model on.
+# The job that waits on it stops there and does not fail, or again.yml would
+# leave the night alone.
+check_eq  "a system whose backend is not there is passed over, and has not failed" \
+          "$(awk '/^  publish:/ { on = 0 }
+                  /^        id: backend$/ { on = 1; next }
+                  on && /^        continue-on-error: true$/ { goes_on = 1 }
+                  on && /^      - / { steps++ }
+                  on && /^        if: steps.backend.outcome == .success./ { held++ }
+                  END { print (goes_on + 0), (steps > 5), (steps - held) }' "$LL")" "1 1 0"
 check     "the backends' recipe takes the tag it is given" \
           grep -q 'tag="${LLAMA_TAG:-}"' "$ROOT/.github/scripts/runtime-recipe.sh"
 check     "every installer's run packs one and loads it" \
