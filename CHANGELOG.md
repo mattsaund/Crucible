@@ -6,7 +6,7 @@ macOS, Windows and Linux that its commit's checks built. Running Crucible checks
 for a newer release once a day and says so in **Settings, About**, where Update
 now installs it and keeps your config, models and history.
 
-## Unreleased
+## 1.8.0 (2026-12-23)
 
 Models that load in half the time, a window that starts at once and does not
 freeze, experts that no longer go round in circles, fourteen more runtimes to
