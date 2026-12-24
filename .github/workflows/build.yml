@@ -457,14 +457,9 @@ jobs:
           if ($run.ExitCode -ne 0) { throw "crucible-app --self-test exited with $($run.ExitCode)" }
           exit 0
 
-  # The double-click installers, built on every push and opened or run the
-  # way the platform would: a disk image to drag into Applications, a setup
-  # .exe, and an AppImage that runs where it lands. A release (release.yml)
-  # publishes the ones built here for its commit, rather than building them
-  # for the first time as it goes out, which is when a broken one used to be
-  # found.
-  # The terminal program's own tests, on all three systems, because it is the
-  # one part of Crucible no other job here compiles for each of them first.
+  # The terminal program's own tests, which take a minute. The Mac's are in the
+  # job for its disk image below: GitHub is short of Macs, and one of its own
+  # for this was one more to wait for.
   cli:
     needs: same
     if: needs.same.outputs.run == ''
@@ -472,7 +467,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -480,6 +475,12 @@ jobs:
       - name: Tests
         run: cargo test --locked --manifest-path cli/Cargo.toml
 
+  # The double-click installers, built on every push and opened or run the
+  # way the platform would: a disk image to drag into Applications, a setup
+  # .exe, and an AppImage that runs where it lands. A release (release.yml)
+  # publishes the ones built here for its commit, rather than building them
+  # for the first time as it goes out, which is when a broken one used to be
+  # found.
   dmg:
     needs: same
     if: needs.same.outputs.run == ''
@@ -550,6 +551,9 @@ jobs:
         with:
           name: Crucible-macOS
           path: dist/Crucible-macOS.dmg
+
+      - name: Terminal program's tests
+        run: cargo test --locked --manifest-path cli/Cargo.toml
 
       # The terminal download, from the engine this job just built.
       - name: Terminal download

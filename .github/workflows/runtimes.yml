@@ -45,6 +45,7 @@ on:
     branches: [next]
     paths:
       - cmake/CrucibleDependencies.cmake
+      - .github/scripts/runtime-have.sh
       - .github/scripts/runtime-recipe.sh
       - .github/workflows/runtimes.yml
       - include/crucible/runtime/cuda_libraries.hpp
@@ -54,10 +55,36 @@ permissions:
   contents: write
 
 jobs:
+  # Which of the modules below are on an earlier release already, and on which.
+  # Those are only copied from there, and any machine can do that: each used to
+  # wait for one of its own system first, and a release whose llama.cpp had not
+  # moved could go out without the Mac's because GitHub had no Mac to give.
+  have:
+    name: Built already
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      at: ${{ steps.look.outputs.at }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LLAMA_TAG: ${{ inputs.llama_tag }}
+        run: bash .github/scripts/runtime-have.sh
+
   build:
     name: ${{ matrix.backend }} on ${{ matrix.platform }}
-    runs-on: ${{ matrix.runs-on }}
+    needs: have
+    # When the look itself failed, everything is built, which is slow and right.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(needs.have.outputs.at || '{}')[format('{0}-{1}', matrix.backend, matrix.platform)] && 'ubuntu-latest' || matrix.runs-on }}
     timeout-minutes: 180
+    env:
+      EARLIER: ${{ fromJSON(needs.have.outputs.at || '{}')[format('{0}-{1}', matrix.backend, matrix.platform)] }}
     strategy:
       fail-fast: false
       matrix:
@@ -107,25 +134,16 @@ jobs:
       # Each published release carries a note for every module on it, so the
       # next one finds it whatever the release in between did.
       - name: The same module on an earlier release
+        if: env.EARLIER != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p dist
-          # The staging draft first: what next built when llama.cpp moved.
-          for tag in runtimes-staging $(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 10 \
-                       --json tagName --jq '.[].tagName'); do
-            rm -rf earlier && mkdir earlier
-            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET.recipe" \
-                                --dir earlier 2> /dev/null || continue
-            [ "$(tr -d '[:space:]' < "earlier/$ASSET.recipe")" = "$RECIPE" ] || continue
-            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir dist
-            cp "earlier/$ASSET.recipe" dist/
-            echo "REUSED=$tag" >> "$GITHUB_ENV"
-            echo "$ASSET is on $tag with the same recipe: taken from there"
-            exit 0
-          done
-          echo "no earlier release has $ASSET with this recipe: it is built here"
+          gh release download "$EARLIER" --repo "$GITHUB_REPOSITORY" \
+                              --pattern "$ASSET" --pattern "$ASSET.recipe" --dir dist
+          test "$(tr -d '[:space:]' < "dist/$ASSET.recipe")" = "$RECIPE"
+          echo "REUSED=$EARLIER" >> "$GITHUB_ENV"
+          echo "$ASSET is on $EARLIER with the same recipe: taken from there"
 
       - name: llama.cpp source
         if: env.REUSED == ''

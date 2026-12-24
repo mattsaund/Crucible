@@ -98,12 +98,17 @@ if [ "$ON" = schedule ]; then
 
     # Tried twice from this same commit and failed: it will not build tonight
     # either. What changes that is a patch (packaging/runtime/patches), which
-    # is a new commit, or a newer llama.cpp.
+    # is a new commit, or a newer llama.cpp. A night when GitHub had no machine
+    # for a job says nothing about it, and is not counted: such a job has no
+    # steps (again.sh).
     failed=0
     for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/llama.yml/runs?head_sha=${GITHUB_SHA:-none}&status=failure&per_page=50" \
                    --jq '.workflow_runs[].id' 2> /dev/null || true); do
         ours="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
-                  --jq "[.jobs[].name | select(startswith(\"Crucible $version on $llama_tag \"))] | length" 2> /dev/null || echo 0)"
+                  --jq "[.jobs[] | select(.steps | length > 0)]
+                        | if any(.conclusion != \"success\" and .conclusion != \"skipped\")
+                          then map(select(.name | startswith(\"Crucible $version on $llama_tag \"))) | length
+                          else 0 end" 2> /dev/null || echo 0)"
         [ "$ours" = 0 ] || failed=$((failed + 1))
     done
     if [ "$failed" -ge 2 ]; then
