@@ -306,6 +306,11 @@ std::size_t AppState::begin_turn(std::string prompt, std::vector<TurnAttachment>
     return push_turn(std::move(turn));
 }
 
+bool AppState::acted(std::size_t turn) const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return turn < turns_.size() && !turns_[turn]->actions.empty();
+}
+
 void AppState::restore_turn(Turn turn) {
     const std::lock_guard<std::mutex> lock(mutex_);
     turn.streaming = false;

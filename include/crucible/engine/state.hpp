@@ -393,6 +393,9 @@ public:
     /// Open a new turn and return its index.
     std::size_t begin_turn(std::string prompt, std::vector<TurnAttachment> attachments = {});
 
+    /// Whether `turn` did something besides talk. See Turn::actions.
+    bool acted(std::size_t turn) const;
+
     /// Append an already-finished turn, as `/resume` does. Its tokens are not
     /// added to the session total: they were spent in an earlier session and
     /// are already in the project total.

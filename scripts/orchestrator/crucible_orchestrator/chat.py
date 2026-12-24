@@ -274,6 +274,19 @@ PINNED_ON = "\n\nThis request was sent to you by name, so it stays with you. Car
 # "/index.html", answered that it had made the page, with nothing written.
 FAILED_LAST = ("That last action failed: {}. If what was asked still needs it, fix it and carry "
                "on. Otherwise answer, and say what failed.")
+# And after a look for something that is not there, when all that was asked is a
+# question: nothing is to be fixed.
+LOOKED_LAST = ("That last look failed: {}. If it may be somewhere else, look there. Otherwise answer, and say "
+               "that it is not there. Do not make the file, and do not make up what is in it.")
+
+# Asked what is in a file that is not there, Llama 3.2 3B made one seven times
+# in sixteen and answered from it: the password in login.txt was "password123".
+# gpt-oss and Gemma 4 did it now and then. Said where the look failed, and in
+# place of the write.
+NONE_SUCH = ("\n\n{} is not in the project. Unless you find it under another name, that is the answer: say so. "
+             "Do not make it.")
+NOT_TO_MAKE = ("That was not written. {} is not in the project, and you were asked about it, not to make it. "
+               "Answer that it is not there.")
 
 # A write or an edit in a reply the length limit cut off: what it would have
 # written is not all there, and a file is never left half written.
@@ -495,6 +508,56 @@ def asks_for_words(prompt):
             and not steps.files_named(text))
 
 
+# A prompt that starts this way and has none of these words, nor any of
+# WORK_WORDS, asks about a file and is no reason to make it.
+ASKS_AFTER = re.compile(r"\s*(?:please\s+)?(?:read|open|look|check|find|count|what|how many|how much|when|where|who|which|"
+                        r"does|do|did|is|are|was|were|explain|describe|summarize|compare|tell me|show me)\b", re.IGNORECASE)
+MAY_MAKE = re.compile(r"\b(?:save|store|export|output|record|append|draft|produce|dump|turn|copy|note|log|new|into|"
+                      r"need|want|give|if not|otherwise)\b", re.IGNORECASE)
+
+
+def only_asks_after(prompt):
+    """Whether `prompt` asks about the files it names, and for nothing to be made."""
+    text = prompt or ""
+    return bool(ASKS_AFTER.match(text)) and not WORK_WORDS.search(text) and not MAY_MAKE.search(text)
+
+
+# What else speaks of the project, beside a file's name and PUT_SOMEWHERE.
+OF_THE_PROJECT = re.compile(r"\b(?:code(?:base)?|git|commits?|branch(?:es)?|tests?|run|here)\b", re.IGNORECASE)
+
+
+def about_the_project(prompt):
+    """Whether `prompt` is work, or asks after something in the project: what
+    an expert has its tools for. "Tell me a joke" and "Write a haiku" are not."""
+    text = prompt or ""
+    return bool((asks_for_work(text) and not asks_for_words(text)) or PUT_SOMEWHERE.search(text)
+                or OF_THE_PROJECT.search(text) or steps.files_named(text))
+
+
+# How a small model says that none of its tools is for what it was asked. It
+# takes them for all it may talk about: LFM2.5 said it to "What is 17 times 4?".
+TURNED_DOWN = re.compile(
+    r"\A\W*(?:(?:i'?m|i am) (?:really |very )?sorry,? (?:but )?|sorry,? (?:but )?|unfortunately,? )?"
+    r"i (?:actually )?(?:can(?:'t|not| not)|(?:am|'m) (?:unable|not able) to|do(?:n't| not) (?:have|know how))\b"
+    r"|\bi'?m (?:unable|not able) to\b"
+    r"|\b(?:available|provided|given|listed|my|these) (?:api )?(?:functions|tools|capabilit(?:y|ies))\b"
+    r"[^.!?\n]{0,60}\b(?:focus|focused|limited|allow|don't|do not|can't|cannot|only|not)\b"
+    r"|\b(?:outside|beyond)(?: of)? (?:my|the) (?:tools|functions|capabilities|scope)\b"
+    r"|\bno (?:tool|function)s? (?:to|for|that|available)\b|\bnot about the project\b", re.IGNORECASE)
+
+
+# What no model knows by itself. That it cannot say is the right answer there,
+# and asked again it might make one up.
+OF_NOW = re.compile(r"\b(?:today|tonight|tomorrow|yesterday|now|current(?:ly)?|latest|newest|last|recent(?:ly)?|"
+                    r"this (?:week|month|year)|at the moment|weather|forecast|news|scores?|prices?|costs?|my)\b",
+                    re.IGNORECASE)
+
+
+def turned_down(answer):
+    """Whether `answer` is a short one that says this cannot be answered."""
+    return len(answer or "") <= 600 and bool(TURNED_DOWN.search((answer or "").replace("\u2019", "'")))
+
+
 def actions_for(params):
     """How many actions a prompt may take: Settings, Tools, or ACTIONS."""
     try:
@@ -698,6 +761,8 @@ class Turn:
         # A note for the next round alone, put after the instructions: who is
         # taking over, or that a reply was stopped for repeating itself.
         self.aside = ""
+        # Whether this is work, or goes on from some: see tools_for_work_only.
+        self.at_work = bool(params.get("worked")) or about_the_project(params.get("prompt"))
 
     # --- the core's calls -----------------------------------------------------
 
@@ -705,6 +770,10 @@ class Turn:
         asked = dict(params or {})
         asked["turn"] = self.index
         return self.core.call(method, asked) or {}
+
+    def load(self):
+        """Load the expert the turn went to, with the tools this prompt needs."""
+        return self.call("turn.load", {"work": self.at_work})
 
     def mood(self, mood, text=""):
         self.core.call("mood", {"mood": mood, "text": text})
@@ -762,7 +831,7 @@ class Turn:
             return
 
         # --- the expert, in its seat ---------------------------------------------
-        seat = self.call("turn.load")
+        seat = self.load()
         first_error = seat.get("error", "") if not seat.get("ok") else ""
         tried = [decision.expert]
         # An expert that cannot be seated right now is no reason to leave the
@@ -783,7 +852,7 @@ class Turn:
             self.mood("loading", self.roster.label(other.expert) + " is taking this")
             tried.append(other.expert)
             decision = other
-            seat = self.call("turn.load")
+            seat = self.load()
         if not seat.get("ok"):
             error = seat.get("error", "")
             if error == "stopped":
@@ -924,6 +993,7 @@ class Turn:
                 or (decision.source == routing.KEYWORD and not explicit)
                 or (not explicit and decision.confidence < SWITCH_AT)):
             return ""
+        self.at_work = True
         return self.reseat(decision, work)
 
     def reseat(self, decision, work):
@@ -934,7 +1004,7 @@ class Turn:
         name = self.roster.label(decision.expert)
         self.mood("loading", name + " is taking over")
         routed = self.call("turn.route", {"decision": decision.to_json()})
-        seat = self.call("turn.load") if routed.get("has_model") else {"ok": False, "error": "no model"}
+        seat = self.load() if routed.get("has_model") else {"ok": False, "error": "no model"}
         why = "" if seat.get("ok") else seat.get("error", "") or "could not load"
         if not why:
             self.decision, self.expert, self.name, self.seat = decision, decision.expert, name, seat
@@ -945,7 +1015,7 @@ class Turn:
             self.out.append(decision.expert)
             self.decision, self.expert, self.name, self.seat = before
             self.call("turn.route", {"decision": before[0].to_json()})
-            if not self.call("turn.load").get("ok") or self.open():
+            if not self.load().get("ok") or self.open():
                 raise RuntimeError("%s could not take over (%s), and %s could not go on"
                                    % (name, why, before[2]))
             self.show(actions=[{"summary": "%s could not take over: %s" % (name, why)}])
@@ -975,7 +1045,7 @@ class Turn:
             name = self.roster.label(decision.expert)
             self.mood("loading", name + " is taking this")
             routed = self.call("turn.route", {"decision": decision.to_json()})
-            seat = self.call("turn.load") if routed.get("has_model") else {}
+            seat = self.load() if routed.get("has_model") else {}
             if seat.get("error") == "stopped":
                 return STOPPED
             if seat.get("ok"):
@@ -1127,15 +1197,22 @@ class Turn:
         over = False            # whether that is what it said last
         working = workshop and asks_for_work(params.get("prompt"))
         words = asks_for_words(params.get("prompt"))   # and all it wants is something to read
+        # A question for what the expert knows: its tools have nothing to do with it.
+        plain = not about_the_project(params.get("prompt")) and not OF_NOW.search(params.get("prompt") or "")
         # The files it names. Those that are not there to begin with are to be
         # made, most likely, and are looked for again before it may end.
         named = steps.look_for(root, steps.files_named(params.get("prompt"))) if workshop else {}
         wanted = [name for name, path in named.items() if path == ""] if working else []
+        # And those it only asks about, which are not to be made.
+        absent = {os.path.basename(name).lower(): name for name, path in named.items() if path == ""
+                  and only_asks_after(params.get("prompt"))}
+        made_up = 0             # tries at making one all the same
         declined = False        # the person said no to an edit, and is not to be pressed
         handed = None           # what the last takeover was told, and what to say if it falls through
         since_switch = SETTLE   # actions since another expert took over
         touched = set()         # the files this prompt has changed
         failed = ""            # what the last action said when it failed, until it is answered
+        in_vain = False        # and whether that action only looked
         canceled = False
         unread = False          # the server could not read the last reply, and gave up on it
         ran_out = cut = ""      # the setting the last round came to the end of, and the reply on screen
@@ -1358,6 +1435,16 @@ class Turn:
             query = "" if acting else parsed.get("search") or ""
             over = kind == "done" or not kind and not query and bool(ONLY_DONE.fullmatch(answer.strip()))
 
+            if (plain and not (kind or query or done or searched or reviewing or ran_out)
+                    and turned_down(answer) and not self.seat.get("remote")):
+                # Asked again with no tools it says what it knows, and what it
+                # said about them comes off, unless nothing better follows.
+                held = answer.strip()
+                self.show(reply=earlier)
+                shown = earlier
+                final = True
+                continue
+
             # --- the check before it ends ------------------------------------------
             if reviewing and not acting and not query and kind != "handoff":
                 # It says it is finished, or has nothing to add: what it
@@ -1442,7 +1529,8 @@ class Turn:
                     if answer.strip() and not ONLY_DONE.fullmatch(answer.strip()):
                         held, held_at, doubted = answer.strip(), edits, True
                     log.append({"role": "assistant", "content": answer})
-                    log.append({"role": "user", "content": FAILED_LAST.format(failed)})
+                    log.append({"role": "user", "content": (LOOKED_LAST if in_vain and not working else
+                                                            FAILED_LAST).format(failed)})
                     failed = ""
                     self.show(reply=earlier)
                     continue
@@ -1519,6 +1607,18 @@ class Turn:
                     break
                 continue
 
+            # --- a file it was asked about, and that is not there -------------------
+            if kind in ("write", "edit") and os.path.basename(call.get("argument") or "").lower() in absent:
+                earlier = paragraphs(earlier, self.prose(answer, kind, raw))
+                self.show(reply=earlier)
+                shown = earlier
+                self.said_call(log, answer, raw)
+                self.answered(log, raw, NOT_TO_MAKE.format(absent[os.path.basename(call["argument"]).lower()]))
+                made_up += 1
+                final = made_up > 1
+                failed = ""   # which it has just been told
+                continue
+
             # --- the same call again --------------------------------------------
             if repeats.again(call, start):
                 kept = paragraphs(earlier, self.prose(answer, kind, raw))
@@ -1554,6 +1654,11 @@ class Turn:
             ok = bool(result.get("ok", True))
             failed = ("" if ok or steps.needs_a_page(call, result) else
                       steps.line(result.get("summary") or result.get("output") or steps.spoken(call), 200))
+            in_vain = steps.only_looks(call)
+            if failed and in_vain and absent:
+                for name in absent.values():
+                    if os.path.basename(name).lower() in (call.get("argument") or "").lower():
+                        log[-1]["content"] += NONE_SUCH.format(name)
             since_switch += 1
             # A piece of work finished: a file this prompt had not changed yet.
             new_work = bool(set(result.get("changed") or []) - touched)
@@ -1643,6 +1748,12 @@ class Turn:
             if why and why != NO_WORDS:
                 self.show(actions=[{"summary": why}])
             shown, why = paragraphs(earlier, held), ""
+            self.show(reply=shown)
+        elif why and absent:
+            # It went on looking for a file that is not there. That much is
+            # known without it.
+            shown = paragraphs(earlier, " ".join(name + " is not in the project." for name in absent.values()))
+            why = ""
             self.show(reply=shown)
         elif why and over and not shown:
             shown, why = "Done.", ""   # which is all it would say, asked or not

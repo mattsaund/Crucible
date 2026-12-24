@@ -3247,6 +3247,47 @@ TEST(a_model_whose_template_leaves_its_calls_out_finds_them_in_its_own_words) {
     }
 }
 
+TEST(a_model_that_turns_questions_down_when_it_has_tools_gets_them_for_work_alone) {
+    // LFM2.5, with either of its templates. "I can't tell jokes, the available
+    // functions are about files" was its answer to most of what it was asked.
+    CHECK(detail::turns_questions_down(kCallsLeftOutTemplate));
+    CHECK(detail::turns_questions_down(kCallsLeftOutTemplate + std::string("{# tool_calls #}")));
+    CHECK(!detail::turns_questions_down(kToolTemplate));
+    CHECK(!detail::turns_questions_down("List of tools: <|tool_list_start|>["));
+
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(
+        models.path() / "lfm.gguf",
+        {{"calls", {json{{"name", "write_file"}, {"arguments", {{"content", "hello"}, {"path", "a.txt"}}}}}}, {"says", "Here."}},
+        kCallsLeftOutTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", model);
+        config.runtimes["gguf"] = "smallm";
+        config.tools.auto_edits = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // A question, then work, then what goes on from work.
+    std::size_t before = 0;
+    const auto  first  = [&](const char* prompt) {
+        CHECK(!rig.ask(prompt, ExpertId("programming")).failed);
+        const std::vector<json> asked = stand_in_asked(model);
+        CHECK(asked.size() > before);
+        const json one = asked.size() > before ? asked[before] : json{{"messages", {json::object()}}};
+        before         = asked.size();
+        return one;
+    };
+    const json joke = first("Tell me a joke.");
+    CHECK(!joke.contains("tools"));
+    CHECK(has(text_of(joke["messages"][0]), "WRITE:"));
+    CHECK(first("Make a file.").contains("tools"));
+    CHECK(std::filesystem::exists(rig.project() / "a.txt"));
+    CHECK(first("Once more, in blue.").contains("tools"));
+}
+
 MODEL_TEST(a_model_here_whose_template_leaves_its_calls_out_reads_them_too) {
     ScriptedModel script;
     script.says          = {"Done", "."};
@@ -3256,6 +3297,7 @@ MODEL_TEST(a_model_here_whose_template_leaves_its_calls_out_reads_them_too) {
         return;
     }
     CHECK(scripted.model->speaks_tools());
+    CHECK(scripted.model->tools_for_work_only());
     // How long the prompt is, a token for each letter, with a call in it that
     // says `written` and with those words in its place.
     const auto read = [&](const json& message) {

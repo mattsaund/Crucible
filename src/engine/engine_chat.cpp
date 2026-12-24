@@ -484,6 +484,7 @@ void Engine::handle(const Request& request) {
     }
     asked["context"]       = "chat";
     asked["turn"]          = turn;
+    asked["worked"]        = turn > 0 && state_.acted(turn - 1);
     asked["attachments"]   = names;
     asked["system_prompt"] = chat->config.system_prompt;
     asked["web_search"]    = chat->config.tools.web_search;
@@ -623,7 +624,8 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         }
         ChatModel& model             = *chat->held.model;
         chat->workshop.sees_pictures = model.sees_images();
-        chat->native                 = chat->workshop.enabled && model.speaks_tools() && !model.wants_lines();
+        chat->native                 = chat->workshop.enabled && model.speaks_tools() && !model.wants_lines()
+                                       && (params.value("work", true) || !model.tools_for_work_only());
         chat->native_tools           = chat->native
                                            ? tools::native_tools(chat->workshop, chat->config.tools.web_search)
                                            : nlohmann::ordered_json();

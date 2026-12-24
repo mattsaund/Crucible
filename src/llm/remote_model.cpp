@@ -1587,6 +1587,11 @@ public:
         return tools_ && !quirks_.no_tools;
     }
 
+    bool tools_for_work_only() override {
+        const std::lock_guard<std::mutex> lock(learned_);
+        return quirks_.for_work_only;
+    }
+
     bool wants_lines() const override { return lines_; }
 
     OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink) override {
@@ -2374,6 +2379,7 @@ ChatModel* Hub::local_server(const LocalServer& server) {
         quirks.tools_apart       = source.find(crucible::detail::kToolsInQuestion) != std::string::npos;
         quirks.bare_calls        = bare;
         quirks.calls_in_words    = crucible::detail::leaves_calls_out(source);
+        quirks.for_work_only     = crucible::detail::turns_questions_down(source);
         // Beside the API's own addresses rather than among them.
         std::string root = server.base_url;
         if (const std::string_view api = "/v1"; root.size() > api.size() && root.ends_with(api)) {

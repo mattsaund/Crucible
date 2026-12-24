@@ -187,6 +187,10 @@ public:
     /// a line for each, see tools/workshop.hpp.
     virtual bool speaks_tools() { return false; }
 
+    /// Whether it is offered them for work alone, and told in words when all
+    /// it is asked is a question. See detail::turns_questions_down.
+    virtual bool tools_for_work_only() { return false; }
+
     /// Whether an expert is better told in words all the same: with tools on
     /// offer the runtime hands a reply on only once it is whole.
     virtual bool wants_lines() const { return false; }

@@ -191,6 +191,13 @@ bool speaks_tools(const std::string& source);
 /// mark, as Llama 3's have none: see bare_calls.hpp.
 bool calls_are_bare(std::string_view source);
 
+/// Whether a model with the chat template `source` turns down what none of
+/// its tools is for. LFM2.5's do, with either of the templates they come with.
+/// Offered functions, the 1.2B answered 46 of 120 everyday questions, "I can't
+/// tell jokes, my functions are about files" being the rest. Told the lines
+/// to write it answered 119.
+bool turns_questions_down(std::string_view source);
+
 /// Whether the chat template `source` tells the model of its tools and leaves
 /// the calls it made out of the conversation, so that all it sees of them is
 /// the answers. The one in LiquidAI's own files of LFM2.5 1.2B and 350M does,

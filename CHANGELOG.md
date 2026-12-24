@@ -115,10 +115,18 @@ choose from, and the terminal brought up to the app.
   in our test where it had got 33.
 - **LFM2.5 uses its tools the way it was trained to.** LiquidAI's own files of
   the 1.2B and the 350M leave the calls a model made out of its chat, so it was
-  told another way to work, one it was bad at. Of 120 small jobs with files the
-  1.2B got 114 right in our test where it had got 64, and the 350M 77 where it
-  had got 3. While a project is open the 1.2B also turns down more questions
-  that have nothing to do with it than it did.
+  told another way to work, one it was bad at. Of 240 small jobs and questions
+  the 1.2B got 233 right in our test where it had got 184, and the 350M 154
+  where it had got 81.
+- **A question that needs no tool gets its answer.** A small model takes its
+  tools for all it may talk about, and says to "Tell me a joke" that its
+  functions are about files. It is asked again without them, and what it said
+  first comes off. LFM2.5, the worst at that, is given its functions for work
+  alone.
+- **A file that is not there is not made up.** Asked for the password in a
+  login.txt that did not exist, Llama 3.2 3B wrote one and answered from it, 7
+  times in 16 in our test, and larger models did so now and then. An expert that
+  is only asked about a file cannot make it, and says that it is not there.
 - **An expert knows its web search as one of its tools.** With Web search on it
   was told of a line to write besides, and its tool said too little of what it
   is for. Of 24 questions about today Qwen3 0.6B looked 24 up in our test where

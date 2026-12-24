@@ -130,6 +130,7 @@ class ScriptedCore:
         self.routed = None
         self.routes = []       # every expert seated, in order
         self.loads = 0
+        self.for_work = []     # whether each load was for work
         self.opens = 0
         self.quiet = []        # the checkpoint rounds' messages, never shown
         self.notes = []        # the account each round was given beside the request
@@ -160,6 +161,7 @@ class ScriptedCore:
             return {"has_model": self.has_model}
         if method == "turn.load":
             self.loads += 1
+            self.for_work.append(params["work"])
             refused = self.refuse.get(self.routed["expert"]) if self.routed else None
             if refused:
                 return {"ok": False, "error": refused}
@@ -1166,6 +1168,94 @@ class OneRound(unittest.TestCase):
             self.assertEqual(core.reply, answer["answer"])
             self.assertEqual(any("cut short" in line for line in core.actions), says)
 
+    NO = "I\u2019m sorry, but I can\u2019t tell jokes. The available functions are about files."
+
+    def test_a_question_turned_down_for_want_of_a_tool_is_asked_again_with_none(self):
+        # LFM2.5 1.2B said so to 74 of 120 everyday questions, and Llama 3.2
+        # to some. What it said comes off, and it does not read it either.
+        core = run(ScriptedCore([said(self.NO), said("Why did the hen cross the road?")]), prompt="Tell me a joke.")
+        self.assertEqual(core.reply, "Why did the hen cross the road?")
+        self.assertEqual(core.offered, [True, False])
+        self.assertEqual(core.systems[1], "You are helpful." + chat.MARKDOWN)
+        self.assertEqual(core.sent[1], core.sent[0])
+        # Once: what it says then is its answer.
+        core = run(ScriptedCore([said(self.NO), said("I can't."), said("More.")]), prompt="Tell me a joke.")
+        self.assertEqual(core.reply, "I can't.")
+        # And with nothing to read then, what it said first is put back.
+        core = run(ScriptedCore([said(self.NO), said("READ: jokes.txt")]), prompt="Tell me a joke.")
+        self.assertEqual(core.reply, self.NO)
+        self.assertEqual(core.ran, [])
+
+    def test_what_is_work_or_looked_into_or_said_by_a_provider_stands(self):
+        for prompt, rounds, seat in (("Fix the tests.", [said("I can't do that."), said("DONE")], {}),
+                                     ("What is in notes.txt?", [said("I can't see it.")], {}),
+                                     ("Who won?", [said("READ: notes.md"), said("I can't tell.")], {}),
+                                     # It cannot know this, and might make it up if it was pressed.
+                                     ("What is the weather like today?", [said("I can't look outside.")], {}),
+                                     ("When is my birthday?", [said("I don't have that.")], {}),
+                                     ("Tell me a joke.", [said(self.NO)], {"remote": True})):
+            core = run(ScriptedCore(rounds, seat=seat), prompt=prompt)
+            self.assertNotIn(False, core.offered, prompt)
+            self.assertTrue(core.reply, prompt)
+
+    def test_a_file_that_is_asked_about_and_is_not_there_is_not_made_up(self):
+        with tempfile.TemporaryDirectory() as root:
+            def asked(prompt, *rounds):
+                core = ScriptedCore([said("READ: login.txt"), *rounds])
+                looked = core.call
+
+                def call(method, params=None):
+                    out = looked(method, params)
+                    if method == "turn.tool" and params["call"]["kind"] == "read":
+                        out = dict(out, ok=False, summary="login.txt does not exist")
+                    return out
+                core.call = call
+                return run(core, prompt=prompt, root=root)
+            write = said("WRITE: login.txt\n```\npassword123\n```")
+            core = asked("What is the password in login.txt?", write, said("There is no login.txt."))
+            self.assertEqual(core.ran, [("read", "login.txt")])
+            self.assertTrue(core.sent[1][-1]["content"].endswith(chat.NONE_SUCH.format("login.txt")))
+            self.assertEqual(core.sent[2][-1]["content"], chat.NOT_TO_MAKE.format("login.txt"))
+            self.assertEqual(core.reply, "There is no login.txt.")
+            # It is told once, and the second time it is not offered the tools.
+            core = asked("What is the password in login.txt?", write, write, said("It is not there."))
+            self.assertEqual(core.ran, [("read", "login.txt")])
+            self.assertEqual(core.offered, [True, True, True, False])
+            self.assertEqual(core.reply, "It is not there.")
+            # One that only goes on looking has its answer given for it.
+            again = said("READ: login.txt")
+            core = asked("What is the password in login.txt?", again, again, again, again)
+            self.assertEqual(core.reply, "login.txt is not in the project.")
+            self.assertEqual(core.ended["state"], "finished")
+            # Asked for, it is made, and so is any other file.
+            for prompt, made in (("Is there a login.txt? If not, create one.", "login.txt"),
+                                 ("What is the capital of France? Save it to login.txt.", "login.txt"),
+                                 ("Make login.txt.", "login.txt"), ("What is the password in login.txt?", "found.txt")):
+                core = asked(prompt, said("WRITE: %s\n```\nParis\n```" % made), said("Made."), said("DONE"))
+                self.assertIn(("write", made), core.ran, prompt)
+
+    def test_only_what_says_no_is_taken_for_it(self):
+        for no in (self.NO, "I don't have access to real-time data.", "Unfortunately, I am unable to answer that.",
+                   "That's a question outside of my tools.", "There is no function for that.",
+                   "My capabilities are focused on project work."):
+            self.assertTrue(chat.turned_down(no), no)
+        for yes in ("Jupiter.", "You can't divide by zero.", "The function returns 4, not 5.", "",
+                    "Hello! How can I help?", "A tomato is a fruit, though cooks say it is not.",
+                    "Here a closure holds the function's names. Outside of the function they are not seen.",
+                    self.NO + " But here is one. " + "Knock, knock. " * 50):
+            self.assertFalse(chat.turned_down(yes), yes)
+
+    def test_the_expert_is_loaded_for_work_or_for_a_question(self):
+        for prompt, work in (("Tell me a joke.", False), ("Write a haiku about rain.", False), ("Is a tomato a fruit?", False),
+                             ("What can I cook with eggs?", False), ("Make a page about rain.", True),
+                             ("When is it? See notes.txt.", True), ("What does this project do?", True),
+                             ("Run the tests", True), ("Change red to blue", True), ("What does the code do?", True)):
+            self.assertEqual(run(ScriptedCore([said("Fine."), said("DONE")]), prompt=prompt).for_work, [work], prompt)
+        # What goes on from work is work, and so is a step handed on.
+        self.assertEqual(run(ScriptedCore([said("Fine.")]), prompt="And in blue?", worked=True).for_work, [True])
+        core = run(ScriptedCore([said("HANDOFF: write the README"), said("Here."), said("DONE")]), prompt="Tell me a joke.")
+        self.assertEqual(core.for_work, [False, True])
+
     def test_a_round_with_no_tools_that_says_nothing_is_asked_for_its_answer(self):
         # gpt-oss lost its way in a message's header, so all it wrote was
         # thinking, and a plain chat ended there with nothing to show.
@@ -1838,6 +1928,19 @@ class Loop(unittest.TestCase):
                          chat.FAILED_LAST.format("/index.html is outside the project"))
         self.assertEqual(core.ran, [("write", "/index.html"), ("write", "index.html")])
         self.assertEqual(core.reply, "Made index.html.")
+        # A question about a file that is not there is no reason to make one,
+        # which "fix it" read as. Work that needs the file is.
+        for prompt, told in (("When is the meeting? See notes.txt.", chat.LOOKED_LAST),
+                             ("Make a page from notes.txt.", chat.FAILED_LAST)):
+            gone = ScriptedCore([said("READ: notes.txt"), said("It is not there."), said("There is no notes.txt.")])
+            looked = gone.call
+
+            def not_there(method, params=None, looked=looked):
+                out = looked(method, params)
+                return dict(out, ok=False, summary="notes.txt does not exist") if method == "turn.tool" else out
+            gone.call = not_there
+            run(gone, prompt=prompt)
+            self.assertEqual(gone.sent[2][-1]["content"], told.format("notes.txt does not exist"))
         # Only once: an answer after the nudge is the answer.
         once = ScriptedCore([said("RUN: make test"), said("Two tests fail."), said("They fail on the date.")])
         original_once = once.call

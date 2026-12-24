@@ -687,6 +687,10 @@ bool detail::speaks_tools(const std::string& source) {
     }
 }
 
+bool detail::turns_questions_down(std::string_view source) {
+    return source.find("List of tools: [") != std::string_view::npos;
+}
+
 bool detail::leaves_calls_out(std::string_view source) {
     return source.find("List of tools: [") != std::string_view::npos && source.find("tool_calls") == std::string_view::npos;
 }
@@ -776,6 +780,12 @@ bool LoadedModel::speaks_tools() {
     const char* source = llama_model_chat_template(model_, nullptr);
     return template_can(templates, "supports_tools")
         && (template_can(templates, "supports_tool_calls") || (source != nullptr && detail::leaves_calls_out(source)));
+}
+
+bool LoadedModel::tools_for_work_only() {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    const char* source = llama_model_chat_template(model_, nullptr);
+    return source != nullptr && detail::turns_questions_down(source);
 }
 
 OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSink& sink) {
