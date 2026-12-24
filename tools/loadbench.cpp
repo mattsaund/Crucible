@@ -52,6 +52,7 @@
 #include "crucible/llm/model_host.hpp"
 #include "crucible/runtime/devices.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/platform.hpp"
 #include "crucible/util/text.hpp"
 
 using namespace crucible;
@@ -301,6 +302,7 @@ int bench_chat(const std::vector<std::string>& prompts, bool cold, bool traced, 
 }  // namespace
 
 int main(int argc, char** argv) {
+    util::keep_memory_small();   // as the program does
     std::vector<std::string> args(argv + 1, argv + argc);
     if (args.size() >= 2 && args[0] == "--config") {
         g_config_file = args[1];

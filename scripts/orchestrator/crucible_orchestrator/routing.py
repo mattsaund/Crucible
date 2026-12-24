@@ -284,10 +284,16 @@ class ModelRouter:
     # the prompt it was rendered from. See prefix.
     _prefix = {}
 
-    def __init__(self, core, roster, delegator_path, calibration=CALIBRATION, method="", tasks=False):
+    # The life of the delegator that last read each of those, by the same key:
+    # see delegator.ready, which says which one is there. One loaded with
+    # nothing kept has them all to read again. See warm.
+    _read = {}
+
+    def __init__(self, core, roster, delegator_path, calibration=CALIBRATION, method="", tasks=False, life=0):
         self.core = core
         self.roster = roster
         self.path = delegator_path
+        self.life = life
         self.calibration = calibration
         self.labels = roster.labels()
         # Ways of routing for crucible-routebench to compare with this one,
@@ -314,6 +320,7 @@ class ModelRouter:
         # LFM2.5-2.6B 27 against 22, and gpt-oss-20b 30 against 29, at
         # TASK_CALIBRATION (1.0.0).
         self.worked = not tasks or "worked" in methods
+        self.tasks = tasks
 
     def shown(self, order):
         """The instructions and the worked examples, in `order`."""
@@ -354,22 +361,26 @@ class ModelRouter:
         """Raw label scores for one question, or None when it could not be scored."""
         reply = self.core.call("delegator.score",
                                {"prompt": self.conversation(question, order), "labels": self.labels,
-                                "prefix": self.prefix(order), "cancelable": cancelable})
+                                "prefix": self.prefix(order), "cancelable": cancelable, "step": self.tasks})
         scores = reply.get("scores") or []
         if reply.get("canceled"):
             return "canceled"
         if len(scores) != len(self.labels) or scores[0] is None:
             return None
+        ModelRouter._read[(self.path,) + self.shown(order)] = self.life
         return [float(s) for s in scores]
 
-    def bias(self, order):
+    def bias(self, order, cancelable=False):
+        """The delegator's lean in one order. A route's is not stopped by Stop:
+        a lean half measured is a wrong one. None for a warm-up's that was."""
         key = (self.path,) + self.shown(order) + (tuple(self.labels), self.content_free)
         if key not in ModelRouter._bias:
             total = [0.0] * len(self.labels)
             measured = 0
             for question in self.content_free:
-                # Not stopped by Stop: a lean half measured is a wrong one.
-                scores = self.score(question, order, cancelable=False)
+                scores = self.score(question, order, cancelable=cancelable)
+                if scores == "canceled":
+                    return None
                 if not isinstance(scores, list):
                     continue
                 total = [t + s for t, s in zip(total, scores)]
@@ -377,6 +388,19 @@ class ModelRouter:
             # Uncalibrated is better than wrong.
             ModelRouter._bias[key] = [t / measured for t in total] if measured else [0.0] * len(total)
         return ModelRouter._bias[key]
+
+    def warm(self):
+        """Have the delegator read what every question starts with and measure
+        its lean, before there is a question. False when it was stopped, with
+        what it had read kept."""
+        for order in self.orders:
+            if self.bias(order, cancelable=True) is None:
+                return False
+            # Measured by a delegator since let go, which left this one nothing.
+            if (ModelRouter._read.get((self.path,) + self.shown(order)) != self.life
+                    and self.score(self.content_free[0], order) == "canceled"):
+                return False
+        return True
 
     def adjusted(self, prompt):
         """Scores less a share of the lean, averaged over the orders; or why there are none."""
@@ -483,7 +507,8 @@ def router_for(core, roster, ready, request):
     request is used either way."""
     tasks = bool(request.get("tasks"))
     calibration = float(request.get("calibration", TASK_CALIBRATION if tasks else CALIBRATION))
-    return ModelRouter(core, roster, ready.get("path", ""), calibration, request.get("method", ""), tasks)
+    return ModelRouter(core, roster, ready.get("path", ""), calibration, request.get("method", ""), tasks,
+                       ready.get("life", 0))
 
 
 def route(core, request):
@@ -513,6 +538,29 @@ def route(core, request):
     finally:
         let_go(core)
     return apply_policy(decision, roster, seats, routing)
+
+
+def warm(core, request):
+    """Have the delegator read what a route starts with while nobody waits on
+    one. Read cold, the roster is most of the first route on a processor: with
+    five seats LFM2.5-1.2B took 2.4 s over it on a 14700K, and a quarter of a
+    second over any later one.
+
+    A question's prompts first, then those of a step handed on, when there are
+    two seats to hand one between. False when the core stopped it, for something
+    that could not wait. It never loads the delegator."""
+    roster = Roster(request.get("roster"))
+    filled = [seat for seat in (request.get("seats") or {}).values() if (seat or {}).get("model")]
+    if not filled:
+        return True   # nobody to route to
+    ready = core.call("delegator.ready", {"load": False}) or {}
+    try:
+        if not ready.get("available"):
+            return True
+        return all(router_for(core, roster, ready, dict(request, tasks=tasks)).warm()
+                   for tasks in ((False, True) if len(filled) > 1 else (False,)))
+    finally:
+        let_go(core)
 
 
 def explain(core, request):

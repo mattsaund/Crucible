@@ -126,9 +126,11 @@ struct ModelParams {
     std::string effort;     ///< a word on reasoning::scale(), or empty
     std::string thinking;   ///< "on", "off", or empty
 
-    /// Fill any field this entry left at its default from `base`.
-    /// The model is never inherited -- an expert without its own file is unfilled.
-    void inherit_from(const ModelParams& base);
+    /// The runtime this seat's model runs on, by its id in runner/catalog.hpp:
+    /// "smallm". Empty is the one chosen for the model's format
+    /// (Config::runtimes), and without that the usual one: llama.cpp for a
+    /// GGUF. Written only for an expert, and only when set.
+    std::string runtime;
 };
 
 /// Somewhere a model can be asked that is not this machine.
@@ -563,6 +565,12 @@ struct Config {
     /// adds one: see Provider.
     std::vector<Provider> providers;
 
+    /// The runtime each format of model runs on, by the format's id: "smallm"
+    /// for "gguf". For every seat without one of its own
+    /// (ModelParams::runtime). A format that is not here runs on its usual
+    /// one: llama.cpp, or whichever that reads it is installed.
+    std::map<std::string, std::string> runtimes;
+
     RoutingConfig routing;
     GpuConfig     gpu;
     ToolsConfig   tools;
@@ -575,12 +583,11 @@ struct Config {
     /// (ModelParams::effort), and turned into the nearest level each model
     /// takes (reasoning::nearest).
     ///
-    /// A model on this machine is given it the way its template reads it: as
-    /// `reasoning_effort` to a template that takes one, or, through the lines
-    /// every model can be told to write, as `Reasoning: <level>` in the
-    /// system message, where gpt-oss expects it. A provider's is sent it as a
-    /// field of the request. Measured on gpt-oss-20b: high produces more
-    /// working than low on every prompt that produced any.
+    /// A model on this machine is told it through its chat template, which
+    /// takes it as `reasoning_effort` and writes it where the model reads it.
+    /// A provider's is sent it as a field of the request. Measured on
+    /// gpt-oss-20b: high produces more working than low on every prompt that
+    /// produced any.
     ///
     /// "none" in a file is read as `thinking` off and this left empty, which
     /// is what it meant to 1.6.0.

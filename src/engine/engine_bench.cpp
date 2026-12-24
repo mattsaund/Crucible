@@ -18,14 +18,17 @@
 #include "crucible/engine/engine.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 
 #include "crucible/util/gguf.hpp"
@@ -253,22 +256,6 @@ constexpr int kMostAtOnce = 32;
 /// sooner.
 constexpr int kMostOnProcessor = 8;
 
-/// `messages` with the line a reasoning model reads its effort from, which
-/// gpt-oss takes from the system message, as the server and the chat give
-/// it (see Config::reasoning_effort). Without it a run at "high" was a run
-/// at the model's own default that said "high".
-std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& effort) {
-    const std::string line = "Reasoning: " + effort;
-    for (ChatMessage& message : messages) {
-        if (message.role == "system") {
-            message.content += "\n" + line;
-            return messages;
-        }
-    }
-    messages.insert(messages.begin(), ChatMessage{"system", line});
-    return messages;
-}
-
 /// One answer as it arrives: sorted into what it says and the thinking it
 /// did, and watched for going in circles.
 struct Reply {
@@ -294,6 +281,17 @@ struct Reply {
         } else {
             answer += chunk;
         }
+        watch();
+    }
+
+    /// What comes apart from the answer: its thinking, or all of a reply that
+    /// is sorted once it is over (BatchChat::Ask).
+    void think(std::string_view chunk) {
+        reasoning += chunk;
+        watch();
+    }
+
+    void watch() {
         if (answer.size() + reasoning.size() >= watched + 512) {
             watched = answer.size() + reasoning.size();
             looped  = detail::ends_in_loop(reasoning) || detail::ends_in_loop(answer);
@@ -399,12 +397,14 @@ int Engine::bench_at_once(const ModelParams& model, int context) {
             }
         }
     }
-    // Less the weights, the buffers every card keeps (the host's own margin
-    // for a desktop that moves and the backend's pools), and a twentieth
-    // more for those pools growing with the batch. A tenth left gpt-oss-20b
-    // at 13.8 GB one at a time on a 16 GB card with room for more.
-    const std::uint64_t weights = shape.weights - shape.host_weights;
-    const std::uint64_t buffers = shape.compute_bytes(model.n_batch) + cards * (384ULL << 20) + free / 20;
+    // Less the weights, what every card works in and the host's own margin on
+    // each for a desktop that moves, and a twentieth more for the backend's
+    // pools growing with the batch. A tenth left gpt-oss-20b at 13.8 GB one
+    // at a time on a 16 GB card with room for more.
+    const std::uint64_t weights = shape.card_weights();
+    const std::uint64_t each    = shape.working_bytes(context, model.n_batch, shape.sliding_cells(context, model.n_batch, true),
+                                                      model.flash_attn, input_copies(cards, true));
+    const std::uint64_t buffers = cards * (each + kMeasuredHeadroom) + shape.logit_bytes(kMostAtOnce) + free / 20;
     const std::uint64_t room    = free > weights + buffers ? free - weights - buffers : 0;
     return detail::side_by_side(shape, room, context, model.n_batch, kMostAtOnce);
 }
@@ -444,6 +444,7 @@ std::string Engine::start_bench(json request) {
         // Stopped by a newer choice in the box, as settle's is.
         if (!busy_.load(std::memory_order_relaxed)) {
             tidy_models(superseded(choices_.load()));
+            want_warm();
         }
     });
     return {};
@@ -524,6 +525,9 @@ json Engine::serve_bench(const std::string& method, const json& params) {
         model.path  = path.string();
         model.n_ctx = std::max(model.n_ctx, context);
         model.provider.clear();
+        // On llama.cpp whatever else is chosen: the questions are asked side
+        // by side, which no other runtime is asked to do.
+        model.runtime = runner::kLlama;
         // The cards to itself: the delegator steps aside the way it does for
         // an expert. See seat.take.
         if (!config.routing.keep_delegator_loaded) {
@@ -621,11 +625,9 @@ json Engine::serve_bench(const std::string& method, const json& params) {
         asked.repeat_penalty = 1.0F;
         asked.seed           = 1234;
         asked.max_tokens     = std::clamp(params.value("max_tokens", 2048), 16, 32768);
-        // The level the model takes nearest the one the run asked for: a
-        // template may refuse the rest outright.
-        const std::string effort =
-            reasoning::nearest(bench->model->reasoning().levels, params.value("effort", std::string()));
-        const bool        steer  = !effort.empty() && bench->model->takes_effort();
+        // How hard it thinks, which each model is told as it takes it: a run
+        // at "high" that never said so was a run at the model's own default.
+        const std::string effort = params.value("effort", std::string());
         const bool        sorted = bench->model->reasons_inline();
         std::vector<BatchChat::Ask> asks;
         for (const json& item : params.value("items", json::array())) {
@@ -637,10 +639,12 @@ json Engine::serve_bench(const std::string& method, const json& params) {
             reply->key              = item.value("key", std::string());
             reply->inline_reasoning = sorted;
             BatchChat::Ask ask;
-            ask.messages       = steer ? with_effort(std::move(messages), effort) : std::move(messages);
+            ask.messages       = std::move(messages);
             ask.params         = asked;
-            ask.sink.on_text   = [reply](std::string_view chunk) { reply->take(chunk); };
-            ask.sink.cancel    = [reply, stopped] { return reply->looped || stopped(); };
+            ask.effort         = effort;
+            ask.sink.on_text      = [reply](std::string_view chunk) { reply->take(chunk); };
+            ask.sink.on_reasoning = [reply](std::string_view chunk) { reply->think(chunk); };
+            ask.sink.cancel       = [reply, stopped] { return reply->looped || stopped(); };
             // The bench model outlives its batch, which tells every question
             // it has ended before it goes.
             ask.done = [reply, stopped, model = bench.get()](ChatResult result) {

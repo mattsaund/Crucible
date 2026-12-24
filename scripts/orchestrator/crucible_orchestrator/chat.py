@@ -121,6 +121,10 @@ NUDGES = 2
 # changed nothing when it was checked is not asked a second time.
 REVIEWS = 2
 
+# How long an answer that is to be read (see asks_for_words) has to be to be
+# it, in words, and not only "Sure, here it comes".
+WORDS_FEWEST = 8
+
 # How much a model may think before its next step, in characters, once a
 # prompt that asked for work is under way. Most steps take a few thousand.
 # gpt-oss at high effort once wrote 46,000, two and a half minutes, before
@@ -140,6 +144,10 @@ HISTORY_TURNS = 12
 # context that is full.
 PROMPT_SHARE = 0.75
 
+# How near the context's end, in tokens, a reply that was cut off ended for the
+# context to be what cut it. The runtimes keep a few tokens back.
+FULL_WITHIN = 16
+
 # How long the status line's account of a tool may be, in bytes, before it is
 # cut and ends in an ellipsis.
 DOING_BYTES = 64
@@ -152,6 +160,10 @@ MARKDOWN = ("\n\nReplies are shown as Markdown. Write math as LaTeX: $...$ in a 
             "$$...$$ on its own lines.")
 
 NO_MODEL = "No expert has a model. Add one in Settings, Experts."
+
+# How it went when the seated expert could not be asked: see Turn.without.
+TAKEN = "taken"
+STOPPED = "stopped"
 
 # The verbs that act on the project. SEARCH has a path of its own below, and so
 # do HANDOFF, which hands the next step to another expert, and DONE, which is
@@ -174,6 +186,46 @@ NOT_RUN = ("That was not run: this request has used all the actions it may take.
 CYCLING = ("The last several actions changed nothing and went round the same few steps. "
            "Take a different approach. If you are stuck, stop calling tools and say what is "
            "in the way.")
+
+# One thing failing over and over, each try a word off the last.
+FAILS = ("{} has failed {} times now. Sending it again much the same will fail again. Go about it "
+         "another way, or say what is in the way.")
+FAILED_ENOUGH = ("{} has failed {} times now. Stop calling tools, and answer now: say plainly that it "
+                 "was not done, and what was in the way.")
+
+# The same of edits, whichever files they were to.
+EDITS_FAIL = ("{} edits in a row have not gone in, and another like them will not either. An edit names "
+              "the file on its first line, then the lines as they are in it now, and then as they should "
+              "be. Read the file and copy them from it, or write the whole file, or say what is in the way.")
+EDITS_FAILED_ENOUGH = ("{} edits in a row have not gone in. Stop calling tools, and answer now: say plainly "
+                       "that it was not done, and what was in the way.")
+
+# The same lines written over and over, with nothing tried in between.
+REWRITES = ("You have now rewritten what you wrote in {} {} times in a row. If what was asked for is in "
+            "it, leave it as it is and answer. If something is missing, put all of it in with one more edit.")
+REWRITTEN_ENOUGH = ("You have rewritten what you wrote in {} {} times in a row, which is enough. Stop calling "
+                    "tools, and answer now: say what you did, and what is left.")
+
+# How much of the project's folder a prompt that asks for work opens with, and
+# how many of the files a prompt names, each no larger than this, nor than an
+# eighth of the expert's context at three or four bytes a token.
+LOOK_LINES = 60
+LOOK_CHARS = 2000
+LOOK_FILES = 2
+LOOK_BYTES = 12000
+LOOK_OF_CONTEXT = 0.4    # bytes for each token of it
+
+# Said in place of replacing a file whose inside this request has not seen.
+NOT_LOOKED = ("{} is there already, and you had not looked at it, so it was not replaced. This is what "
+              "is in it:\n\n{}\n\nTo change part of it, edit it. To replace all of it, write it again.")
+
+# Under an edit that did not go in, of a file this request has not seen.
+IS_IN_IT = "\n\nThis is what is in {}:\n\n{}"
+
+# An edit, the one that undoes it, and the first again.
+BACK_AND_FORTH = ("That leaves {} as it was earlier in this request, and so did the change before "
+                  "it: you are undoing and redoing the same edit. Decide which version is right, "
+                  "leave it in the file, and go on to what is left of the request.")
 
 DECLINED = ("The user declined that edit; the file is unchanged. Do not try the same write "
             "again. Either explain what you were going to change and why, or propose "
@@ -199,12 +251,21 @@ NEXT_STEP_NATIVE = ("Before you go on: what is the next step towards what was as
 # A call that could not be read as one of the tools.
 BAD_CALL = "That call could not be run: {}. Check the tool's parameters and try again."
 
+# And to the person, when it was no better the third time.
+MISFIRED = "its tool call could not be run: {}"
+
 # Said to the expert seated for a step another one handed on.
 TAKES_OVER = ("\n\nYou are taking over this request from {} for the next step: {}. The "
               "conversation so far is above. Carry on from it.")
 
 # Said to an expert that handed off, when nobody fits the step better.
 CARRY_ON = "\n\nNobody else fits the next step better than you. Carry on with it: {}"
+
+# What an expert said the next step was, given back to it when it is still its
+# to do. Asked and then never told what it had answered, one that had said
+# "write the poem" wrote the program again.
+NEXT_UP = ("\n\nYou said the next step is: {}. If that is part of what was asked, do it now. If all "
+           "that was asked is done, answer instead.")
 
 # Said to an expert whose prompt was sent to it by name.
 PINNED_ON = "\n\nThis request was sent to you by name, so it stays with you. Carry on."
@@ -213,6 +274,19 @@ PINNED_ON = "\n\nThis request was sent to you by name, so it stays with you. Car
 # "/index.html", answered that it had made the page, with nothing written.
 FAILED_LAST = ("That last action failed: {}. If what was asked still needs it, fix it and carry "
                "on. Otherwise answer, and say what failed.")
+# And after a look for something that is not there, when all that was asked is a
+# question: nothing is to be fixed.
+LOOKED_LAST = ("That last look failed: {}. If it may be somewhere else, look there. Otherwise answer, and say "
+               "that it is not there. Do not make the file, and do not make up what is in it.")
+
+# Asked what is in a file that is not there, Llama 3.2 3B made one seven times
+# in sixteen and answered from it: the password in login.txt was "password123".
+# gpt-oss and Gemma 4 did it now and then. Said where the look failed, and in
+# place of the write.
+NONE_SUCH = ("\n\n{} is not in the project. Unless you find it under another name, that is the answer: say so. "
+             "Do not make it.")
+NOT_TO_MAKE = ("That was not written. {} is not in the project, and you were asked about it, not to make it. "
+               "Answer that it is not there.")
 
 # A write or an edit in a reply the length limit cut off: what it would have
 # written is not all there, and a file is never left half written.
@@ -225,9 +299,39 @@ REVIEW = ("Before you finish, check your work against what was asked: {}\n\nIf a
           "actually done yet, a file not written or a change only described in your reply, do it now "
           "with your tools. If all of it is done, reply DONE and nothing else.")
 
+# The same of a prompt that wants something to read, when what came back is too
+# short to be it: a poem goes in the reply, and not in a file.
+REVIEW_WORDS = ("Before you finish, check your reply against what was asked: {}\n\nIf it is not all there "
+                "yet, write it now, all of it. If it is, reply DONE and nothing else.")
+
+# Added to it for each file the request names that is still not in the project,
+# which some experts say they have written when they have only described it.
+NOT_THERE = ("\n\nNot in the project yet, though the request names {}: {}. If it was asked for, "
+             "write it now.")
+
+# And when edits were tried and not one went in, or were only spoken of, or the
+# project was looked at and nothing was run that could have changed it. "All files
+# have been modified accordingly", said an expert that had only read one.
+NOTHING_CHANGED = ("\n\nYou have not written or edited any file for this request{}. If it needs one, do it "
+                   "now, or tell the person that it was not done.")
+EVERY_ONE_FAILED = ": every edit that was tried failed"
+ONLY_DESCRIBED = re.compile(r"^[ \t]*(?:EDIT|WRITE): \S|^[#*` \t-]*[\w./-]+\.[A-Za-z]\w{0,7}[*`: \t]*\n\s*```", re.M)
+LOOKING = ("list", "read", "find", "note", "logs", "screenshot", "fetch")
+
+# "EDIT: Added a short note.", which is how a small expert reports the edit it
+# made. The words are its answer, and the label is not.
+REPORTED_AS = re.compile(r"^[ \t]*(?:EDIT|WRITE|STOP|LOGS): (?=\S+ \S+ \S)", re.M)
+
 # A round that ended with nothing said and nothing called.
 SAID_NOTHING = ("Your last reply was empty. If there is more to do, do it now with your tools. "
                 "Otherwise tell the person what you did.")
+
+# "DONE", and not a word for the person who asked.
+SAID_ONLY_DONE = ("They cannot see that, only what you write to them. Tell them now, in a sentence or two, "
+                  "what you did or what you found.")
+
+# The same of a round that had no tools, where the answer is all there is to do.
+NO_ANSWER = "Your last reply was empty. Write your answer to the person now."
 
 # A reply that went round in a loop and was stopped.
 REPEATED_ITSELF = ("\n\nYour last reply started repeating itself and was stopped. Write it "
@@ -251,6 +355,29 @@ def paragraphs(first, second):
 # A line break written as HTML, which a model sometimes puts on the line before
 # a call, with nothing else: not prose, and shown as the tag itself.
 HTML_BREAKS = re.compile(r"(?:\s*<br\s*/?>)+\s*", re.IGNORECASE)
+
+
+NAMED_BLOCKS = re.compile(r"^[^\n]*\n(?:[ \t]*\n|[ \t]*```[^\n]*\n)*[ \t]*<{5,9} ?\w", re.M)
+
+
+def up_to_the_call(answer, call):
+    """A reply that asks to see something, without what it says after asking.
+
+    That is what the expert supposes it will see. A small one writes it out, a
+    file it has not been given or a search's matches, and left in the
+    conversation it is read there again, before the real one and looking the
+    same. The core stops the shapes it knows as they are written. A second call
+    stays, since what comes back says that it was not run.
+    """
+    verb = call.get("kind", "").upper()
+    if verb not in ("READ", "LIST", "FIND"):
+        return answer
+    lines = answer.split("\n")
+    for at, line in enumerate(lines):
+        if re.match(r"\s*%s\b" % verb, line):
+            unrun = call.get("unrun") or ""
+            return "\n".join(lines[:at + 1] + ([unrun] if unrun else []))
+    return answer
 
 
 def prose_before_tool_call(answer, kind):
@@ -280,7 +407,9 @@ def prose_before_tool_call(answer, kind):
         if end < 0:
             break
         at = end + 1
-    return ""
+    # Or only the file's name over an edit's blocks, with no verb at all.
+    named = NAMED_BLOCKS.search(answer) if kind == "edit" else None
+    return answer[:named.start()].rstrip("\n ") if named else ""
 
 
 def doing(kind, argument):
@@ -317,24 +446,18 @@ def system_prompt(params, seat, tools=True):
     """The expert's instructions for this turn, from the person's own prompt
     and what the seated model can do. Without `tools`, the same with none
     offered: the round that answers from what the turn found."""
-    text = params.get("system_prompt", "")
-    # The level the seated model takes nearest the one asked of its seat, as
-    # the core worked it out (gpt-oss reads low, medium or high). The box's
-    # setting as it stands for a core that does not say.
-    effort = seat["effort"] if "effort" in seat else params.get("effort", "")
-    if effort and not seat.get("remote") and seat.get("takes_effort") and not seat.get("native"):
-        # Where a local reasoning model looks for it. A provider takes it as a
-        # field of the request instead, which the core sends with each round.
-        text += "\n\nReasoning: " + effort
-    text += MARKDOWN
+    # Not how hard to think: the core tells each model that with the round, in
+    # the way the model takes it (LoadedModel::chat, remote_model.cpp).
+    text = params.get("system_prompt", "") + MARKDOWN
     if not tools:
         # A model told it has tools reaches for them: a fine-tuned 3B asked
         # who wrote Hamlet called them until the turn ran out.
         return text
     if params.get("web_search"):
         # Only when the tool is switched on. An expert told it can search when
-        # it cannot will offer to, which is worse than not having the tool.
-        text += params.get("search_tools", "")
+        # it cannot will offer to, which is worse than not having the tool. One
+        # that calls its tools is told of the function, not of a line to write.
+        text += (seat.get("native") and seat.get("native_search")) or params.get("search_tools", "")
     # Every tool the folder allows, in every turn. There used to be a line
     # here: a cook could change the project and a chat could only talk about
     # it. That was never a distinction anybody asked for -- "fix the typo in
@@ -357,6 +480,82 @@ JUST_ASKING = re.compile(r"\s*(what|why|how|when|where|who|which|does|do|did|is|
 def asks_for_work(prompt):
     """Whether `prompt` asks for something to be made or changed."""
     return bool(WORK_WORDS.search(prompt or "")) and not JUST_ASKING.match(prompt or "")
+
+
+# Work that is read in the reply it is written in, unless the prompt speaks of
+# somewhere to put it, or of something there to change.
+WORDS_WANTED = re.compile(
+    r"\b(?:essay|poem|haiku|sonnet|limerick|story|tale|letter|e-?mail|message|guide|tutorial|article|speech|joke|"
+    r"recipe|summary|paragraph|sentence|outline|explanation|caption|title|slogan|tweet|song|lyrics|list|table|"
+    r"function|regex|query|snippet)s?\b", re.IGNORECASE)
+PUT_SOMEWHERE = re.compile(
+    r"\b(?:files?|folders?|director(?:y|ies)|projects?|repo(?:sitor(?:y|ies))?|readme|saved?|docs?|documents?|"
+    r"pdfs?|pages?|sites?|websites?|apps?|programs?|scripts?|games?|add|fix|change|update|edit|implement|remove|"
+    r"delete|rename|refactor|replace|move|install|put)\b"
+    # "Make the table wider": one that is there.
+    r"|\b(?:the|this|that|these|those|its|my|our|your|each|every)\s+(?:[\w-]+\s+){0,2}"
+    r"(?:table|list|title|caption|function|query|snippet|paragraph)s?\b", re.IGNORECASE)
+
+
+def asks_for_words(prompt):
+    """Whether what `prompt` wants made is something to read: a poem, a
+    letter, a function to look at. The answer that holds it is all of the
+    work. Asked whether it had written its files, gpt-oss wrote a guide of
+    1,300 words a second time, into one, and a line saying so took the place
+    of the guide that somebody was reading."""
+    text = prompt or ""
+    return (asks_for_work(text) and bool(WORDS_WANTED.search(text)) and not PUT_SOMEWHERE.search(text)
+            and not steps.files_named(text))
+
+
+# A prompt that starts this way and has none of these words, nor any of
+# WORK_WORDS, asks about a file and is no reason to make it.
+ASKS_AFTER = re.compile(r"\s*(?:please\s+)?(?:read|open|look|check|find|count|what|how many|how much|when|where|who|which|"
+                        r"does|do|did|is|are|was|were|explain|describe|summarize|compare|tell me|show me)\b", re.IGNORECASE)
+MAY_MAKE = re.compile(r"\b(?:save|store|export|output|record|append|draft|produce|dump|turn|copy|note|log|new|into|"
+                      r"need|want|give|if not|otherwise)\b", re.IGNORECASE)
+
+
+def only_asks_after(prompt):
+    """Whether `prompt` asks about the files it names, and for nothing to be made."""
+    text = prompt or ""
+    return bool(ASKS_AFTER.match(text)) and not WORK_WORDS.search(text) and not MAY_MAKE.search(text)
+
+
+# What else speaks of the project, beside a file's name and PUT_SOMEWHERE.
+OF_THE_PROJECT = re.compile(r"\b(?:code(?:base)?|git|commits?|branch(?:es)?|tests?|run|here)\b", re.IGNORECASE)
+
+
+def about_the_project(prompt):
+    """Whether `prompt` is work, or asks after something in the project: what
+    an expert has its tools for. "Tell me a joke" and "Write a haiku" are not."""
+    text = prompt or ""
+    return bool((asks_for_work(text) and not asks_for_words(text)) or PUT_SOMEWHERE.search(text)
+                or OF_THE_PROJECT.search(text) or steps.files_named(text))
+
+
+# How a small model says that none of its tools is for what it was asked. It
+# takes them for all it may talk about: LFM2.5 said it to "What is 17 times 4?".
+TURNED_DOWN = re.compile(
+    r"\A\W*(?:(?:i'?m|i am) (?:really |very )?sorry,? (?:but )?|sorry,? (?:but )?|unfortunately,? )?"
+    r"i (?:actually )?(?:can(?:'t|not| not)|(?:am|'m) (?:unable|not able) to|do(?:n't| not) (?:have|know how))\b"
+    r"|\bi'?m (?:unable|not able) to\b"
+    r"|\b(?:available|provided|given|listed|my|these) (?:api )?(?:functions|tools|capabilit(?:y|ies))\b"
+    r"[^.!?\n]{0,60}\b(?:focus|focused|limited|allow|don't|do not|can't|cannot|only|not)\b"
+    r"|\b(?:outside|beyond)(?: of)? (?:my|the) (?:tools|functions|capabilities|scope)\b"
+    r"|\bno (?:tool|function)s? (?:to|for|that|available)\b|\bnot about the project\b", re.IGNORECASE)
+
+
+# What no model knows by itself. That it cannot say is the right answer there,
+# and asked again it might make one up.
+OF_NOW = re.compile(r"\b(?:today|tonight|tomorrow|yesterday|now|current(?:ly)?|latest|newest|last|recent(?:ly)?|"
+                    r"this (?:week|month|year)|at the moment|weather|forecast|news|scores?|prices?|costs?|my)\b",
+                    re.IGNORECASE)
+
+
+def turned_down(answer):
+    """Whether `answer` is a short one that says this cannot be answered."""
+    return len(answer or "") <= 600 and bool(TURNED_DOWN.search((answer or "").replace("\u2019", "'")))
 
 
 def actions_for(params):
@@ -411,11 +610,18 @@ NOTHING_LEFT = re.compile(
     r"|(?:completed|finished)\b)", re.I)
 ALREADY_MADE = re.compile(r"\b(?:ha(?:s|ve) been|(?:is|are) (?:now )?(?:complete|completed|done|finished|ready|in place))\b",
                           re.I)
-JUST_DONE = re.compile(r"\W*(?:done|none|nothing|n/?a)\W*", re.I)
+JUST_DONE = re.compile(r"\W*(?:done|none|nothing|n/?a)?\W*", re.I)
+# A whole reply that is the check's word. In capitals: "Done." is an answer,
+# if a short one, and "Nothing." may be all that was asked.
+ONLY_DONE = re.compile(r"\W*DONE\W*")
+WROTE_DONE = re.compile(r"\W*done\W*", re.I)
 # The word the last check asks for, left at the end of a sentence by a model
 # that went on to answer properly. Only in capitals and after a full stop, so
 # that "set its status to DONE" is left as it is.
 TRAILING_DONE = re.compile(r"(?:(?<=[.!?:])|(?<=\n))\s*DONE[.!]?\s*$")
+# And the same word as the label on what it then answered: "**DONE:** The page
+# has been written."
+LEADING_DONE = re.compile(r"\A[*_\s]*DONE(?:[*_]*[:.!][*_]*|[*_]+|\s+-+)\s+(?=\S)")
 
 
 def nothing_left(step):
@@ -442,6 +648,18 @@ def as_done(function):
     return steps.line("I %s %s." % (words, what) if what else "I %s." % words, 200)
 
 
+def whole(arguments):
+    """A call's arguments as they go back to the model that made it. Half of
+    them, from a reply that was cut off, is no JSON, and a chat template takes
+    nothing else: the call is kept, and what it was given is not."""
+    try:
+        if isinstance(json.loads(arguments or ""), dict):
+            return arguments
+    except ValueError:
+        pass
+    return "{}"
+
+
 def plain(log):
     """The turn's messages for a model that does not read tool calls: a call
     as a line of what it did, and what came back as the next thing said."""
@@ -465,7 +683,10 @@ def dropped_note(dropped):
         dropped // 2, "earlier exchange" if dropped == 2 else "earlier exchanges")
 
 
-def unanswered(shown, parsed, hit_limit, spent=True):
+NO_WORDS = "stopped without answering"
+
+
+def unanswered(shown, parsed, ran_out, spent=True, halfway=False):
     """Why a turn that ended has no answer to show, or "" when it has one.
 
     Three ways to get here, and they want different things said. A reasoning
@@ -476,13 +697,16 @@ def unanswered(shown, parsed, hit_limit, spent=True):
     turn had was spent asking for one more action. A raw "WRITE: src/main.cpp"
     or "SEARCH: ..." is the one thing that must never be shown as an answer --
     it reads as the expert having said something. Naming the wrong reason
-    sends the reader to the wrong setting.
+    sends the reader to the wrong setting. `ran_out` is the one the last round
+    came to the end of, if it did, and `halfway` when that was in the middle
+    of a file each time it was written.
     """
     call = parsed.get("call")
     asked_to_act = bool(call) and call.get("kind") in PROJECT_VERBS
     asked_to_search = bool(parsed.get("search"))
     if parsed.get("attempted") == "call":
-        return "wrote a tool call that could not be read"
+        return ("was still writing a tool call when %s ran out. Raise it in Settings, Generation" % ran_out
+                if ran_out else "wrote a tool call that could not be read")
     if shown and not asked_to_act and not asked_to_search:
         return ""
     if asked_to_act and not spent:
@@ -492,10 +716,12 @@ def unanswered(shown, parsed, hit_limit, spent=True):
                 '"Actions per prompt" in Settings, Tools')
     if asked_to_search:
         return 'kept searching instead of answering. Raise "Searches per prompt" in Settings, Tools'
-    if hit_limit:
-        return ('thought until "Longest reply" ran out. Raise it in Settings, Generation, or '
-                'lower the effort')
-    return "stopped without answering"
+    if ran_out and halfway:
+        return "wrote a file until %s ran out, each time. Raise it in Settings, Generation" % ran_out
+    if ran_out:
+        return ('thought until %s ran out. Raise it in Settings, Generation, or '
+                'lower the effort' % ran_out)
+    return NO_WORDS
 
 
 def trace(**fields):
@@ -527,11 +753,16 @@ class Turn:
         self.expert = ""
         self.name = ""
         self.seat = {}
+        self.out = []          # experts who could not be had for this prompt, and are not tried again
+        self.came_from = None  # who had the prompt before the seated expert took it over
         self.size = 0          # the seated expert's context, in tokens
+        self.older = 0         # how many messages from before this prompt it is shown
         self.before_call = None   # what this round said before a call it spelled out
         # A note for the next round alone, put after the instructions: who is
         # taking over, or that a reply was stopped for repeating itself.
         self.aside = ""
+        # Whether this is work, or goes on from some: see tools_for_work_only.
+        self.at_work = bool(params.get("worked")) or about_the_project(params.get("prompt"))
 
     # --- the core's calls -----------------------------------------------------
 
@@ -539,6 +770,10 @@ class Turn:
         asked = dict(params or {})
         asked["turn"] = self.index
         return self.core.call(method, asked) or {}
+
+    def load(self):
+        """Load the expert the turn went to, with the tools this prompt needs."""
+        return self.call("turn.load", {"work": self.at_work})
 
     def mood(self, mood, text=""):
         self.core.call("mood", {"mood": mood, "text": text})
@@ -596,7 +831,7 @@ class Turn:
             return
 
         # --- the expert, in its seat ---------------------------------------------
-        seat = self.call("turn.load")
+        seat = self.load()
         first_error = seat.get("error", "") if not seat.get("ok") else ""
         tried = [decision.expert]
         # An expert that cannot be seated right now is no reason to leave the
@@ -617,7 +852,7 @@ class Turn:
             self.mood("loading", self.roster.label(other.expert) + " is taking this")
             tried.append(other.expert)
             decision = other
-            seat = self.call("turn.load")
+            seat = self.load()
         if not seat.get("ok"):
             error = seat.get("error", "")
             if error == "stopped":
@@ -633,6 +868,7 @@ class Turn:
         self.expert = decision.expert
         self.name = self.roster.label(decision.expert)
         self.seat = seat
+        self.out = [one for one in tried if one != self.expert]
         self.mood("thinking", self.name + " is reading")
 
         # --- the conversation ----------------------------------------------------
@@ -687,20 +923,36 @@ class Turn:
         # Does it still fit? Asked once the expert is seated, because only the
         # expert can answer it: the context is the one it was loaded with and
         # the count is its own tokenizer's.
-        size = int(opened.get("size") or 0)
-        self.size = size
+        self.size = int(opened.get("size") or 0)
+        self.older = int(opened.get("older") or 0)
         used = int(opened.get("used") or 0)
-        budget = int(size * PROMPT_SHARE)
-        policy = params.get("overflow", "")
-        if policy == "stop" and used > budget:
+        budget = int(self.size * PROMPT_SHARE)
+        if params.get("overflow", "") == "stop" and self.older and used > budget:
             # Refused rather than shortened. The model cannot tell you what it
             # stopped being able to see, so the program says it instead.
             return ('this conversation no longer fits: %d of %d tokens. Raise "Context" in '
-                    'Settings, Generation, or start a new chat.' % (used, size))
-        dropped = int(self.call("turn.fit", {"policy": policy, "budget": budget}).get("dropped") or 0)
+                    'Settings, Generation, or start a new chat.' % (used, self.size))
+        self.fit(budget=budget)
+        return ""
+
+    def fit(self, **room):
+        """Drop what the chat said before this prompt until it takes no more
+        than `budget` tokens, or `free` tokens less than it does, and say so.
+        How many messages went."""
+        fitted = self.call("turn.fit", dict(room, policy=self.params.get("overflow", "")))
+        dropped = int(fitted.get("dropped") or 0)
+        self.older -= dropped
         if dropped > 0:
             self.show(actions=[{"summary": dropped_note(dropped)}])
-        return ""
+        return dropped
+
+    def let_go(self, free):
+        """Make room for `free` tokens with what the chat said before this
+        prompt. How many messages went: none when there are none, or when the
+        person would rather be told than have them dropped."""
+        if self.older < 2 or self.params.get("overflow", "") == "stop":
+            return 0
+        return self.fit(free=free)
 
     def could_switch(self, explicit):
         """Whether the next step may go to another expert: never for a prompt
@@ -710,7 +962,7 @@ class Turn:
         if self.params.get("pinned"):
             return False
         seats = self.params.get("seats") or {}
-        if sum(1 for one in seats.values() if (one or {}).get("model")) < 2:
+        if sum(1 for name, one in seats.items() if (one or {}).get("model") and name not in self.out) < 2:
             return False
         return explicit or (self.decision is not None and self.decision.source == routing.MODEL)
 
@@ -723,8 +975,8 @@ class Turn:
             decision = routing.route(self.core, {
                 "prompt": work,
                 "pinned": "",
-                "roster": params.get("roster"),
-                "seats": params.get("seats"),
+                "roster": [one for one in params.get("roster") or [] if one.get("id") not in self.out],
+                "seats": {name: one for name, one in (params.get("seats") or {}).items() if name not in self.out},
                 "routing": params.get("routing"),
                 # Worded as a task is, so routed on the seats' descriptions.
                 "tasks": True,
@@ -741,6 +993,7 @@ class Turn:
                 or (decision.source == routing.KEYWORD and not explicit)
                 or (not explicit and decision.confidence < SWITCH_AT)):
             return ""
+        self.at_work = True
         return self.reseat(decision, work)
 
     def reseat(self, decision, work):
@@ -751,7 +1004,7 @@ class Turn:
         name = self.roster.label(decision.expert)
         self.mood("loading", name + " is taking over")
         routed = self.call("turn.route", {"decision": decision.to_json()})
-        seat = self.call("turn.load") if routed.get("has_model") else {"ok": False, "error": "no model"}
+        seat = self.load() if routed.get("has_model") else {"ok": False, "error": "no model"}
         why = "" if seat.get("ok") else seat.get("error", "") or "could not load"
         if not why:
             self.decision, self.expert, self.name, self.seat = decision, decision.expert, name, seat
@@ -759,16 +1012,50 @@ class Turn:
         if why:
             # Back to the one that had it: its model is still held, so this
             # costs a route and no load.
+            self.out.append(decision.expert)
             self.decision, self.expert, self.name, self.seat = before
             self.call("turn.route", {"decision": before[0].to_json()})
-            if not self.call("turn.load").get("ok") or self.open():
+            if not self.load().get("ok") or self.open():
                 raise RuntimeError("%s could not take over (%s), and %s could not go on"
                                    % (name, why, before[2]))
             self.show(actions=[{"summary": "%s could not take over: %s" % (name, why)}])
             return ""
+        self.came_from = before
         self.show(actions=[{"summary": "%s takes over: %s" % (name, steps.line(work, 80))}])
         self.mood("thinking", name + " is reading")
         return name
+
+    def without(self, error):
+        """The seated expert could not be asked, its provider out of reach or
+        its key turned down, before it had said anything. The step goes back
+        to the expert it came from, or on to the next best one when it came
+        from nobody, and the transcript says why. TAKEN when somebody has it,
+        STOPPED when the person stopped the load, "" when nobody can: a prompt
+        sent to one expert by name stays with it, and says why it cannot."""
+        if self.params.get("pinned"):
+            return ""
+        lost = self.name
+        self.out.append(self.expert)
+        back = self.came_from[0] if self.came_from and self.came_from[1] not in self.out else None
+        self.came_from = None
+        while True:
+            decision, back = back or self.next_best(self.out), None
+            if decision is None:
+                return ""
+            name = self.roster.label(decision.expert)
+            self.mood("loading", name + " is taking this")
+            routed = self.call("turn.route", {"decision": decision.to_json()})
+            seat = self.load() if routed.get("has_model") else {}
+            if seat.get("error") == "stopped":
+                return STOPPED
+            if seat.get("ok"):
+                self.decision, self.expert, self.name, self.seat = decision, decision.expert, name, seat
+                if not self.open():
+                    self.show(actions=[{"summary": "%s could not answer, so %s takes this" % (lost, name),
+                                        "body": error}])
+                    self.mood("thinking", name + " is reading")
+                    return TAKEN
+            self.out.append(decision.expert)
 
     def native(self):
         """Whether the seated expert calls tools in its own format."""
@@ -786,7 +1073,7 @@ class Turn:
         if raw:
             message["tool_calls"] = [{"id": raw.get("id") or "call_1", "type": "function",
                                       "function": {"name": raw.get("name", ""),
-                                                   "arguments": raw.get("arguments") or "{}"}}]
+                                                   "arguments": whole(raw.get("arguments"))}}]
         log.append(message)
 
     @staticmethod
@@ -811,6 +1098,25 @@ class Turn:
         # word and no capital: a reply began "comment?".
         return "" if said and len(said.split()) < 2 and said == said.lower() else said
 
+    def says_it_better(self, answer, kind, before, looked_again, wants_words):
+        """Whether what an expert said to the check is what the person should
+        read, and not what it had answered `before` it. Mostly it is not, being
+        said to the check. But one that looked at its work again may put it
+        afresh, and one asked for a poem may have said only that it was coming.
+        Never the check's own word, nor less than was there."""
+        if kind or ONLY_DONE.fullmatch(answer.strip()) or LEADING_DONE.match(answer) or TRAILING_DONE.search(answer):
+            return False
+        said, had = len(answer.split()), len(before.split())
+        return said >= max(had, 1) and (had == 0 or looked_again or wants_words and had < WORDS_FEWEST)
+
+    def cut_by(self, said):
+        """The setting a round came to the end of before its model was done, as
+        Settings, Generation names it, or ""."""
+        if not said.get("hit_limit"):
+            return ""
+        filled = int(said.get("prompt_tokens") or 0) + int(said.get("output_tokens") or 0)
+        return '"Context"' if 0 < self.size <= filled + FULL_WITHIN else '"Longest reply"'
+
     def crowded(self, used):
         """Whether a prompt of `used` tokens is near what the context holds."""
         return self.size > 0 and used > self.size * PROMPT_SHARE * CROWDED
@@ -819,14 +1125,15 @@ class Turn:
         """Ask the seated expert, out of sight, what the next step is, and let
         the delegator choose who takes it. `shown` is what it is shown of the
         turn so far, ending in the result of its last action, and `note` what
-        was done before that. The step, when another expert took it, or "".
+        was done before that. The step, or "" when there is none, and whether
+        another expert took it.
 
         Asked under the same instructions as every other round, with the
         question at the very end. Asked under others, the model read the whole
         conversation again to answer it, and once more for the round after.
         """
         if not shown or shown[-1]["role"] not in ("user", "tool"):
-            return ""
+            return "", False
         messages = [dict(m) for m in self.for_seat(shown)]
         messages[-1]["content"] = (messages[-1]["content"] + "\n\n"
                                    + (NEXT_STEP_NATIVE if self.native() else NEXT_STEP))
@@ -840,7 +1147,7 @@ class Turn:
               prompt=said.get("prompt_tokens"), reused=said.get("prompt_reused"),
               prompt_ms=said.get("prompt_ms"), output_ms=said.get("output_ms"))
         if said.get("error") or said.get("canceled") or said.get("looped"):
-            return ""
+            return "", False
         raw = (said.get("calls") or [None])[0]
         parsed = (self.core.call("tools.native", {"name": raw.get("name", ""),
                                                   "arguments": raw.get("arguments", "")}) if raw else
@@ -849,9 +1156,9 @@ class Turn:
         call = parsed.get("call") or {}
         work = (call.get("argument") or "").strip() if call.get("kind") == "handoff" else ""
         trace(kind="next_step", expert=self.expert, step=work, called=(raw or {}).get("name", ""))
-        if nothing_left(work):
-            return ""
-        return work if work and self.hand_off(work, explicit=False) else ""
+        if not work or nothing_left(work):
+            return "", False
+        return work, bool(self.hand_off(work, explicit=False))
 
     def rounds(self):
         """Ask, and act on what the expert reached for, until it answers."""
@@ -869,18 +1176,46 @@ class Turn:
         earlier = ""           # what the rounds before this one left on screen
         repeats = steps.Repeats(root)
         cycles = steps.Cycles()
+        states = steps.States(root)
+        stuck = steps.Stuck(root)
+        known = steps.Known(root)
         searched = []
-        actions = since_checkpoint = nudges = loops = cycle_strikes = reviews = 0
+        actions = since_checkpoint = nudges = cuts = loops = cycle_strikes = reviews = 0
         reviewing = False       # this round is the check before the prompt ends
         rushing = False         # this round follows one that thought for too long
         edits = reviewed_at = 0 # files changed so far, and when it was last checked
+        refused = 0             # edits that did not go in
+        misfired = ""           # why it went no further, when it could not call a tool right
+        looked = ran = 0        # what was only looked at, and what may have changed files itself
         before_check = ""       # what was on screen before the answer being checked
+        checked = ""            # that answer
+        looked_again = False    # whether the check has looked at anything since
+        held = ""               # an answer that came off the screen, for when nothing better follows
+        held_at = 0             # the files changed by then
+        doubted = False         # and whether it came straight after a failure
+        told = False            # that "DONE" is nothing to read
+        over = False            # whether that is what it said last
         working = workshop and asks_for_work(params.get("prompt"))
+        words = asks_for_words(params.get("prompt"))   # and all it wants is something to read
+        # A question for what the expert knows: its tools have nothing to do with it.
+        plain = not about_the_project(params.get("prompt")) and not OF_NOW.search(params.get("prompt") or "")
+        # The files it names. Those that are not there to begin with are to be
+        # made, most likely, and are looked for again before it may end.
+        named = steps.look_for(root, steps.files_named(params.get("prompt"))) if workshop else {}
+        wanted = [name for name, path in named.items() if path == ""] if working else []
+        # And those it only asks about, which are not to be made.
+        absent = {os.path.basename(name).lower(): name for name, path in named.items() if path == ""
+                  and only_asks_after(params.get("prompt"))}
+        made_up = 0             # tries at making one all the same
         declined = False        # the person said no to an edit, and is not to be pressed
+        handed = None           # what the last takeover was told, and what to say if it falls through
         since_switch = SETTLE   # actions since another expert took over
         touched = set()         # the files this prompt has changed
         failed = ""            # what the last action said when it failed, until it is answered
-        canceled = hit_limit = False
+        in_vain = False        # and whether that action only looked
+        canceled = False
+        unread = False          # the server could not read the last reply, and gave up on it
+        ran_out = cut = ""      # the setting the last round came to the end of, and the reply on screen
         output_tokens = 0
         shown = ""
         # The round that answers from what the turn found, with no tools
@@ -888,20 +1223,30 @@ class Turn:
         # it went round once too often. Either way another round with tools on
         # offer is another call.
         final = False
+        if working and root and not words:
+            self.look_around(log)
+        for path in [path for path in named.values() if path][:LOOK_FILES]:
+            result = self.look_at(path, log)
+            if result:
+                known.saw(path)
+                repeats.ran({"kind": "read", "argument": path}, result, len(log) - 1)
+
         # Rounds of any kind, so nudges and handoffs cannot go on for ever.
         most = limit * 2 + 20
 
         for _ in range(most):
+            if reviewing and final:
+                shown = earlier   # the check went round, or ran out of actions: the answer stands
+                break
             # What it is shown only grows until the context is nearly full,
-            # and then the older exchanges go together.
-            if self.crowded(used) and window(log)[0] > start:
+            # and then the older exchanges go together: those of the chat
+            # before this prompt first, which the work under way needs least.
+            if (self.crowded(used) and not self.let_go(used - int(self.size * PROMPT_SHARE / 2))
+                    and window(log)[0] > start):
                 start = window(log)[0]
                 note = running_account(done)
             shown_log = self.for_seat(log[start:])
-            system = system_prompt(params, self.seat, tools=not final)
-            if self.aside:
-                system += self.aside
-                self.aside = ""
+            system = system_prompt(params, self.seat, tools=not final) + self.aside
             # A turn that reads a file, then writes one, then answers says
             # something each time, and each is kept: a paragraph apart, rather
             # than run into the next sentence or replaced by it.
@@ -910,36 +1255,76 @@ class Turn:
                                             "quiet": reviewing, "native": self.native(),
                                             "tools": not final, "rush": rushing,
                                             "think_most": THINK_MOST if working and actions else 0})
-            used = int(said.get("prompt_tokens") or 0)
+            # Of one that was not read this is no more than was asked.
+            used = 0 if (said.get("error") or said.get("no_native") or said.get("too_long")) else int(
+                said.get("prompt_tokens") or 0)
             if said.get("no_native") and self.native():
-                # A template that will not take this conversation: the lines
-                # every model can be told to write, for the rest of the turn.
+                # A reply the server could not read goes off the screen, and is
+                # asked for once more: the next is another one. After that, or
+                # with a template that will not take this conversation, it is
+                # the lines every model can be told to write, for the rest of
+                # the turn.
+                if said.get("answer"):
+                    self.show(reply=earlier)
+                if said.get("unread") and not unread:
+                    unread = True
+                    continue
                 self.seat = dict(self.seat, native=False, tools=self.seat.get("text_tools", ""))
                 continue
+            unread = False
             if said.get("too_long"):
-                # Longer than the context holds. The older exchanges go, and
-                # with nothing older to let go there is nothing to ask.
+                # Longer than the context holds, whatever that was taken to be.
+                # The older exchanges go, and with nothing older to let go
+                # there is nothing to ask.
+                length = int(said["too_long"])
+                holds = min(self.size or length, length)
+                if self.let_go(length - int(holds * (PROMPT_SHARE / 2 if log else PROMPT_SHARE))):
+                    continue
                 if window(log)[0] > start:
                     start = window(log)[0]
                     note = running_account(done)
                     continue
-                reason = "this request no longer fits the context: %d tokens" % int(said["too_long"])
-                self.end("failed", reason=reason, mood="error", status="context full")
-                return
+                if reviewing:
+                    shown = earlier   # it is only the check that does not fit
+                    break
+                if not said.get("error"):   # a provider says it itself, and somebody else may answer
+                    self.end("failed", mood="error", status="context full",
+                             reason='this request does not fit: %d of %d tokens. Raise "Context" in '
+                                    'Settings, Generation.' % (length, self.size))
+                    return
+            self.aside = ""   # it has been read
             answer = said.get("answer", "")
             reasoning = said.get("reasoning", "")
-            trace(kind="round", expert=self.expert, answer=answer, reasoning=len(reasoning),
+            trace(kind="round", expert=self.expert, answer=answer, calls=said.get("calls"), reasoning=len(reasoning),
                   tokens=said.get("output_tokens"), hit_limit=said.get("hit_limit"),
                   looped=said.get("looped"), overthought=said.get("overthought"), rushed=rushing,
                   error=said.get("error"), prompt=said.get("prompt_tokens"), reused=said.get("prompt_reused"),
                   prompt_ms=said.get("prompt_ms"), output_ms=said.get("output_ms"))
             # That a different model answered than the one in the seat, mostly.
             notes = [{"summary": note} for note in said.get("notes") or []]
+            if said.get("error") and reviewing:
+                # The check could not be made. What it was to check was
+                # answered in full, and is no failure for that.
+                self.show(actions=notes + [{"summary": "not checked: " + said["error"]}])
+                shown = earlier
+                break
             if said.get("error"):
                 # The provider could not be asked, or stopped partway, or the
                 # model declined. Only a provider's model gets here: a local
                 # one that is loaded answers.
                 error = said["error"]
+                # Not asked at all, with nothing said: somebody else's, then.
+                # One that declined is an answer, and is not shopped around.
+                if not said.get("discard") and not answer.strip():
+                    went = self.without(error)
+                    if went == STOPPED:
+                        self.end("canceled")
+                        return
+                    if went == TAKEN:
+                        if handed and log and log[-1]["content"] == handed[0]:
+                            log[-1]["content"] = handed[1]   # it is back with who handed it on
+                        since_switch = since_checkpoint = 0
+                        continue
                 reply = None
                 if said.get("discard"):
                     reply = earlier   # what streamed before a refusal is not half an answer
@@ -956,10 +1341,16 @@ class Turn:
             if notes:
                 self.show(actions=notes)
             canceled = bool(said.get("canceled"))
-            hit_limit = bool(said.get("hit_limit"))
+            ran_out = self.cut_by(said)
+            cuts = cuts + 1 if ran_out else 0
+            if not reviewing:
+                cut = ran_out
             output_tokens += int(said.get("output_tokens") or 0)
             shown = said.get("reply", "")
             if canceled:
+                # Stopped while its work was checked, after an answer given in
+                # full: that is the end of the turn, and not a cut in it.
+                canceled = not reviewing
                 break
             if said.get("looped"):
                 # What it wrote went round and was stopped: off the screen, and
@@ -979,7 +1370,18 @@ class Turn:
                 rushing = True
                 continue
             rushing = False
+            # Nothing said and nothing called is no answer, and a thinking
+            # model does it. gpt-oss does when it loses its way in a message's
+            # header, and all that came after it is thinking. Asked a couple of
+            # times to say or do something.
+            silent = (not answer.strip() and not said.get("calls") and not ran_out
+                      and int(said.get("output_tokens") or 0) > 0 and nudges < NUDGES)
             if final or (not workshop and not searching):
+                if silent:
+                    nudges += 1
+                    log.append({"role": "assistant", "content": answer})
+                    log.append({"role": "user", "content": NO_ANSWER})
+                    continue
                 break
 
             # The call it made in its own format, and otherwise a line in its
@@ -989,27 +1391,89 @@ class Turn:
                 parsed = self.core.call("tools.native", {"name": raw.get("name", ""),
                                                          "arguments": raw.get("arguments", "")}) or {}
                 if parsed.get("error"):
-                    earlier = paragraphs(earlier, answer.strip())
+                    earlier = earlier if reviewing else paragraphs(earlier, answer.strip())
                     self.show(reply=earlier)
                     shown = earlier
                     self.said_call(log, answer, raw)
-                    self.answered(log, raw, BAD_CALL.format(parsed["error"]))
-                    nudges += 1
-                    if nudges > NUDGES:
+                    self.answered(log, raw, CUT_OFF if ran_out else BAD_CALL.format(parsed["error"]))
+                    nudges += 0 if ran_out else 1
+                    if max(nudges, cuts) > NUDGES:
+                        # Not about a check that nobody saw.
+                        misfired = "" if ran_out or reviewing else MISFIRED.format(parsed["error"])
                         break
                     continue
             else:
                 parsed = self.core.call("tools.parse", {"answer": answer, "reasoning": reasoning}) or {}
+                if workshop and ran_out and parsed.get("attempted") == "call":
+                    # The same call from a runtime that leaves it in the words:
+                    # the half of it comes off, and what was said before stays.
+                    earlier = earlier if reviewing else paragraphs(earlier, parsed.get("prose") or "")
+                    self.show(reply=earlier)
+                    shown = earlier
+                    self.said_call(log, answer, None)
+                    self.answered(log, None, CUT_OFF)
+                    if cuts > NUDGES:
+                        break
+                    continue
             self.before_call = parsed.get("prose")
             call = (parsed.get("call") or {}) if workshop else {}
             kind = call.get("kind", "")
+            if not raw:
+                answer = up_to_the_call(answer, call)
 
-            # --- the next step, to somebody else ----------------------------------
             if kind == "handoff" and NOTHING_LEFT.match(call.get("argument") or ""):
                 # Handing on "it is all done" is finishing.
-                said_done = call.get("argument") or ""
-                call = dict(call, kind="done", argument="" if JUST_DONE.fullmatch(said_done) else said_done)
+                call = dict(call, kind="done")
                 kind = "done"
+            if (reviews and kind in ("write", "edit") and WROTE_DONE.fullmatch(steps.puts_in(call))
+                    and not re.search(r"\bdone\b", params.get("prompt", ""), re.I)):
+                # The word it was asked to say, written into the file it was
+                # asked about: LFM2.5 1.2B did that to one in ten it had made.
+                call = dict(call, kind="done")
+                kind = "done"
+            acting = kind in PROJECT_VERBS
+            query = "" if acting else parsed.get("search") or ""
+            over = kind == "done" or not kind and not query and bool(ONLY_DONE.fullmatch(answer.strip()))
+
+            if (plain and not (kind or query or done or searched or reviewing or ran_out)
+                    and turned_down(answer) and not self.seat.get("remote")):
+                # Asked again with no tools it says what it knows, and what it
+                # said about them comes off, unless nothing better follows.
+                held = answer.strip()
+                self.show(reply=earlier)
+                shown = earlier
+                final = True
+                continue
+
+            # --- the check before it ends ------------------------------------------
+            if reviewing and not acting and not query and kind != "handoff":
+                # It says it is finished, or has nothing to add: what it
+                # answered before it was asked stands, and what it said to
+                # the check comes off. A reply once ended "All requirements
+                # have been met. DONE".
+                shown = earlier
+                if self.says_it_better(answer, kind, checked, looked_again, words and not done):
+                    shown = paragraphs(before_check, answer.strip())
+                    cut = ran_out
+                self.show(reply=shown)
+                break
+            if reviewing and (query or steps.only_looks(call) or kind in ("logs", "screenshot")):
+                # Looking at it once more is not finding more to do. The answer
+                # stays where it is, and the check goes on. gpt-oss reads its
+                # file again and then says DONE, and with its answer taken off
+                # for that, half its prompts ended with nothing said.
+                looked_again = True
+                self.before_call = ""   # and what it says beside the call is said to the check
+            elif reviewing:
+                # It found more to do, so what it said about being finished
+                # was early. The answer it ends on says it instead, rather
+                # than the person reading "all done" three times over.
+                held, held_at, doubted = checked, edits, False
+                earlier = before_check
+                self.show(reply=earlier)
+                reviewing = False
+
+            # --- the next step, to somebody else ----------------------------------
             if kind == "handoff":
                 work = (call.get("argument") or "").strip()
                 earlier = paragraphs(earlier, self.prose(answer, kind, raw))
@@ -1022,78 +1486,92 @@ class Turn:
                     continue
                 before = self.name
                 taken = self.hand_off(work or params.get("prompt", ""), explicit=True)
+                carry_on = CARRY_ON.format(work).strip()
                 if taken:
-                    since_switch = 0
-                self.answered(log, raw, (TAKES_OVER.format(before, work) if taken
-                                         else CARRY_ON.format(work)).strip())
+                    since_switch = used = 0
+                    handed = (TAKES_OVER.format(before, work).strip(), carry_on)
+                self.answered(log, raw, handed[0] if taken else carry_on)
                 since_checkpoint = 0
                 cycles.clear()
+                stuck.handed_over()
                 continue
 
             # --- finished, said in a word ------------------------------------------
-            if kind == "done":
+            if over:
                 # Not offered, but plain enough: the work is finished, and what
-                # follows the word is what the person is told.
+                # follows the word is the answer, as any other is.
                 said_done = (call.get("argument") or "").strip()
-                shown = paragraphs(paragraphs(earlier, self.prose(answer, kind, raw)), said_done)
+                last = paragraphs(self.prose(answer, "done", raw),
+                                  "" if JUST_DONE.fullmatch(said_done) else said_done) if kind else ""
+                if held and edits == held_at and not doubted:
+                    # What it answered before it was checked, with nothing changed since.
+                    shown = paragraphs(earlier, held)
+                    self.show(reply=shown)
+                    break
+                if reviews:
+                    reviewed_at = edits   # the word is what the check asks for
+                shown = paragraphs(earlier, last)
                 self.show(reply=shown)
-                break
+                if not last and not failed:
+                    if told:
+                        break
+                    told = True
+                    self.said_call(log, answer, raw)
+                    self.answered(log, raw, SAID_ONLY_DONE)
+                    continue
+                answer = last or answer
 
-            acting = kind in PROJECT_VERBS
-            query = "" if acting else parsed.get("search") or ""
-            if reviewing and not acting and not query:
-                # It says it is finished, or has nothing to add: what it
-                # answered before it was asked stands, and what it said to
-                # the check comes off. A reply once ended "All requirements
-                # have been met. DONE".
-                self.show(reply=earlier)
-                shown = earlier
-                break
-            if reviewing:
-                # It found more to do, so what it said about being finished
-                # was early. The answer it ends on says it instead, rather
-                # than the person reading "all done" three times over.
-                earlier = before_check
-                self.show(reply=earlier)
-            reviewing = False
             if not acting and not query:
                 # An answer straight after a failed action is asked once to
                 # face the failure, and goes off the screen meanwhile: it may
                 # be saying the work was done when it was not.
                 if workshop and failed:
+                    if answer.strip() and not ONLY_DONE.fullmatch(answer.strip()):
+                        held, held_at, doubted = answer.strip(), edits, True
                     log.append({"role": "assistant", "content": answer})
-                    log.append({"role": "user", "content": FAILED_LAST.format(failed)})
+                    log.append({"role": "user", "content": (LOOKED_LAST if in_vain and not working else
+                                                            FAILED_LAST).format(failed)})
                     failed = ""
                     self.show(reply=earlier)
                     continue
                 # A reply that nearly called a tool and did not is told what
                 # was wrong with it, a couple of times. Anything else is the
                 # answer, which is the ordinary way a prompt ends.
-                if workshop and parsed.get("attempted", "none") not in ("none", "", None) and nudges < NUDGES:
+                # "DONE" on a line of the answer's own is no call to get right.
+                if (workshop and parsed.get("attempted", "none") not in ("none", "done", "", None)
+                        and nudges < NUDGES):
                     nudges += 1
                     log.append({"role": "assistant", "content": answer})
                     log.append({"role": "user", "content": steps.nudge_for(parsed)})
                     self.show(reply=earlier)
                     continue
-                # Nothing said and nothing called is not an answer, and a
-                # thinking model does it: asked once to say or do something.
-                if (workshop and not answer.strip() and not final and not hit_limit
-                        and int(said.get("output_tokens") or 0) > 0 and nudges < NUDGES):
+                if silent:
                     nudges += 1
                     log.append({"role": "assistant", "content": answer})
-                    log.append({"role": "user", "content": SAID_NOTHING})
+                    log.append({"role": "user", "content": SAID_NOTHING if workshop else NO_ANSWER})
                     continue
                 # The prompt wanted something made or changed: checked once
-                # more, out of sight, before it ends.
-                if (workshop and not final and reviews < REVIEWS and not declined
-                        and asks_for_work(params.get("prompt")) and (not reviews or edits > reviewed_at)):
+                # more, out of sight, before it ends. Not when that was
+                # something to read, and this is it.
+                if (working and not final and reviews < REVIEWS and not declined
+                        and (done or not words or len(answer.split()) < WORDS_FEWEST)
+                        and (not reviews or edits > reviewed_at)):
                     reviews += 1
                     reviewed_at = edits
                     reviewing = True
                     before_check = earlier
+                    checked = answer.strip()
+                    looked_again = False
                     earlier = shown
                     log.append({"role": "assistant", "content": answer})
-                    log.append({"role": "user", "content": REVIEW.format(steps.line(params.get("prompt", ""), 600))})
+                    asked = (REVIEW_WORDS if words and not done else REVIEW).format(
+                        steps.line(params.get("prompt", ""), 600))
+                    missing = steps.not_there(root, wanted)
+                    if missing:
+                        asked += NOT_THERE.format("it" if len(missing) == 1 else "them", ", ".join(missing))
+                    if not edits and (refused or looked and not ran or ONLY_DESCRIBED.search(answer)):
+                        asked += NOTHING_CHANGED.format(EVERY_ONE_FAILED if refused else "")
+                    log.append({"role": "user", "content": asked})
                     continue
                 break
             nudges = 0
@@ -1120,11 +1598,25 @@ class Turn:
                 continue
 
             # --- a file cut off -------------------------------------------------
-            if hit_limit and kind in ("write", "edit"):
-                earlier = paragraphs(earlier, self.prose(answer, kind, raw))
+            if ran_out and kind in ("write", "edit"):
+                shown = earlier = paragraphs(earlier, self.prose(answer, kind, raw))
                 self.show(reply=earlier)
                 self.said_call(log, answer, raw)
                 self.answered(log, raw, CUT_OFF)
+                if cuts > NUDGES:
+                    break
+                continue
+
+            # --- a file it was asked about, and that is not there -------------------
+            if kind in ("write", "edit") and os.path.basename(call.get("argument") or "").lower() in absent:
+                earlier = paragraphs(earlier, self.prose(answer, kind, raw))
+                self.show(reply=earlier)
+                shown = earlier
+                self.said_call(log, answer, raw)
+                self.answered(log, raw, NOT_TO_MAKE.format(absent[os.path.basename(call["argument"]).lower()]))
+                made_up += 1
+                final = made_up > 1
+                failed = ""   # which it has just been told
                 continue
 
             # --- the same call again --------------------------------------------
@@ -1137,9 +1629,21 @@ class Turn:
                     self.answered(log, raw, ALREADY_DONE)
                     final = True
                 else:
-                    self.answered(log, raw, steps.REPEAT_NUDGE.format("request"))
+                    self.answered(log, raw, repeats.nudge(call))
                 continue
 
+            # --- a file it has not looked at ---------------------------------------
+            unseen = known.unseen(call)
+            if unseen:
+                earlier, result = self.look_before(unseen, answer, earlier, log, raw)
+                known.saw(unseen)
+                actions += 1
+                since_checkpoint += 1
+                done.append({"summary": result.get("summary") or "read " + unseen, "ok": bool(result.get("ok", True))})
+                repeats.ran({"kind": "read", "argument": unseen}, result, len(log) - 1)
+                continue
+
+            stuck.about_to(call)
             earlier, result = self.act(call, answer, earlier, log, actions + 1 >= limit, raw)
             actions += 1
             since_checkpoint += 1
@@ -1150,33 +1654,65 @@ class Turn:
             ok = bool(result.get("ok", True))
             failed = ("" if ok or steps.needs_a_page(call, result) else
                       steps.line(result.get("summary") or result.get("output") or steps.spoken(call), 200))
+            in_vain = steps.only_looks(call)
+            if failed and in_vain and absent:
+                for name in absent.values():
+                    if os.path.basename(name).lower() in (call.get("argument") or "").lower():
+                        log[-1]["content"] += NONE_SUCH.format(name)
             since_switch += 1
             # A piece of work finished: a file this prompt had not changed yet.
             new_work = bool(set(result.get("changed") or []) - touched)
             touched.update(result.get("changed") or [])
             edits += 1 if result.get("changed") else 0
+            refused += 1 if kind in ("write", "edit") and not ok else 0
+            looked += 1 if kind in LOOKING else 0
+            ran += 1 if ok and kind not in LOOKING else 0
             done.append({"summary": result.get("summary") or steps.spoken(call),
                          "ok": ok, "changed": result.get("changed") or []})
             repeats.ran(call, result, len(log) - 1)
-            if cycles.add(call, bool(result.get("changed"))):
+            known.ran(call, result)
+            if kind in ("write", "edit") and not ok:
+                self.look_after(call, log, known, repeats)
+            # Twice running is going back and forth, and so is each two after.
+            back = states.changed(result.get("changed") or [])
+            undoing = back > 0 and back % 2 == 0
+            if cycles.add(call, bool(result.get("changed"))) or undoing:
                 cycle_strikes += 1
                 cycles.clear()
                 if cycle_strikes > 1:
                     log[-1]["content"] += "\n\n" + ALREADY_DONE
                     final = True
                     continue
-                log[-1]["content"] += "\n\n" + CYCLING
+                log[-1]["content"] += "\n\n" + (
+                    BACK_AND_FORTH.format(", ".join(result["changed"])) if undoing else CYCLING)
+            fails, rewrites = stuck.failing(call, result), stuck.rewriting(call, result)
+            if fails >= steps.FAILING_OVER or rewrites >= steps.REWRITING_OVER:
+                log[-1]["content"] += "\n\n" + (
+                    REWRITTEN_ENOUGH.format(stuck.file, rewrites) if not fails else
+                    EDITS_FAILED_ENOUGH.format(fails) if kind in ("write", "edit") else
+                    FAILED_ENOUGH.format(steps.spoken(call), fails))
+                final = True
+                continue
+            if fails >= steps.FAILING_SAID:
+                log[-1]["content"] += "\n\n" + (
+                    EDITS_FAIL.format(fails) if kind in ("write", "edit") else
+                    FAILS.format(steps.spoken(call), fails))
+            elif rewrites and rewrites % steps.REWRITING_EVERY == 0:
+                log[-1]["content"] += "\n\n" + REWRITES.format(stuck.file, rewrites)
 
             # --- who has the next step -------------------------------------------
-            due = new_work or since_checkpoint >= CHECKPOINT_EVERY
+            due = (new_work or since_checkpoint >= CHECKPOINT_EVERY) and not reviewing
             if due and since_switch >= SETTLE and actions < limit and self.could_switch(explicit=False):
                 since_checkpoint = 0
                 before = self.name
-                work = self.checkpoint(log[start:], note)
-                if work:
+                work, taken = self.checkpoint(log[start:], note)
+                if taken:
                     self.aside = TAKES_OVER.format(before, work)
-                    since_switch = 0
+                    since_switch = used = 0
                     cycles.clear()
+                    stuck.handed_over()
+                elif work:
+                    log[-1]["content"] += NEXT_UP.format(steps.line(work, 200))
 
         # --- the end of the turn ------------------------------------------------
         #
@@ -1185,25 +1721,116 @@ class Turn:
         # the context of the next one. Remembered before a placeholder is put
         # in its place: what goes into the history is what the model said, not
         # what Crucible said about it.
-        if reviews and shown:
-            finished = TRAILING_DONE.sub("", shown).rstrip()
-            if finished and finished != shown:
-                self.show(reply=finished)
-                shown = finished
+        if workshop and shown:
+            tidied = REPORTED_AS.sub("", shown)
+            if reviews:
+                tidied = LEADING_DONE.sub("", TRAILING_DONE.sub("", tidied).rstrip())
+            if ONLY_DONE.fullmatch(tidied):
+                tidied, over = "", True
+            if tidied != shown:
+                self.show(reply=tidied)
+                shown = tidied
         answered = not canceled and output_tokens > 0
         why = ""
         if answered:
             parsed = (self.core.call("tools.parse", {"answer": shown, "reasoning": ""}) or {}) if shown else {}
-            why = unanswered(shown, parsed, hit_limit, actions >= limit)
+            why = unanswered(shown, parsed, ran_out, actions >= limit, cuts > NUDGES)
             if why and not workshop and (parsed.get("call") or {}).get("kind") in PROJECT_VERBS:
                 why = "reached for the project with no folder open. Open one to let it work there"
             if loops > 1 and not shown:
                 why = "kept repeating itself and was stopped"
+            if misfired and why == NO_WORDS:
+                why = misfired
+        if held and (why or not shown):
+            # It had answered, then found more to do or was asked to face a
+            # failure, and ended with nothing to read. That answer is put back,
+            # under the reason it went no further.
+            if why and why != NO_WORDS:
+                self.show(actions=[{"summary": why}])
+            shown, why = paragraphs(earlier, held), ""
+            self.show(reply=shown)
+        elif why and absent:
+            # It went on looking for a file that is not there. That much is
+            # known without it.
+            shown = paragraphs(earlier, " ".join(name + " is not in the project." for name in absent.values()))
+            why = ""
+            self.show(reply=shown)
+        elif why and over and not shown:
+            shown, why = "Done.", ""   # which is all it would say, asked or not
+            self.show(reply=shown)
+        elif (misfired or cut) and answered and shown and not why:
+            # It stops in the middle, and nothing else would say why.
+            self.show(actions=[{"summary": misfired or "cut short: %s ran out" % cut}])
         # Finished only now, with the reply it will keep: the session is saved
         # as a turn finishes, and a turn finished before its placeholder saved
         # the raw call, which came back on resume.
         self.end("finished", status="canceled" if canceled else "", remember=answered and bool(shown),
                  reply="(" + why + ")" if why else None)
+
+    def look_around(self, log):
+        """What is in the project's folder, before the first round of a prompt
+        that asks for work, as if the expert had asked for it. One with any
+        sense lists it first, which was a round spent on nothing else, and one
+        without made a styles.css beside the style.css that was there."""
+        listed = self.call("turn.tool", {"call": {"kind": "list", "argument": "."}})
+        what = steps.first_lines(listed.get("output") or "", LOOK_LINES, LOOK_CHARS)
+        if listed.get("ok") and not what.endswith("(empty)"):   # which it is told where its tools are
+            self.already(log, "list_files", "LIST", ".", what)
+
+    def look_at(self, path, log):
+        """What is in `path`, a file the prompt names, in the same way: asked
+        what a function in app.js returns, an expert reads app.js, or answers
+        from its name. What the read said, or None for one left to it: large,
+        or no text."""
+        read = self.read_whole(path)
+        if read:
+            self.already(log, "read_file", "READ", path, read.get("output", ""))
+        return read
+
+    def read_whole(self, path):
+        """What reading `path` says, shown with what the prompt has done. None
+        for a file too large to read whole, or that is no text."""
+        most = min(LOOK_BYTES, self.size * LOOK_OF_CONTEXT) if self.size > 0 else LOOK_BYTES
+        try:
+            where = os.path.join(self.params.get("root", ""), path)
+            if not os.path.isfile(where) or os.path.getsize(where) > most or not steps.is_text(where):
+                return None
+        except OSError:
+            return None
+        read = self.call("turn.tool", {"call": {"kind": "read", "argument": path}})
+        if not read.get("ok"):
+            return None
+        self.show(actions=[{"summary": read.get("summary", ""), "body": read.get("detail", "")}])
+        return read
+
+    def already(self, log, name, verb, path, output):
+        """Put a call the expert did not have to make, and what came of it, in
+        what it is shown."""
+        raw = ({"id": "call_%d" % len(log), "name": name, "arguments": json.dumps({"path": path})}
+               if self.native() else None)
+        self.said_call(log, "" if raw else verb + ": " + path, raw)
+        self.answered(log, raw, output)
+
+    def look_before(self, path, answer, earlier, log, raw=None):
+        """What is in `path`, in place of the WRITE that would have replaced it
+        unseen. The reply as it now reads, and what the read said."""
+        kept = paragraphs(earlier, self.prose(answer, "write", raw))
+        read = self.call("turn.tool", {"call": {"kind": "read", "argument": path}})
+        self.show(actions=[{"summary": read.get("summary", ""), "body": read.get("detail", "")}], reply=kept)
+        self.said_call(log, answer, raw)
+        self.answered(log, raw, NOT_LOOKED.format(path, read.get("output", "")))
+        return kept, read
+
+    def look_after(self, call, log, known, repeats):
+        """Under an edit that failed, what is in the file, when this request has
+        not seen it: the lines to change have to be copied from it. One with a
+        guess for them guessed again, and again, five times over."""
+        path = known.unseen(dict(call, kind="write", content=""))
+        read = self.read_whole(path) if path else None
+        if read:
+            log[-1]["content"] += IS_IN_IT.format(path, read.get("output", ""))
+            known.saw(path)
+            repeats.ran({"kind": "read", "argument": path}, read, len(log) - 1)
 
     def act(self, call, answer, earlier, log, last, raw=None):
         """Run the project call `call` the expert made, put what came of it

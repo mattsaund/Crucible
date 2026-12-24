@@ -9,10 +9,15 @@ tests/test_chat.cpp walks the same turns through the real core.
 """
 
 import json
+import ntpath
+import posixpath
 import os
 import re
 import sys
+import tempfile
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -33,9 +38,15 @@ def parse(answer):
     after WRITE, and a SEARCH line as a search."""
     match = re.search(r"^(%s): ?(.*)$" % "|".join(VERBS), answer, re.M)
     search = re.search(r"^SEARCH: ?(.*)$", answer, re.M)
+    if match and match.group(1) in ("WRITE", "EDIT") and len(match.group(2).split()) > 5:
+        if not re.match(r"\s*(```|<{5,9})", answer[match.end():]):
+            match = None   # "EDIT: Made the heading of page.html blue, as asked."
     if not match:
-        near = re.search(r"^(%s) \S" % "|".join(VERBS), answer, re.M)
+        # A verb with no colon, a word after it or none: "DONE" on a line of its own.
+        near = re.search(r"^(%s)(?: \S| *$)" % "|".join(VERBS), answer, re.M)
         inside = re.search(r"^.*\S (WRITE|EDIT): ?\S.*\n(```|<{5,9} ?SEARCH)", answer, re.M)
+        if "<tool_call>" in answer:
+            return {"call": None, "attempted": "call", "search": "", "prose": answer.split("<tool_call>")[0].strip()}
         if not near and inside:
             return {"call": None, "attempted": inside.group(1).lower(), "inline": True, "search": ""}
         return {"call": None, "attempted": near.group(1).lower() if near else "none", "search": ""}
@@ -43,6 +54,8 @@ def parse(answer):
     if match.group(1) == "WRITE":
         fence = re.search(r"```\n(.*?)```", answer, re.S)
         content = fence.group(1) if fence else ""
+    if match.group(1) == "EDIT":
+        content = answer[match.end():].strip()
     return {"call": {"kind": match.group(1).lower(), "argument": match.group(2).strip(),
                      "content": content, "shell": "", "unrun": ""},
             "attempted": "none", "search": search.group(1).strip() if search else ""}
@@ -50,7 +63,10 @@ def parse(answer):
 
 def native(name, arguments):
     """A small stand-in for tools::call_from_native."""
-    given = json.loads(arguments or "{}")
+    try:
+        given = json.loads(arguments or "{}")
+    except ValueError:
+        return {"call": None, "error": "its arguments are not valid JSON", "attempted": "none", "search": ""}
     if name == "web_search":
         return {"call": None, "attempted": "none", "search": given["query"]}
     kinds = {"read_file": ("read", "path"), "write_file": ("write", "path"), "list_files": ("list", "path"),
@@ -83,7 +99,7 @@ class ScriptedCore:
 
     def __init__(self, rounds, seat=None, has_model=True, cancel=False, auto_edits=False,
                  approve=True, used=100, size=1000, dropped=0, results=1, pictures="",
-                 sees=True):
+                 sees=True, older=0):
         self.rounds = list(rounds)
         self.seat = {"ok": True, "remote": False, "sees_images": True, "takes_effort": False,
                      "workshop": True, "tools": "\n\nTOOLS"}
@@ -95,6 +111,7 @@ class ScriptedCore:
         self.used = used
         self.size = size
         self.dropped = dropped
+        self.older = older     # messages from before the prompt, which take what is used by twos
         self.results = results
         self.pictures = pictures
         self.sees = sees
@@ -113,6 +130,7 @@ class ScriptedCore:
         self.routed = None
         self.routes = []       # every expert seated, in order
         self.loads = 0
+        self.for_work = []     # whether each load was for work
         self.opens = 0
         self.quiet = []        # the checkpoint rounds' messages, never shown
         self.notes = []        # the account each round was given beside the request
@@ -143,6 +161,7 @@ class ScriptedCore:
             return {"has_model": self.has_model}
         if method == "turn.load":
             self.loads += 1
+            self.for_work.append(params["work"])
             refused = self.refuse.get(self.routed["expert"]) if self.routed else None
             if refused:
                 return {"ok": False, "error": refused}
@@ -150,10 +169,16 @@ class ScriptedCore:
         if method == "turn.open":
             self.opened = params
             self.opens += 1
-            return {"used": self.used, "size": self.size}
+            return {"used": self.used, "size": self.size, "older": self.older}
         if method == "turn.fit":
             self.fitted = params
-            return {"dropped": self.dropped}
+            dropped = self.dropped
+            budget = params["budget"] if "budget" in params else self.used - params["free"]
+            while self.older >= 2 and self.used > budget and params["policy"] != "stop":
+                self.used -= 200
+                self.older -= 2
+                dropped += 2
+            return {"dropped": dropped, "used": self.used}
         if method == "turn.round":
             self.round_params.append(dict(params))
             if params.get("quiet"):
@@ -208,6 +233,45 @@ class ScriptedCore:
                 self.ended = params
             return {}
         raise AssertionError("unexpected call " + method)
+
+
+class InAFolder(ScriptedCore):
+    """The core at work in a real folder: LIST, READ and WRITE do what they say."""
+
+    def __init__(self, root, rounds, **extra):
+        super().__init__(rounds, **dict({"auto_edits": True}, **extra))
+        self.root = root
+
+    def call(self, method, params=None):
+        out = super().call(method, params)
+        if method != "turn.tool":
+            return out
+        kind, name = params["call"]["kind"], params["call"]["argument"]
+        where = os.path.join(self.root, name)
+        if kind == "list":
+            names = sorted(os.listdir(where))
+            return dict(out, output=name + ":\n" + ("".join("  %s\n" % one for one in names) or "  (empty)\n"))
+        if kind == "read":
+            with open(where) as file:
+                return dict(out, output=file.read())
+        if kind == "write":
+            os.makedirs(os.path.dirname(where) or ".", exist_ok=True)
+            with open(where, "w") as file:
+                file.write(params["call"]["content"])
+            return dict(out, changed=[name])
+        return out
+
+
+class Coming(ScriptedCore):
+    """The core with what each kind of action comes back with given to it."""
+
+    def __init__(self, rounds, back):
+        super().__init__(rounds, auto_edits=True)
+        self.back = back
+
+    def call(self, method, params=None):
+        out = super().call(method, params)
+        return dict(out, **self.back.get(params["call"]["kind"], {})) if method == "turn.tool" else out
 
 
 def saying_what_changed(core):
@@ -313,12 +377,143 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         self.assertTrue(core.ended["remember"])
 
     def test_the_word_the_check_asks_for_stays_out_of_the_answer(self):
-        core = run(ScriptedCore([said("WRITE: a.txt\n```\nx\n```"), said("Made a.txt."), said("READ: a.txt"),
-                                 said("Made a.txt, and it is right. All requirements have been met. DONE")],
-                                auto_edits=True), prompt="Make a.txt")
-        self.assertEqual(core.reply, "Made a.txt, and it is right. All requirements have been met.")
+        core = run(ScriptedCore([said("WRITE: a.txt\n```\nx\n```"), said("Made a.txt."),
+                                 said("WRITE: b.txt\n```\ny\n```"),
+                                 said("Made both files. All requirements have been met. DONE")],
+                                auto_edits=True), prompt="Make a.txt and b.txt")
+        self.assertEqual(core.reply, "Made both files. All requirements have been met.")
         for kept in ("Its status is now DONE", "Set the flag to DONE."):
             self.assertEqual(chat.TRAILING_DONE.sub("", kept), kept)
+
+    WROTE = said("WRITE: a.txt\n```\nx\n```")
+
+    def checked(self, *rounds, back=None, prompt="Make a.txt", **extra):
+        """A prompt that wrote a.txt and said so, then `rounds` from its check on."""
+        back = dict({"write": {"ok": True, "changed": ["a.txt"]}}, **(back or {}))
+        return run(Coming([self.WROTE, said("Made a.txt, with an x in it."), *rounds], back), prompt=prompt, **extra)
+
+    def test_looking_once_more_leaves_the_answer_where_it_is(self):
+        # gpt-oss reads its file again and says DONE. Its answer was taken off
+        # for that look, and half its prompts ended "stopped without answering".
+        for look in ("READ: a.txt", "LIST: .", "RUN: cat a.txt | head -3", "SCREENSHOT: a.html"):
+            for word in ("DONE", "DONE:", "**DONE**", "DONE: \u2705", "DONE: All requested changes have been applied.",
+                         "All requirements have been met. DONE"):
+                core = self.checked(said(look), said(word))
+                self.assertEqual(core.reply, "Made a.txt, with an x in it.", (look, word))
+                self.assertEqual(core.ended["state"], "finished")
+                self.assertTrue(core.ended["remember"])
+                self.assertNotIn("reply", core.ended)   # nothing said in its place
+                self.assertEqual(len(core.ran), 2)
+                # Both of the check's rounds are out of sight, and none is
+                # spent on asking for the word with a colon after it.
+                self.assertEqual((len(core.sent), len(core.quiet)), (2, 2), (look, word))
+                self.assertEqual(core.rounds, [])
+
+    def test_the_word_written_into_the_file_it_made_is_only_the_word(self):
+        # LFM2.5 1.2B, asked to say DONE, put it where the file's one line was.
+        edit = "EDIT: a.txt\n<<<<<<< SEARCH\nx\n=======\n%s\n>>>>>>> REPLACE"
+        for call in (edit % "DONE", edit % "Done.", "WRITE: a.txt\n```\nDONE\n```"):
+            core = self.checked(said(call))
+            self.assertEqual(core.reply, "Made a.txt, with an x in it.", call)
+            self.assertEqual(len(core.ran), 1, call)   # the file it made, and nothing since
+            self.assertEqual(core.ended["state"], "finished")
+        # And after the check found something to do.
+        core = self.checked(said("WRITE: b.txt\n```\ny\n```"), said(edit % "DONE"))
+        self.assertEqual(len(core.ran), 2)
+        # Not where the request is about the word, or there is more to the edit.
+        core = self.checked(said(edit % "DONE"), said("Set it."), said("DONE"), prompt="Change the state in a.txt to done")
+        self.assertEqual(len(core.ran), 2)
+        core = self.checked(said(edit % "x is DONE"), said("Changed it."), said("DONE"))
+        self.assertEqual(len(core.ran), 2)
+
+    def test_what_is_said_beside_that_look_is_said_to_the_check(self):
+        core = self.checked(said("Let me verify that it is there.\nREAD: a.txt"), said("DONE"))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+
+    def test_put_afresh_after_a_look_it_is_the_answer(self):
+        core = self.checked(said("READ: a.txt"), said("I made a.txt, and it holds a single line with an x."))
+        self.assertEqual(core.reply, "I made a.txt, and it holds a single line with an x.")
+        # But not when it says less than was there, nor when nobody looked.
+        self.assertEqual(self.checked(said("READ: a.txt"), said("It is all there.")).reply,
+                         "Made a.txt, with an x in it.")
+        self.assertEqual(self.checked(said("All of the work that was asked for has been done now.")).reply,
+                         "Made a.txt, with an x in it.")
+
+    def test_a_check_that_goes_round_ends_on_the_answer(self):
+        look = said("READ: a.txt")
+        core = self.checked(look, look, look, said("(not asked)"))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(len(core.rounds), 1)
+
+    def test_done_after_a_command_brings_the_answer_back(self):
+        # A test run is more to do, and off the answer came for it. Nothing it
+        # says has changed since, though.
+        core = self.checked(said("RUN: python a.py"), said("DONE"))
+        self.assertEqual(core.ran, [("write", "a.txt"), ("run", "python a.py")])
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.rounds, [])
+
+    def test_done_after_a_change_is_asked_what_was_done(self):
+        more = said("WRITE: b.txt\n```\ny\n```")
+        core = self.checked(more, said("DONE"), said("Made a.txt and b.txt."), said("(not checked again)"))
+        self.assertEqual(core.sent[-1][-1]["content"], chat.SAID_ONLY_DONE)
+        self.assertEqual(core.reply, "Made a.txt and b.txt.")
+        self.assertEqual(len(core.rounds), 1)
+        # Asked once. Then the answer it had is better than none.
+        core = self.checked(more, said("DONE"), said("DONE"))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertTrue(core.ended["remember"])
+
+    def test_done_and_nothing_else_is_asked_for_words(self):
+        back = {"write": {"ok": True, "changed": ["a.txt"]}}
+        core = run(Coming([self.WROTE, said("DONE"), said("Made a.txt."), said("DONE")], back), prompt="Make a.txt")
+        self.assertEqual(core.sent[2][-1]["content"], chat.SAID_ONLY_DONE)
+        self.assertEqual(len(core.quiet), 1)   # and what it says is checked as any answer is
+        self.assertEqual(core.reply, "Made a.txt.")
+        # What it will not say in words is said in the fewest.
+        core = run(Coming([self.WROTE, said("DONE"), said("DONE")], back), prompt="Make a.txt")
+        self.assertEqual(core.reply, "Done.")
+        self.assertTrue(core.ended["remember"])
+        self.assertNotIn("reply", core.ended)
+
+    def test_an_answer_labeled_done_is_checked_like_any_other(self):
+        core = run(ScriptedCore([said("LIST: ."), said("DONE: I made the page."), said("DONE")]), prompt="Make a page")
+        self.assertEqual(core.reply, "I made the page.")
+        self.assertIn("have not written", core.quiet[0][-1]["content"])
+
+    def test_a_done_that_is_part_of_the_answer_is_left_alone(self):
+        for answer in ("It prints:\nDONE", "DONE is the state of the last card."):
+            core = run(ScriptedCore([said("READ: a.sh"), said(answer)]), prompt="What does a.sh print?")
+            self.assertEqual(core.reply, answer)
+            self.assertEqual(core.rounds, [])
+
+    def test_stopping_the_check_keeps_the_answer(self):
+        core = self.checked(said("", canceled=True))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.ended["status"], "")
+        self.assertTrue(core.ended["remember"])
+        # Stopped while it does more, it is stopped, with its answer put back.
+        core = self.checked(said("RUN: make"), said("", canceled=True))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.ended["status"], "canceled")
+        self.assertFalse(core.ended["remember"])
+
+    def test_a_check_that_could_not_be_made_is_no_failure(self):
+        core = self.checked(said("", error="rate limited", discard=True))
+        self.assertEqual(core.reply, "Made a.txt, with an x in it.")
+        self.assertEqual(core.ended["state"], "finished")
+        self.assertIn("not checked: rate limited", core.actions)
+        core = self.checked(said("", too_long=9000))
+        self.assertEqual((core.ended["state"], core.reply), ("finished", "Made a.txt, with an x in it."))
+
+    def test_an_answer_too_short_to_be_what_was_asked_for_is_asked_for_again(self):
+        core = run(ScriptedCore([said("Sure, here it comes."), said("Leaves let go of the tree, one by one.")]),
+                   prompt="Write a haiku")
+        self.assertEqual(core.quiet[0][-1]["content"], chat.REVIEW_WORDS.format("Write a haiku"))
+        self.assertEqual(core.reply, "Leaves let go of the tree, one by one.")
+        # One that is short because that was asked for is the answer.
+        core = run(ScriptedCore([said("Shine on."), said("DONE")]), prompt="Write a slogan")
+        self.assertEqual(core.reply, "Shine on.")
 
     def test_a_change_only_described_is_made_when_it_is_checked(self):
         core = run(saying_what_changed(ScriptedCore([said("Change it like this:\n```\nh1 { color: blue }\n```"),
@@ -328,6 +523,341 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         self.assertEqual(core.ran, [("write", "style.css")])
         self.assertEqual(len(core.quiet), 2)
         self.assertIn("It is blue now.", core.reply)
+
+    def test_a_file_the_request_names_and_nobody_wrote_is_said_to_be_missing(self):
+        with tempfile.TemporaryDirectory() as root:
+            # It says it wrote both, and only wrote one, in a folder of its own.
+            core = run(InAFolder(root, [said("WRITE: src/squares.py\n```\nx\n```"),
+                                        said("I wrote squares.py and README.md."),
+                                        said("WRITE: README.md\n```\nIt prints squares.\n```"),
+                                        said("Both are written."), said("DONE")]),
+                       prompt="Write squares.py, then README.md about it.", root=root)
+            told = core.quiet[0][-1]["content"]
+            self.assertIn(chat.NOT_THERE.format("it", "README.md"), told)
+            self.assertNotIn("squares.py, README.md", told.split("Not in the project yet")[1])
+            self.assertEqual(core.ran, [("list", "."), ("write", "src/squares.py"), ("write", "README.md")])
+            # Checked again after that, with nothing missing now.
+            self.assertNotIn("Not in the project yet", core.quiet[1][-1]["content"])
+            self.assertEqual(core.reply, "Both are written.")
+
+    def test_a_prompt_that_asks_for_work_opens_with_what_is_in_the_folder(self):
+        with tempfile.TemporaryDirectory() as root:
+            run_in = lambda rounds, **extra: run(InAFolder(root, rounds), root=root, **extra)
+            # Nothing there: said where the tools are, and not a second time.
+            self.assertEqual(len(run_in([said("Made it."), said("DONE")], prompt="Make a page").sent[0]), 0)
+            for name in ("style.css", "app.js"):
+                with open(os.path.join(root, name), "w") as file:
+                    file.write("x\n")
+            core = run_in([said("Made it."), said("DONE")], prompt="Make the heading blue")
+            self.assertEqual(core.sent[0], [{"role": "assistant", "content": "LIST: ."},
+                                            {"role": "user", "content": ".:\n  app.js\n  style.css"}])
+            # Not something the expert did, so not in what it is seen to do.
+            self.assertEqual(core.actions, [])
+            # A question gets the answer it asked for, and the list if it asks.
+            self.assertEqual(run_in([said("It is x.")], prompt="What is this project?").sent[0], [])
+            # In the model's own format where it has one.
+            own = run(InAFolder(root, [said("Made it."), said("DONE")], seat={"native": True}), root=root,
+                      prompt="Make the heading blue")
+            self.assertEqual(own.sent[0][0]["tool_calls"][0]["function"]["name"], "list_files")
+            self.assertEqual(own.sent[0][1]["tool_call_id"], own.sent[0][0]["tool_calls"][0]["id"])
+
+    def test_a_file_the_prompt_names_is_read_before_it_is_asked_about(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "src"))
+            for name, text in (("src/app.js", "return 1\n"), ("big.js", "x" * (chat.LOOK_BYTES + 1)),
+                               ("a.pdf", "%PDF\0\0"), ("b.txt", "b"), ("c.txt", "c"), ("d.txt", "d")):
+                with open(os.path.join(root, name), "w") as file:
+                    file.write(text)
+            ask = lambda prompt, **extra: run(InAFolder(root, [said("It returns 1.")], **extra), root=root,
+                                              prompt=prompt)
+            core = ask("What does app.js return?")
+            self.assertEqual(core.sent[0], [{"role": "assistant", "content": "READ: src/app.js"},
+                                            {"role": "user", "content": "return 1\n"}])
+            self.assertEqual(core.actions, ["read src/app.js"])
+            own = ask("What does app.js return?", seat={"native": True})
+            self.assertEqual(own.sent[0][0]["tool_calls"][0]["function"],
+                             {"name": "read_file", "arguments": '{"path": "src/app.js"}'})
+            # Left to the expert: one too large to read whole, one that is no
+            # text, one that is not there, and all past the second.
+            for prompt in ("What is in big.js?", "What is in a.pdf?", "What is in gone.txt?"):
+                self.assertEqual(ask(prompt).sent[0], [], prompt)
+            self.assertEqual(ask("Compare b.txt, c.txt and d.txt").actions, ["read b.txt", "read c.txt"])
+            # And one that would fill much of a small context.
+            with open(os.path.join(root, "some.js"), "w") as file:
+                file.write("x" * 1000)
+            self.assertEqual([len(ask("What is in some.js?", size=size).sent[0]) for size in (2000, 4000, 0)],
+                             [0, 2, 2])
+
+    def test_a_long_folder_is_cut_and_says_how_much_was_left_out(self):
+        first = chat.steps.first_lines
+        self.assertEqual(first("a\nb\nc\n", 5, 100), "a\nb\nc")
+        self.assertEqual(first("a\nb\nc\n", 2, 100), "a\nb\n  (and 1 more)")
+        self.assertEqual(first("aaaa\nbbbb\ncccc", 9, 10), "aaaa\nbbbb\n  (and 1 more)")
+
+    def test_a_file_nobody_looked_at_is_shown_before_it_is_replaced(self):
+        with tempfile.TemporaryDirectory() as root:
+            page = "<h1>Budget</h1>\n<form></form>\n<table></table>\n"
+            where = os.path.join(root, "index.html")
+            with open(where, "w") as file:
+                file.write(page)
+            blind = said("WRITE: index.html\n```\n<h1 style='color: blue'>Hi</h1>\n```")
+            core = run(InAFolder(root, [blind, said("EDIT: index.html\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE"),
+                                        said("It is blue."), said("DONE")]),
+                       prompt="Make the heading blue", root=root)
+            self.assertEqual(core.ran, [("list", "."), ("read", "index.html"), ("edit", "index.html")])
+            self.assertEqual(core.sent[1][-1]["content"], chat.NOT_LOOKED.format("index.html", page))
+            with open(where) as file:
+                self.assertEqual(file.read(), page)
+            # Meant all the same, it is written when it is sent again.
+            core = run(InAFolder(root, [blind, blind, said("It is blue."), said("DONE")]),
+                       prompt="Make the heading blue", root=root)
+            self.assertEqual(core.ran, [("list", "."), ("read", "index.html"), ("write", "index.html")])
+
+    def test_the_same_edit_failing_over_and_over_is_told_and_then_stopped(self):
+        # A word different every time, so none of them is the same call again,
+        # and now and then not even a file.
+        tries = [said("EDIT: %s\n<<<<<<< SEARCH\nold %d" % ("Made page.html blue" if n % 2 else "page.html", n))
+                 for n in range(12)]
+        bad = {"ok": False, "summary": "a SEARCH block has no ======= line after it", "output": "error: that"}
+        core = run(Coming(tries[:chat.steps.FAILING_OVER] + [said("It could not be changed.")], {"edit": bad}),
+                   prompt="Make it blue")
+        self.assertEqual(len(core.ran), chat.steps.FAILING_OVER)
+        self.assertNotIn("in a row", core.sent[2][-1]["content"])
+        self.assertIn(chat.EDITS_FAIL.format(3), core.sent[3][-1]["content"])
+        self.assertIn(chat.EDITS_FAILED_ENOUGH.format(6), core.sent[6][-1]["content"])
+        self.assertEqual(core.reply, "It could not be changed.")
+
+        # Anything else is counted by what it was at, and told by its name.
+        no = {"ok": False, "summary": "exit 2", "output": "error: exit 2"}
+        core = run(Coming([said("RUN: " + ("make" if n % 2 == 0 else "npm test")) for n in range(5)] +
+                          [said("It does not build.")], {"run": no}))
+        self.assertNotIn(" times now", core.sent[4][-1]["content"])
+        self.assertIn(chat.FAILS.format("RUN: make", 3), core.sent[5][-1]["content"])
+
+    def test_no_file_changed_is_said_before_the_prompt_ends(self):
+        bad = {"ok": False, "summary": "no such lines", "output": "error: no such lines"}
+        core = run(Coming([said("EDIT: page.html\n<<<<<<< SEARCH\nx"), said("I made it."),
+                           said("It is made, truly."), said("DONE")], {"edit": bad}), prompt="Make it blue")
+        self.assertIn(chat.NOTHING_CHANGED.format(chat.EVERY_ONE_FAILED), core.quiet[-1][-1]["content"])
+        # Not when one of them went in after all.
+        core = run(Coming([said("EDIT: page.html\n<<<<<<< SEARCH\nx"), said("WRITE: page.html\n```\ny\n```"),
+                           said("It is made."), said("DONE")],
+                          {"edit": bad, "write": {"ok": True, "changed": ["page.html"]}}), prompt="Make it blue")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+        # And when it only looked. "All files have been modified accordingly",
+        # said an expert that had read one.
+        core = run(Coming([said("READ: page.html"), said("It is blue now."), said("DONE")], {}), prompt="Make it blue")
+        self.assertIn(chat.NOTHING_CHANGED.format(""), core.quiet[-1][-1]["content"])
+        # A command may have changed files itself, and a poem needs none.
+        core = run(Coming([said("RUN: sed -i s/red/blue/ page.html"), said("It is blue now."), said("DONE")], {}),
+                   prompt="Make it blue")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+        core = run(Coming([said("Red."), said("DONE")], {}), prompt="Write a poem")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+
+    def test_an_answer_that_is_what_was_asked_for_is_not_checked(self):
+        for prompt in ("Write a 1300 word guide to budgets with two code examples", "Write me a haiku about leaves",
+                       "Create a table of the planets and their moons", "Write a function that reverses a string",
+                       "Generate a list of ten names for a bakery"):
+            self.assertTrue(chat.asks_for_words(prompt), prompt)
+            core = run(ScriptedCore([said("Here it is, all eleven of the words that were asked for.")]), prompt=prompt)
+            self.assertEqual(core.quiet, [], prompt)
+        for prompt in ("Write a short note in README.md explaining it", "Make a small tip calculator web page",
+                       "Write a poem and save it", "Add a function that reverses a string", "Fix the list",
+                       "Write a story in story.txt", "Make the table wider", "Make our big blue title bold",
+                       "What makes a good poem?"):
+            self.assertFalse(chat.asks_for_words(prompt), prompt)
+        # One that did something on the way is, and so is a promise of it.
+        core = run(Coming([said("WRITE: haiku.txt\n```\nleaves\n```"), said("I wrote it down in a file for you, here."),
+                           said("DONE")], {"write": {"ok": True, "changed": ["haiku.txt"]}}), prompt="Write a haiku")
+        self.assertEqual(len(core.quiet), 1)
+        core = run(ScriptedCore([said("Sure, here it comes."), said("Leaves fall.")]), prompt="Write a haiku")
+        self.assertEqual(len(core.quiet), 1)
+
+    def test_the_word_the_check_asks_for_is_no_label_on_the_answer(self):
+        for said_last, shown in (("**DONE:** The page is there.", "The page is there."),
+                                 ("DONE. The page is there.", "The page is there."),
+                                 ("**DONE**\n\nThe page is there.", "The page is there.")):
+            core = run(Coming([said("I will make the page."), said("WRITE: a.html\n```\n<p>hi</p>\n```"),
+                               said(said_last), said("DONE")],
+                              {"write": {"ok": True, "changed": ["a.html"]}}), prompt="Make a page that says hi")
+            self.assertEqual(core.reply, shown)
+        for as_it_was in ("DONE is the state of the last card now.", "DONE-ness is measured in cards.", "DONE"):
+            self.assertEqual(chat.LEADING_DONE.sub("", as_it_was), as_it_was)
+
+    def test_an_edit_reported_as_a_call_is_the_answer(self):
+        write = said("WRITE: page.html\n```\ny\n```")
+        core = run(Coming([write, said("EDIT: Made the heading of page.html blue, as asked."), said("DONE")],
+                          {"write": {"ok": True, "changed": ["page.html"]}}), prompt="Make it blue")
+        self.assertEqual(core.ran, [("write", "page.html")])
+        self.assertEqual(core.reply, "Made the heading of page.html blue, as asked.")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+        # Reported with nothing written, or shown under its name, it is told so.
+        for claim in ("EDIT: Made the heading of page.html blue, as asked.",
+                      "Here is the page:\n\n**page.html**\n```html\n<h1>Hi</h1>\n```\nIt is in the project."):
+            core = run(ScriptedCore([said(claim), said("It was not made.")], auto_edits=True), prompt="Make it blue")
+            self.assertIn(chat.NOTHING_CHANGED.format(""), core.quiet[-1][-1]["content"])
+        # Said in answer to a question, there is nothing to have changed.
+        core = run(ScriptedCore([said("It is blue.")]), prompt="Make it plain to me what color it is")
+        self.assertNotIn("have not written", core.quiet[-1][-1]["content"])
+
+    def test_what_was_said_over_an_edit_with_only_its_files_name_is_kept(self):
+        for over in ("page.html\n", "**page.html**\n\n", "page.html\n```\n"):
+            self.assertEqual(chat.prose_before_tool_call(
+                "I will make it blue.\n\n" + over + "<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE", "edit"),
+                "I will make it blue.")
+        self.assertEqual(chat.prose_before_tool_call("page.html\n<<<<<<< SEARCH\na", "edit"), "")
+        self.assertEqual(chat.prose_before_tool_call("No call in it.", "edit"), "")
+
+    def test_an_edits_blocks_under_write_are_not_held_back_for_a_look(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "a.css"), "w") as file:
+                file.write("".join("rule %d\n" % n for n in range(20)))
+            known = chat.steps.Known(root)
+            for content, held in (("h1 {}\n", "a.css"), ("<<<<<<< SEARCH\nrule 1\n=======\nrule one\n", ""),
+                                  ("```css\n<<<<<<< HEAD\nrule 1\n", "")):
+                self.assertEqual(known.unseen({"kind": "write", "argument": "a.css", "content": content}), held)
+
+    def test_lines_rewritten_over_and_over_are_told_and_then_stopped(self):
+        over = chat.steps.REWRITING_OVER
+        with tempfile.TemporaryDirectory() as root:
+            texts = ["WRITE: a.md\n```\nA budget page, take %d.\nIt adds up.\n```" % n for n in range(over + 4)]
+            # The first is new, and each one after it goes over the one before.
+            core = run(InAFolder(root, [said(text) for text in texts[:over + 1]] + [said("It is there.")]),
+                       prompt="Write a summary", root=root)
+            self.assertEqual(len([one for one in core.ran if one[0] == "write"]), over + 1)
+            told = [n for n, sent in enumerate(core.sent) if sent and "rewritten what you wrote" in sent[-1]["content"]]
+            self.assertEqual(told, [chat.steps.REWRITING_EVERY + 1, over + 1])
+            self.assertIn(chat.REWRITTEN_ENOUGH.format("a.md", over), core.sent[-1][-1]["content"])
+            self.assertEqual(core.reply, "It is there.")
+
+    def test_what_is_a_rewrite_and_what_is_getting_on_with_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            stuck = chat.steps.Stuck(root)
+            edit = {"kind": "edit", "argument": "a.py"}
+
+            def leaves(text, name="a.py"):
+                call = dict(edit, argument=name)
+                stuck.about_to(call)
+                with open(os.path.join(root, name), "w") as file:
+                    file.write(text)
+                return stuck.rewriting(call, {"ok": True, "changed": [name]})
+            with open(os.path.join(root, "a.py"), "w") as file:
+                file.write("one\ntwo\nthree\nfour\n")
+            # Lines that were there before, each changed once, and new ones.
+            self.assertEqual([leaves("ONE\ntwo\nthree\nfour\n"), leaves("ONE\nTWO\nthree\nfour\n"),
+                              leaves("ONE\nTWO\nthree\nfour\nfive\n")], [0, 0, 0])
+            # Its own, gone over.
+            self.assertEqual([leaves("One\nTWO\nthree\nfour\nfive\n"), leaves("oNe\nTWO\nthree\nfour\nfive\n")],
+                             [1, 2])
+            # Looking, failing, and the same lines moved further in are neither.
+            for kind, result in (("read", {"ok": True}), ("edit", {"ok": False}), ("list", {"ok": True})):
+                self.assertEqual(stuck.rewriting({"kind": kind, "argument": "a.py"}, result), 0)
+            self.assertEqual(leaves("  oNe\n  TWO\nthree\nfour\nfive\n"), 0)
+            # Another expert has it now, and is going over the same lines.
+            stuck.handed_over()
+            self.assertEqual(leaves("onE\nTWO\nthree\nfour\nfive\n"), 3)
+            # A placeholder of its own filled in is getting on with it.
+            self.assertEqual(leaves("a\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 0)
+            self.assertEqual(leaves("A\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 1)
+            # And so are trying it, and work on another file.
+            stuck.rewriting({"kind": "run", "argument": "make"}, {"ok": False})
+            self.assertEqual(leaves("Aa\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 1)
+            self.assertEqual(leaves("new\n", "b.py"), 0)
+            self.assertEqual(leaves("aA\nb\nc\nd\nTWO\nthree\nfour\nfive\n"), 1)
+            # What cannot be told is not held against it.
+            self.assertEqual(chat.steps.Stuck("").rewriting(edit, {"ok": True, "changed": ["a.py"]}), 0)
+
+    def test_a_failure_is_forgotten_once_it_works_or_something_changes(self):
+        stuck = chat.steps.Stuck()
+        edit, read = {"kind": "edit", "argument": "a"}, {"kind": "read", "argument": "b"}
+        no, yes = {"ok": False}, {"ok": True}
+        self.assertEqual([stuck.failing(edit, no), stuck.failing(read, no), stuck.failing(edit, no)], [1, 1, 2])
+        stuck.failing(read, yes)
+        self.assertEqual([stuck.failing(edit, no), stuck.failing(read, no)], [3, 1])
+        stuck.failing({"kind": "write", "argument": "c"}, {"ok": True, "changed": ["c"]})
+        self.assertEqual(stuck.failing(edit, no), 1)
+        # Python has no name for what it is at, and each script is another.
+        self.assertEqual(stuck.failing({"kind": "python", "argument": "", "content": "x"}, no), 0)
+
+    def test_an_edit_that_fails_unseen_comes_back_with_the_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "style.css"), "w") as file:
+                file.write("h1 { color: #222; }\n")
+
+            class Refuses(InAFolder):
+                def call(self, method, params=None):
+                    out = super().call(method, params)
+                    if method == "turn.tool" and params["call"]["kind"] == "edit":
+                        return dict(out, ok=False, output="error: those lines are not in the file")
+                    return out
+            guess = lambda n: said("EDIT: style.css\n<<<<<<< SEARCH\nh1 { color: red%d; }" % n)
+            core = run(Refuses(root, [guess(1), guess(2), said("It is #222.")]), prompt="Make the h1 blue", root=root)
+            self.assertEqual(core.ran, [("list", "."), ("edit", "style.css"), ("read", "style.css"),
+                                        ("edit", "style.css")])
+            self.assertEqual(core.sent[1][-1]["content"], "error: those lines are not in the file" +
+                             chat.IS_IN_IT.format("style.css", "h1 { color: #222; }\n"))
+            # Seen by then, so not a second time.
+            self.assertEqual(core.sent[2][-1]["content"], "error: those lines are not in the file")
+
+    def test_which_files_a_request_has_seen(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("a.txt", "b.txt", "c.txt", "none.txt"):
+                with open(os.path.join(root, name), "w") as file:
+                    file.write("" if name == "none.txt" else "one\ntwo\nthree\n")
+            known = chat.steps.Known(root)
+            write = lambda name, text="new": {"kind": "write", "argument": name, "content": text}
+            known.ran({"kind": "read", "argument": "./a.txt 1-2"}, {"ok": True})
+            known.ran({"kind": "run", "argument": "cat b.txt"}, {"ok": True})
+            self.assertEqual([known.unseen(write(n)) for n in ("a.txt", "b.txt", "c.txt")], ["", "", "c.txt"])
+            self.assertEqual(known.unseen(write(os.path.join(root, "c.txt"))), "c.txt")
+            # Nothing in it, not there, or most of it in what is to be written.
+            self.assertEqual([known.unseen(write("none.txt")), known.unseen(write("new.txt")),
+                              known.unseen(write("c.txt", "one\ntwo\nfour"))], ["", "", ""])
+            known.ran({"kind": "read", "argument": "c.txt"}, {"ok": False})
+            self.assertEqual(known.unseen(write("c.txt")), "c.txt")
+            known.ran({"kind": "python", "argument": ""}, {"ok": True, "changed": ["c.txt"]})
+            self.assertEqual(known.unseen(write("c.txt")), "")
+            self.assertEqual(chat.steps.Known("").unseen(write("c.txt")), "")
+
+    def test_a_file_named_by_its_whole_path_is_the_projects_on_windows_too(self):
+        steps = chat.steps
+        self.assertEqual([steps.project_path(p, "/home/me/p/") for p in ("/home/me/p/src/a.py", "./src/a.py", "src/a.py", "/home/me/other/a.py")],
+                         ["src/a.py", "src/a.py", "src/a.py", "/home/me/other/a.py"])
+        with mock.patch.object(steps, "os", types.SimpleNamespace(path=posixpath, sep="/")):
+            self.assertEqual(steps.project_path(".\\a.py", "/p"), ".\\a.py")   # a name like any other there
+        with mock.patch.object(steps, "os", types.SimpleNamespace(path=ntpath, sep="\\")):
+            for root in ("C:\\Users\\me\\p", "C:/Users/me/p", "c:/users/me/p/"):
+                self.assertEqual([steps.project_path(p, root) for p in
+                                  ("C:\\Users\\me\\p\\src\\a.py", "C:/Users/me/p/src/a.py", ".\\src\\a.py", "C:\\Users\\me\\pp\\a.py")],
+                                 ["src\\a.py", "src/a.py", "src\\a.py", "C:\\Users\\me\\pp\\a.py"], root)
+
+    def test_which_files_a_request_names(self):
+        named = chat.steps.files_named
+        self.assertEqual(named("Write squares.py. Then README.md, two sentences on squares.py."),
+                         ["squares.py", "README.md"])
+        self.assertEqual(named("put it in docs/how-to.md (and in `style.css`)"), ["docs/how-to.md", "style.css"])
+        for nothing in ("Make a server in Node.js with three.js", "Fetch https://example.com/index.html",
+                        "Bump it to 1.7.2, e.g. in the header", "mail me@site.py", "", None):
+            self.assertEqual(named(nothing), [], nothing)
+
+    def test_a_file_is_there_wherever_in_the_project_it_is(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "src", "deep"))
+            os.makedirs(os.path.join(root, "node_modules"))
+            for name in ("src/deep/a.py", "node_modules/b.js"):
+                with open(os.path.join(root, name), "w") as file:
+                    file.write("x")
+            there = chat.steps.not_there
+            self.assertEqual(there(root, ["a.py", "A.py", "b.js", "src/c.py"]), ["b.js", "src/c.py"])
+            self.assertEqual(there(root, []), [])
+            self.assertEqual(there("", ["a.py"]), [])
+            # Too much to look all through says nothing rather than guess.
+            most, chat.steps.LOOKED_THROUGH = chat.steps.LOOKED_THROUGH, 2
+            try:
+                self.assertEqual(there(root, ["gone.py"]), [])
+            finally:
+                chat.steps.LOOKED_THROUGH = most
 
     def test_an_early_all_done_goes_when_the_check_finds_more_to_do(self):
         core = run(saying_what_changed(ScriptedCore(
@@ -368,8 +898,10 @@ class TheCheckBeforeItEnds(unittest.TestCase):
         self.assertEqual(chat.unanswered("READ: a", repeated, False, spent=False),
                          "kept trying the same thing and was stopped")
         self.assertIn("used all the actions", chat.unanswered("READ: a", repeated, False, spent=True))
-        self.assertEqual(chat.unanswered("<tool_call>", {"attempted": "call"}, False),
+        self.assertEqual(chat.unanswered("<tool_call>", {"attempted": "call"}, ""),
                          "wrote a tool call that could not be read")
+        self.assertEqual(chat.unanswered("<tool_call>", {"attempted": "call"}, '"Context"'),
+                         'was still writing a tool call when "Context" ran out. Raise it in Settings, Generation')
 
     def test_it_is_checked_only_so_many_times(self):
         rounds = []
@@ -415,6 +947,23 @@ class ItsOwnToolFormat(unittest.TestCase):
         self.assertEqual(core.ran, [])
         self.assertLessEqual(len(core.sent), chat.NUDGES + 1)
         self.assertEqual(core.ended["state"], "finished")
+        # And the person is told what it was, beside anything it did say.
+        why = chat.MISFIRED.format("there is no tool called made_up")
+        self.assertEqual(core.ended["reply"], "(" + why + ")")
+        core = run(self.core(calling("made_up", "I will make it now."), *[calling("made_up") for _ in range(9)]))
+        self.assertEqual(core.reply, "I will make it now.")
+        self.assertNotIn("reply", core.ended)
+        self.assertIn(why, core.actions)
+        # One that is told so and then answers has answered.
+        core = run(self.core(calling("made_up"), said("It cannot be done.")))
+        self.assertEqual(core.reply, "It cannot be done.")
+        self.assertNotIn(why, core.actions)
+        # Nor is a check that nobody saw anything to tell of.
+        core = run(self.core(calling("write_file", path="a.txt", content="x"), said("Made a.txt."),
+                             *[calling("read_file") for _ in range(9)]), prompt="Make a.txt")
+        self.assertEqual(core.reply, "Made a.txt.")
+        self.assertLessEqual(len(core.quiet), chat.NUDGES + 1)
+        self.assertFalse([a for a in core.actions if "could not be run" in a], core.actions)
 
     def test_it_may_still_write_a_line(self):
         core = run(self.core(said("READ: notes.txt"), said("It says hello.")))
@@ -425,6 +974,15 @@ class ItsOwnToolFormat(unittest.TestCase):
         core = run(self.core(said("", no_native=True), said("READ: notes.txt"), said("It says hello.")))
         self.assertEqual(core.ran, [("read", "notes.txt")])
         self.assertTrue(core.systems[1].endswith("VERB LINES"))
+
+    def test_a_reply_the_server_could_not_read_is_asked_for_once_more_and_then_in_lines(self):
+        lost = said("$$ x", no_native=True, unread=True)
+        core = run(self.core(lost, calling("read_file", path="notes.txt"), lost, said("It says hello.")))
+        self.assertEqual((core.ran, core.reply), ([("read", "notes.txt")], "It says hello."))
+        self.assertFalse([one for one in core.systems if one.endswith("VERB LINES")])
+        core = run(self.core(lost, lost, said("READ: notes.txt"), said("It says hello.")))
+        self.assertEqual((core.ran, core.reply), ([("read", "notes.txt")], "It says hello."))
+        self.assertEqual([one.endswith("VERB LINES") for one in core.systems], [False, False, True, True])
 
     def test_a_handoff_is_a_call_and_the_next_expert_carries_on(self):
         core = run(self.core(calling("hand_off", "The page is done.", next_step="write the README for it"),
@@ -464,10 +1022,58 @@ class ItsOwnToolFormat(unittest.TestCase):
         self.assertEqual(len(core.sent[-1]), chat.RECENT)
         self.assertIn("What has been done", core.notes[-1])
 
-    def test_with_nothing_left_to_let_go_it_says_the_request_no_longer_fits(self):
+    def test_with_nothing_left_to_let_go_it_says_the_request_does_not_fit(self):
         core = run(self.core(said("", too_long=1200)))
         self.assertEqual(core.ended["state"], "failed")
-        self.assertIn("no longer fits", core.ended["reason"])
+        self.assertEqual(core.ended["reason"], 'this request does not fit: 1200 of 1000 tokens. '
+                                               'Raise "Context" in Settings, Generation.')
+
+    def half(self, answer=""):
+        """A page whose reply was cut off in the middle of the call."""
+        return said(answer, hit_limit=True, output_tokens=900,
+                    calls=[{"id": "1", "name": "write_file", "arguments": '{"path": "a.html", "content": "<h1>Hel'}])
+
+    def test_a_call_the_length_limit_cut_off_is_told_that_and_not_that_it_was_wrong(self):
+        core = run(self.core(self.half("Here it is."), calling("write_file", path="a.html", content="<h1>Hi"),
+                             said("Written.")), prompt="hello")
+        self.assertEqual(core.ran, [("write", "a.html")])
+        asked, back = core.sent[1]
+        # The half it wrote is no JSON, and no template takes that.
+        self.assertEqual(asked["tool_calls"][0]["function"], {"name": "write_file", "arguments": "{}"})
+        self.assertEqual(back, {"role": "tool", "tool_call_id": "1", "content": chat.CUT_OFF})
+        self.assertEqual(core.reply, "Here it is.\n\nWritten.")
+        # The same from one that was not cut off is a call it got wrong.
+        core = run(self.core(dict(self.half(), hit_limit=False), said("Written.")), prompt="hello")
+        self.assertEqual(core.sent[1][1]["content"], chat.BAD_CALL.format("its arguments are not valid JSON"))
+
+    IN_THE_WORDS = '<tool_call>\n{"name": "write_file", "arguments": {"path": "a.html", "content": "<h1>Hel'
+
+    def test_so_is_one_that_a_runtime_left_in_the_words(self):
+        # MAX and others hand a call on as it was written, and the half of one
+        # was called unreadable three times over, with no word of the limit.
+        half = said("Here it is.\n" + self.IN_THE_WORDS, hit_limit=True, output_tokens=900)
+        core = run(self.core(half, calling("write_file", path="a.html", content="<h1>Hi"), said("Written.")),
+                   prompt="hello")
+        self.assertEqual(core.ran, [("write", "a.html")])
+        self.assertEqual(core.sent[1], [{"role": "assistant", "content": half["answer"]},
+                                        {"role": "user", "content": chat.CUT_OFF}])
+        self.assertEqual(core.reply, "Here it is.\n\nWritten.")
+        # One that was not cut off is one that could not be read.
+        core = run(self.core(dict(half, hit_limit=False), said("Written.")), prompt="hello")
+        self.assertEqual(core.sent[1][1]["content"], chat.steps.nudge_for({"attempted": "call"}))
+
+    def test_a_file_that_is_cut_off_each_time_is_given_up_on(self):
+        words = said("WRITE: a.html\n```\n<h1>Hel", hit_limit=True, output_tokens=900)
+        for one in (self.half(), words, dict(words, answer=self.IN_THE_WORDS)):
+            core = run(self.core(*[one] * 9), prompt="hello")
+            self.assertEqual(len(core.sent), 3)
+            self.assertEqual(core.ran, [])
+            self.assertEqual(core.ended["reply"], '(wrote a file until "Longest reply" ran out, each time. '
+                                                  'Raise it in Settings, Generation)')
+        # With something to read above it, that is what it says of it.
+        core = run(self.core(*[self.half("Here it is.")] * 9), prompt="hello")
+        self.assertIn('cut short: "Longest reply" ran out', core.actions)
+        self.assertTrue(core.reply.startswith("Here it is."))
 
 
 class OneRound(unittest.TestCase):
@@ -493,23 +1099,23 @@ class OneRound(unittest.TestCase):
         self.assertEqual(core.opened["system"],
                          "You are helpful." + chat.MARKDOWN + "\n\nSEARCH TOOLS\n\nTOOLS")
 
-    def test_the_effort_is_a_line_for_a_local_model_that_takes_one_and_nothing_otherwise(self):
-        core = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True}), effort="high")
-        self.assertTrue(core.opened["system"].startswith("You are helpful.\n\nReasoning: high\n\n"))
-        remote = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True, "remote": True}),
-                     effort="high")
-        self.assertNotIn("Reasoning:", remote.opened["system"])
-        plain = run(ScriptedCore([said("Hi.")]), effort="high")
-        self.assertNotIn("Reasoning:", plain.opened["system"])
+    def test_an_expert_that_calls_its_tools_is_told_of_the_search_as_one_of_them(self):
+        # And of the line again once its calls are given up on.
+        seat = {"native": True, "native_search": "\n\nCALL IT", "text_tools": "\n\nLINES"}
+        core = run(ScriptedCore([said("", no_native=True), said("Hi.")], seat=seat), web_search=True)
+        self.assertEqual(core.systems, ["You are helpful." + chat.MARKDOWN + "\n\nCALL IT\n\nTOOLS",
+                                        "You are helpful." + chat.MARKDOWN + "\n\nSEARCH TOOLS\n\nLINES"])
+        core = run(ScriptedCore([said("Hi.")], seat=seat))
+        self.assertEqual(core.opened["system"], "You are helpful." + chat.MARKDOWN + "\n\nTOOLS")
 
-    def test_the_effort_is_the_level_the_core_says_the_seat_takes(self):
-        # The core turns the seat's own effort, or the box's, into the nearest
-        # level the model takes, and that is the line: gpt-oss has no "max".
-        core = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True, "effort": "high"}), effort="max")
-        self.assertTrue(core.opened["system"].startswith("You are helpful.\n\nReasoning: high\n\n"))
-        # The model's own default, said as no level at all.
-        unset = run(ScriptedCore([said("Hi.")], seat={"takes_effort": True, "effort": ""}), effort="max")
-        self.assertNotIn("Reasoning:", unset.opened["system"])
+    def test_how_hard_to_think_is_no_line_of_the_instructions(self):
+        # Every model is told by the core, with the round: one here through
+        # its own template, where a line in the instructions was read as part
+        # of them by all but gpt-oss, and a provider's as a field.
+        for seat in ({}, {"native": True}, {"remote": True}):
+            core = run(ScriptedCore([said("Hi.")], seat=dict(seat, takes_effort=True, effort="high")), effort="high")
+            self.assertNotIn("Reasoning", core.opened["system"])
+            self.assertNotIn("high", core.opened["system"])
 
     def test_without_tools_or_search_a_turn_is_one_round_whatever_it_says(self):
         core = run(ScriptedCore([said("READ: notes.txt")], seat={"workshop": False, "tools": ""}))
@@ -536,6 +1142,142 @@ class OneRound(unittest.TestCase):
         # A round that produced nothing at all is not dressed up as anything.
         nothing = run(ScriptedCore([said("", output_tokens=0)]))
         self.assertNotIn("reply", nothing.ended)
+
+    def test_a_reply_cut_off_says_which_setting_ran_out(self):
+        # 300 tokens of prompt in a context of 1000: 40 more is the longest
+        # reply, and 690 is all there was room for.
+        for tokens, setting in ((40, '"Longest reply"'), (690, '"Context"')):
+            cut = dict(hit_limit=True, prompt_tokens=300, output_tokens=tokens)
+            for seat in ({}, {"workshop": False, "tools": ""}):
+                core = run(ScriptedCore([said("One, two, thr", **cut)], seat=seat))
+                self.assertEqual(core.reply, "One, two, thr")
+                self.assertEqual(core.actions, ["cut short: %s ran out" % setting])
+                self.assertEqual(core.ended["state"], "finished")
+                self.assertTrue(core.ended["remember"])
+                core = run(ScriptedCore([said("", **cut)], seat=seat))
+                self.assertEqual(core.ended["reply"], "(thought until %s ran out. Raise it in Settings, "
+                                                      "Generation, or lower the effort)" % setting)
+                self.assertEqual(core.actions, [])
+        # It is said of the answer on screen, not of a look at the work after it.
+        wrote = said("WRITE: a.txt\n```\nx\n```")
+        cut = dict(hit_limit=True, prompt_tokens=300, output_tokens=40)
+        for answer, check, says in ((said("Made a.txt."), said("It is all there, and", **cut), False),
+                                    (said("Made a.txt, whi", **cut), said("DONE"), True)):
+            core = run(ScriptedCore([wrote, answer, check], auto_edits=True), prompt="Make a.txt")
+            self.assertEqual(len(core.quiet), 1)
+            self.assertEqual(core.reply, answer["answer"])
+            self.assertEqual(any("cut short" in line for line in core.actions), says)
+
+    NO = "I\u2019m sorry, but I can\u2019t tell jokes. The available functions are about files."
+
+    def test_a_question_turned_down_for_want_of_a_tool_is_asked_again_with_none(self):
+        # LFM2.5 1.2B said so to 74 of 120 everyday questions, and Llama 3.2
+        # to some. What it said comes off, and it does not read it either.
+        core = run(ScriptedCore([said(self.NO), said("Why did the hen cross the road?")]), prompt="Tell me a joke.")
+        self.assertEqual(core.reply, "Why did the hen cross the road?")
+        self.assertEqual(core.offered, [True, False])
+        self.assertEqual(core.systems[1], "You are helpful." + chat.MARKDOWN)
+        self.assertEqual(core.sent[1], core.sent[0])
+        # Once: what it says then is its answer.
+        core = run(ScriptedCore([said(self.NO), said("I can't."), said("More.")]), prompt="Tell me a joke.")
+        self.assertEqual(core.reply, "I can't.")
+        # And with nothing to read then, what it said first is put back.
+        core = run(ScriptedCore([said(self.NO), said("READ: jokes.txt")]), prompt="Tell me a joke.")
+        self.assertEqual(core.reply, self.NO)
+        self.assertEqual(core.ran, [])
+
+    def test_what_is_work_or_looked_into_or_said_by_a_provider_stands(self):
+        for prompt, rounds, seat in (("Fix the tests.", [said("I can't do that."), said("DONE")], {}),
+                                     ("What is in notes.txt?", [said("I can't see it.")], {}),
+                                     ("Who won?", [said("READ: notes.md"), said("I can't tell.")], {}),
+                                     # It cannot know this, and might make it up if it was pressed.
+                                     ("What is the weather like today?", [said("I can't look outside.")], {}),
+                                     ("When is my birthday?", [said("I don't have that.")], {}),
+                                     ("Tell me a joke.", [said(self.NO)], {"remote": True})):
+            core = run(ScriptedCore(rounds, seat=seat), prompt=prompt)
+            self.assertNotIn(False, core.offered, prompt)
+            self.assertTrue(core.reply, prompt)
+
+    def test_a_file_that_is_asked_about_and_is_not_there_is_not_made_up(self):
+        with tempfile.TemporaryDirectory() as root:
+            def asked(prompt, *rounds):
+                core = ScriptedCore([said("READ: login.txt"), *rounds])
+                looked = core.call
+
+                def call(method, params=None):
+                    out = looked(method, params)
+                    if method == "turn.tool" and params["call"]["kind"] == "read":
+                        out = dict(out, ok=False, summary="login.txt does not exist")
+                    return out
+                core.call = call
+                return run(core, prompt=prompt, root=root)
+            write = said("WRITE: login.txt\n```\npassword123\n```")
+            core = asked("What is the password in login.txt?", write, said("There is no login.txt."))
+            self.assertEqual(core.ran, [("read", "login.txt")])
+            self.assertTrue(core.sent[1][-1]["content"].endswith(chat.NONE_SUCH.format("login.txt")))
+            self.assertEqual(core.sent[2][-1]["content"], chat.NOT_TO_MAKE.format("login.txt"))
+            self.assertEqual(core.reply, "There is no login.txt.")
+            # It is told once, and the second time it is not offered the tools.
+            core = asked("What is the password in login.txt?", write, write, said("It is not there."))
+            self.assertEqual(core.ran, [("read", "login.txt")])
+            self.assertEqual(core.offered, [True, True, True, False])
+            self.assertEqual(core.reply, "It is not there.")
+            # One that only goes on looking has its answer given for it.
+            again = said("READ: login.txt")
+            core = asked("What is the password in login.txt?", again, again, again, again)
+            self.assertEqual(core.reply, "login.txt is not in the project.")
+            self.assertEqual(core.ended["state"], "finished")
+            # Asked for, it is made, and so is any other file.
+            for prompt, made in (("Is there a login.txt? If not, create one.", "login.txt"),
+                                 ("What is the capital of France? Save it to login.txt.", "login.txt"),
+                                 ("Make login.txt.", "login.txt"), ("What is the password in login.txt?", "found.txt")):
+                core = asked(prompt, said("WRITE: %s\n```\nParis\n```" % made), said("Made."), said("DONE"))
+                self.assertIn(("write", made), core.ran, prompt)
+
+    def test_only_what_says_no_is_taken_for_it(self):
+        for no in (self.NO, "I don't have access to real-time data.", "Unfortunately, I am unable to answer that.",
+                   "That's a question outside of my tools.", "There is no function for that.",
+                   "My capabilities are focused on project work."):
+            self.assertTrue(chat.turned_down(no), no)
+        for yes in ("Jupiter.", "You can't divide by zero.", "The function returns 4, not 5.", "",
+                    "Hello! How can I help?", "A tomato is a fruit, though cooks say it is not.",
+                    "Here a closure holds the function's names. Outside of the function they are not seen.",
+                    self.NO + " But here is one. " + "Knock, knock. " * 50):
+            self.assertFalse(chat.turned_down(yes), yes)
+
+    def test_the_expert_is_loaded_for_work_or_for_a_question(self):
+        for prompt, work in (("Tell me a joke.", False), ("Write a haiku about rain.", False), ("Is a tomato a fruit?", False),
+                             ("What can I cook with eggs?", False), ("Make a page about rain.", True),
+                             ("When is it? See notes.txt.", True), ("What does this project do?", True),
+                             ("Run the tests", True), ("Change red to blue", True), ("What does the code do?", True)):
+            self.assertEqual(run(ScriptedCore([said("Fine."), said("DONE")]), prompt=prompt).for_work, [work], prompt)
+        # What goes on from work is work, and so is a step handed on.
+        self.assertEqual(run(ScriptedCore([said("Fine.")]), prompt="And in blue?", worked=True).for_work, [True])
+        core = run(ScriptedCore([said("HANDOFF: write the README"), said("Here."), said("DONE")]), prompt="Tell me a joke.")
+        self.assertEqual(core.for_work, [False, True])
+
+    def test_a_round_with_no_tools_that_says_nothing_is_asked_for_its_answer(self):
+        # gpt-oss lost its way in a message's header, so all it wrote was
+        # thinking, and a plain chat ended there with nothing to show.
+        lost = said("", output_tokens=12, reasoning="Let's check the monthly page.")
+        nowhere = {"workshop": False, "tools": ""}
+        for searching in (False, True):
+            core = run(ScriptedCore([lost, said("There is no monthly page.")], seat=nowhere), web_search=searching)
+            self.assertEqual(core.sent[1][-1]["content"], chat.NO_ANSWER)
+            self.assertEqual(core.reply, "There is no monthly page.")
+            self.assertTrue(core.ended["remember"])
+        # So is the round that answers once the actions are spent.
+        core = run(ScriptedCore([said("READ: a.txt"), said("READ: b.txt"), lost, said("It is short.")]), actions=1)
+        self.assertEqual(core.offered, [True, True, False, False])
+        self.assertEqual(core.sent[3][-1]["content"], chat.NO_ANSWER)
+        self.assertEqual(core.reply, "It is short.")
+        # A couple of times, and then it is said that there was no answer. One
+        # that ran out of room to think has not lost its way.
+        core = run(ScriptedCore([lost for _ in range(9)], seat=nowhere))
+        self.assertEqual(len(core.sent), chat.NUDGES + 1)
+        self.assertEqual(core.ended["reply"], "(stopped without answering)")
+        core = run(ScriptedCore([said("", hit_limit=True, output_tokens=40)], seat=nowhere))
+        self.assertEqual(len(core.sent), 1)
 
 
 class Routing(unittest.TestCase):
@@ -586,12 +1328,15 @@ class Routing(unittest.TestCase):
 
 class Fitting(unittest.TestCase):
     def test_a_conversation_over_its_share_is_refused_when_set_to_stop(self):
-        core = run(ScriptedCore([said("Never.")], used=800, size=1000), overflow="stop")
+        core = run(ScriptedCore([said("Never.")], used=800, size=1000, older=2), overflow="stop")
         self.assertEqual(core.ended["reason"], 'this conversation no longer fits: 800 of 1000 tokens. '
                                                'Raise "Context" in Settings, Generation, or start a '
                                                'new chat.')
         self.assertEqual(core.ended["status"], "context full")
         self.assertEqual(core.sent, [])
+        # A new chat would be no shorter than one with nothing said in it yet.
+        core = run(ScriptedCore([said("It fits.")], used=800, size=1000), overflow="stop")
+        self.assertEqual(core.reply, "It fits.")
 
     def test_a_conversation_within_its_share_is_fitted_and_what_went_is_said(self):
         core = run(ScriptedCore([said("Fine.")], used=750, size=1000, dropped=4), overflow="stop")
@@ -601,6 +1346,69 @@ class Fitting(unittest.TestCase):
         self.assertEqual(one.actions[0], "dropped 1 earlier exchange to stay inside the context")
         none = run(ScriptedCore([said("Fine.")]))
         self.assertEqual(none.actions, [])
+
+    def test_what_the_runtime_counts_longer_is_made_room_for_with_the_chats_older_exchanges(self):
+        # Seven hundred tokens by our count and 1,100 by its own: 350 over what
+        # a prompt may take, which two exchanges of 200 make up for.
+        core = run(ScriptedCore([said("", too_long=1100), said("Fine.")], used=700, older=6))
+        self.assertEqual(core.reply, "Fine.")
+        self.assertEqual(core.fitted["free"], 350)
+        self.assertEqual(core.actions, ["dropped 2 earlier exchanges to stay inside the context"])
+        self.assertEqual(core.ended["state"], "finished")
+        # As often as it takes, and then there is nothing left to let go.
+        core = run(ScriptedCore([said("", too_long=1100)] * 5, used=700, older=6))
+        self.assertEqual(core.ended["reason"], 'this request does not fit: 1100 of 1000 tokens. '
+                                               'Raise "Context" in Settings, Generation.')
+        self.assertEqual(len(core.sent), 3)
+        self.assertEqual(core.older, 0)
+        # Nor is any for one who would rather be told.
+        core = run(ScriptedCore([said("", too_long=1100), said("Never.")], used=700, older=6), overflow="stop")
+        self.assertEqual(core.ended["state"], "failed")
+        self.assertEqual(core.older, 6)
+        # One that turns down less than it was taken to hold holds less.
+        core = run(ScriptedCore([said("", too_long=600), said("Fine.")], used=500, older=4))
+        self.assertEqual(core.fitted["free"], 150)
+        self.assertEqual(core.older, 2)
+
+    def test_a_prompt_too_long_for_a_provider_is_shortened_and_then_somebody_elses(self):
+        full = said("", too_long=1100, error="Claude would not take the request: prompt is too long")
+        core = run(ScriptedCore([full, said("Fine.")], used=700, older=6))
+        self.assertEqual((core.reply, core.routes), ("Fine.", ["programming"]))
+        self.assertEqual(core.actions, ["dropped 2 earlier exchanges to stay inside the context"])
+        core = run(ScriptedCore([full, said("Fine.")], used=700))
+        self.assertEqual((core.reply, core.routes), ("Fine.", ["programming", "writing"]))
+        core = run(ScriptedCore([full], used=700), pinned="programming")
+        self.assertEqual(core.ended["reason"], full["error"])
+
+    def test_only_a_prompt_that_was_read_says_how_full_the_context_is(self):
+        # What one expert was asked says nothing of the next one's context, and
+        # the length of one that was turned down is a guess. Taken for how full
+        # it was, the whole chat before the prompt went for nothing.
+        for first, extra in ((calling("hand_off", next_step="write the README"), {}),
+                             (said("", error="cannot connect"), {}),
+                             (said("", no_native=True), {})):
+            core = run(ScriptedCore([dict(first, prompt_tokens=900), said("Fine.", prompt_tokens=300)],
+                                    seat={"native": True, "text_tools": "\n\nTOOLS"}, used=500, older=4, **extra))
+            self.assertEqual(core.reply, "Fine.", first)
+            self.assertEqual(core.older, 4, first)
+
+    def test_a_note_for_the_next_round_waits_for_one_that_reads_it(self):
+        for turned_down in (said("", too_long=1100), said("", no_native=True)):
+            core = run(ScriptedCore([said("again again", looped=True), turned_down, said("Plainly."), said("DONE")],
+                                    seat={"native": True, "text_tools": "\n\nTOOLS"}, used=700, older=6))
+            self.assertTrue(core.systems[2].endswith(chat.REPEATED_ITSELF))
+            self.assertEqual(core.reply, "Plainly.")
+
+    def test_work_under_way_takes_the_room_of_what_was_said_before_it(self):
+        # Past six hundred of the thousand it is crowded. The chat's older
+        # exchanges go together, and what the prompt has done so far stays.
+        rounds = [said("READ: f%d.txt" % i, prompt_tokens=tokens) for i, tokens in enumerate((560, 700, 350))]
+        core = run(ScriptedCore([*rounds, said("Read them.", prompt_tokens=400)], used=500, older=4))
+        self.assertEqual(core.reply, "Read them.")
+        self.assertEqual([one for one in core.actions if "dropped" in one],
+                         ["dropped 2 earlier exchanges to stay inside the context"])
+        self.assertEqual([len(sent) for sent in core.sent], [0, 2, 4, 6])
+        self.assertEqual(core.notes, ["", "", "", ""])
 
 
 class Tools(unittest.TestCase):
@@ -615,6 +1423,24 @@ class Tools(unittest.TestCase):
             {"role": "user", "content": "ran read notes.txt"},
         ])
         self.assertIn(("thinking", "read notes.txt"), core.moods)
+
+    def test_what_it_supposes_it_will_see_is_not_kept_beside_what_it_saw(self):
+        core = run(ScriptedCore([said("Let me look.\nREAD: notes.txt\n1 | Bye.\n2 | See you.\n\nIt says bye."),
+                                 said("It says hello.")]))
+        self.assertEqual(core.reply, "Let me look.\n\nIt says hello.")
+        self.assertEqual(core.sent[1], [
+            {"role": "assistant", "content": "Let me look.\nREAD: notes.txt"},
+            {"role": "user", "content": "ran read notes.txt"},
+        ])
+        # A second call stays, to be told of. What a write or a command has
+        # under its line is its own.
+        cut = chat.up_to_the_call
+        self.assertEqual(cut("FIND: Total\napp.js:3: Total\nREAD: app.js\n1 | let a",
+                             {"kind": "find", "argument": "Total", "unrun": "READ: app.js"}),
+                         "FIND: Total\nREAD: app.js")
+        for reply, kind in (("WRITE: a.txt\n```\nhi\n```", "write"), ("RUN: cat <<X\nhi\nX", "run"),
+                            ("I will read it.", "read")):
+            self.assertEqual(cut(reply, {"kind": kind}), reply)
 
     def test_the_same_call_with_nothing_changed_is_not_run_again_and_twice_ends_the_tools(self):
         core = run(ScriptedCore([said("READ: a.txt"), said("READ: a.txt"), said("Done."), said("Never.")]))
@@ -635,6 +1461,14 @@ class Tools(unittest.TestCase):
         self.assertEqual(twice.sent[3][-1], {"role": "user", "content": chat.ALREADY_DONE})
         self.assertEqual(twice.systems[3], "You are helpful." + chat.MARKDOWN)
         self.assertEqual(twice.reply, "From what I have.")
+
+        # The change it made last is told that it is in the file.
+        edit = "EDIT: a.txt\n<<<<<<< SEARCH\nx\n=======\ny\n>>>>>>> REPLACE"
+        edited = run(saying_what_changed(ScriptedCore([said("READ: a.txt"), said(edit), said(edit), said("Fixed."),
+                                                       said("DONE")], auto_edits=True)), prompt="Fix a.txt.")
+        self.assertEqual(edited.ran.count(("edit", "a.txt")), 1)
+        self.assertEqual(edited.sent[3][-1]["content"], chat.steps.WENT_IN.format("a.txt"))
+        self.assertEqual(edited.reply, "Fixed.")
 
         # A file changed since is a different file to read.
         changed = ScriptedCore([said("READ: a.txt"), said("WRITE: a.txt\n```\nx\n```"),
@@ -818,6 +1652,7 @@ class Loop(unittest.TestCase):
             chat.TAKES_OVER.format("Programming", "document what the files do")))
         self.assertNotIn("HANDOFF", core.reply)
         self.assertEqual(core.reply, "Documented.")
+        self.assertNotIn("You said the next step", core.sent[-1][-1]["content"])
 
     def test_the_checkpoint_keeps_the_expert_the_delegator_keeps(self):
         decisions = [chat.routing.Decision("programming", 0.9, chat.routing.MODEL)] * 2
@@ -835,6 +1670,8 @@ class Loop(unittest.TestCase):
         self.assertEqual(core.routes, ["programming"])
         self.assertEqual(core.loads, 1)
         self.assertEqual(core.reply, "Read them all.")
+        # And is told what it had said the next step was.
+        self.assertTrue(core.sent[-1][-1]["content"].endswith(chat.NEXT_UP.format("keep reading")))
 
     def routed(self, decisions, rounds, **extra):
         """A turn with the delegator's decisions scripted, and writes that
@@ -890,6 +1727,7 @@ class Loop(unittest.TestCase):
                            [said("WRITE: a.py\n```\nx\n```"), said("HANDOFF: DONE."), said("Made it.")])
         self.assertEqual(core.routes, ["programming"])
         self.assertEqual(core.reply, "Made it.")
+        self.assertNotIn("You said the next step", core.sent[-1][-1]["content"])
 
     def test_a_step_that_says_there_is_none_is_read_as_that(self):
         for step in ("DONE", "Done.", "All done", "Task completed: a and b", "Nothing left", "No further steps",
@@ -930,7 +1768,8 @@ class Loop(unittest.TestCase):
                                                  said("READ: a.txt"), said("It is right."),
                                                  said("(out of script)")], auto_edits=True))
         run(core, prompt="Write a.txt.")
-        self.assertEqual(len([p for p in core.round_params if p.get("quiet")]), 1)
+        asked = [m for m in core.quiet[-1] if m["content"].startswith("Before you finish")]
+        self.assertEqual(len(asked), 1)
         self.assertEqual(len(core.rounds), 1)
         self.assertIn("It is right.", core.reply)
 
@@ -965,6 +1804,28 @@ class Loop(unittest.TestCase):
         self.assertFalse(chat.steps.needs_a_page(call, {"ok": False, "output": "SyntaxError: bad"}))
         self.assertFalse(chat.steps.needs_a_page({"kind": "run", "argument": "pytest"}, broke))
         self.assertFalse(chat.steps.needs_a_page(call, dict(broke, ok=True)))
+
+    def test_a_takeover_whose_provider_cannot_be_asked_goes_back_and_is_not_tried_again(self):
+        Decision, MODEL = chat.routing.Decision, chat.routing.MODEL
+        core = self.routed([Decision("programming", 0.9, MODEL), Decision("writing", 0.9, MODEL)],
+                           [said("WRITE: a.py\n```\nx\n```"), said("HANDOFF: write the docs"),
+                            said("", error="the key was refused"),
+                            said("WRITE: README.md\n```\nIt is x.\n```"), said("Both are done.")])
+        self.assertEqual(core.routes, ["programming", "writing", "programming"])
+        self.assertIn("Writing could not answer, so Programming takes this", core.actions)
+        self.assertEqual(core.ran, [("write", "a.py"), ("write", "README.md")])
+        self.assertEqual(core.ended["state"], "finished")
+        self.assertEqual(core.reply, "Both are done.")
+        # One checkpoint: with nobody else left to go to, the second new file asks nothing.
+        self.assertEqual(len(core.quiet), 1)
+
+    def test_a_handoff_that_falls_through_is_told_to_carry_on_not_to_take_over_from_itself(self):
+        Decision, MODEL = chat.routing.Decision, chat.routing.MODEL
+        core = self.routed([Decision("programming", 0.9, MODEL), Decision("writing", 0.9, MODEL)],
+                           [said("HANDOFF: write the docs"), said("", error="no network"), said("Here they are.")])
+        self.assertEqual(core.sent[1][-1]["content"], chat.TAKES_OVER.format("Programming", "write the docs").strip())
+        self.assertEqual(core.sent[2][-1]["content"], chat.CARRY_ON.format("write the docs").strip())
+        self.assertEqual(core.reply, "Here they are.")
 
     def test_a_checkpoint_the_delegator_is_unsure_of_keeps_the_expert(self):
         Decision, MODEL = chat.routing.Decision, chat.routing.MODEL
@@ -1002,6 +1863,37 @@ class Loop(unittest.TestCase):
         self.assertFalse(core.offered[16])
         self.assertEqual(core.reply, "It will not build, because of the missing header.")
 
+    def test_undoing_and_redoing_one_edit_is_told_so_and_then_ended(self):
+        # What a small expert did sixty times over: one version of a file, the
+        # other, and the first again. Each is a change, and none is progress.
+        with tempfile.TemporaryDirectory() as root:
+            flips = [said("WRITE: a.py\n```\n%s\n```" % ("x" if i % 2 == 0 else "y")) for i in range(12)]
+            core = run(InAFolder(root, flips[:6] + [said("It prints x or y.")]), root=root)
+            # x and y are new. x again, and y again: twice running, so it is told;
+            # and twice more ends it, long before its actions run out.
+            self.assertTrue(core.sent[4][-1]["content"].endswith(chat.BACK_AND_FORTH.format("a.py")))
+            self.assertTrue(core.sent[6][-1]["content"].endswith(chat.ALREADY_DONE))
+            self.assertEqual(len(core.ran), 6)
+            self.assertFalse(core.offered[6])
+            self.assertEqual(core.reply, "It prints x or y.")
+
+    def test_an_approach_taken_back_out_before_another_is_not_going_round(self):
+        with tempfile.TemporaryDirectory() as root:
+            def put(text):
+                with open(os.path.join(root, "a.py"), "w") as file:
+                    file.write(text)
+            states = chat.steps.States(root)
+            found = []
+            for text in ("base", "one", "base", "two", "base", "three"):
+                put(text)
+                found.append(states.changed(["a.py"]))
+            self.assertEqual(found, [0, 0, 1, 0, 1, 0])
+            # Nothing changed says nothing about it, and a file that is not
+            # there to be read is not one that has been seen.
+            self.assertEqual(states.changed([]), 0)
+            self.assertEqual(states.changed(["gone.py"]), 0)
+            self.assertEqual(states.changed(["gone.py"]), 0)
+
     def test_a_reply_that_nearly_called_a_tool_is_told_what_was_wrong(self):
         core = run(ScriptedCore([said("WRITE index.html"), said("WRITE: index.html\n```\nx\n```"),
                                  said("Made it.")], auto_edits=True))
@@ -1036,6 +1928,19 @@ class Loop(unittest.TestCase):
                          chat.FAILED_LAST.format("/index.html is outside the project"))
         self.assertEqual(core.ran, [("write", "/index.html"), ("write", "index.html")])
         self.assertEqual(core.reply, "Made index.html.")
+        # A question about a file that is not there is no reason to make one,
+        # which "fix it" read as. Work that needs the file is.
+        for prompt, told in (("When is the meeting? See notes.txt.", chat.LOOKED_LAST),
+                             ("Make a page from notes.txt.", chat.FAILED_LAST)):
+            gone = ScriptedCore([said("READ: notes.txt"), said("It is not there."), said("There is no notes.txt.")])
+            looked = gone.call
+
+            def not_there(method, params=None, looked=looked):
+                out = looked(method, params)
+                return dict(out, ok=False, summary="notes.txt does not exist") if method == "turn.tool" else out
+            gone.call = not_there
+            run(gone, prompt=prompt)
+            self.assertEqual(gone.sent[2][-1]["content"], told.format("notes.txt does not exist"))
         # Only once: an answer after the nudge is the answer.
         once = ScriptedCore([said("RUN: make test"), said("Two tests fail."), said("They fail on the date.")])
         original_once = once.call
@@ -1048,6 +1953,19 @@ class Loop(unittest.TestCase):
         once.call = failing
         run(once)
         self.assertEqual(once.reply, "They fail on the date.")
+
+        # One that will say no more than that it is done has its answer back.
+        for word in ("DONE", "DONE:", ""):
+            stuck = Coming([said("RUN: make test"), said("Two tests fail."), *[said(word, output_tokens=3)] * 4],
+                           {"run": {"ok": False, "summary": "make test: 2 failed"}})
+            run(stuck)
+            self.assertEqual(stuck.reply, "Two tests fail.", word)
+            self.assertTrue(stuck.ended["remember"])
+        # And one that says it before any answer is asked about the failure.
+        first = run(Coming([said("RUN: make test"), said("DONE"), said("Two tests fail.")],
+                           {"run": {"ok": False, "summary": "make test: 2 failed"}}))
+        self.assertEqual(first.sent[2][-1]["content"], chat.FAILED_LAST.format("make test: 2 failed"))
+        self.assertEqual(first.reply, "Two tests fail.")
 
     def test_a_write_the_length_limit_cut_off_is_not_written_and_is_asked_for_again(self):
         core = run(ScriptedCore([said("WRITE: README.md\n```\n# Haiku\nThe haiku is", hit_limit=True),
@@ -1113,12 +2031,36 @@ class Searching(unittest.TestCase):
 
 class Ending(unittest.TestCase):
     def test_a_provider_that_failed_fails_the_turn_with_its_reason(self):
-        core = run(ScriptedCore([said("", error="Scripted is having trouble (HTTP 500)")]))
+        core = run(ScriptedCore([said("", error="Scripted is having trouble (HTTP 500)")]), pinned="programming")
         self.assertEqual(core.ended["state"], "failed")
         self.assertEqual(core.ended["reason"], "Scripted is having trouble (HTTP 500)")
         self.assertEqual((core.ended["mood"], core.ended["status"]),
                          ("error", "Scripted is having trouble (HTTP 500)"))
         self.assertFalse(core.ended["remember"])
+
+    def test_an_expert_whose_provider_cannot_be_asked_is_passed_over_for_the_next_best(self):
+        core = run(ScriptedCore([said("", error="the key was refused"), said("Answered by the other one.")]),
+                   prompt="write some python")
+        self.assertEqual(core.routes, ["programming", "writing"])
+        self.assertEqual(core.actions, ["Programming could not answer, so Writing takes this"])
+        self.assertEqual(core.ended["state"], "finished")
+        self.assertEqual(core.reply, "Answered by the other one.")
+        # Nobody left who can: the reason of the one that was asked for.
+        both = run(ScriptedCore([said("", error="the key was refused"), said("", error="no network")]),
+                   prompt="write some python")
+        self.assertEqual(both.routes, ["programming", "writing"])
+        self.assertEqual(both.ended["state"], "failed")
+        alone = run(ScriptedCore([said("", error="the key was refused")]), prompt="write some python",
+                    seats={"programming": {"model": True}, "writing": {"model": False}})
+        self.assertEqual((alone.ended["state"], alone.ended["reason"]), ("failed", "the key was refused"))
+        # The next one's load, stopped by the person: canceled, not failed.
+        stopped = ScriptedCore([said("", error="the key was refused")])
+        stopped.refuse = {"writing": "stopped"}
+        run(stopped, prompt="write some python")
+        self.assertEqual(stopped.ended["state"], "canceled")
+        # A refusal is an answer, and nobody else is asked for a different one.
+        refused = run(ScriptedCore([said("Sure", error="declined", discard=True), said("never")]))
+        self.assertEqual(refused.ended["reason"], "declined")
 
     def test_an_answer_cut_short_keeps_what_came_and_a_refusal_takes_it_back(self):
         cut = run(ScriptedCore([said("Half an ans", error="overloaded", notes=["another model answered"])]))

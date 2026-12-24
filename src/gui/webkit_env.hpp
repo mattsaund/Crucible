@@ -7,9 +7,11 @@
 #if !defined(_WIN32) && !defined(__APPLE__)
 
 #include <glib.h>
+#include <gtk/gtk.h>
 #include <unistd.h>
 #include <webkit2/webkit2.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -111,6 +113,102 @@ inline void choose_webkit_renderer(char** argv) {
         g_log_set_handler("Gdk", G_LOG_LEVEL_MESSAGE, webkit_detail::on_gdk_message, nullptr);
         break;
     }
+}
+
+namespace webkit_detail {
+
+/// What is painted where there is no page yet, and until when.
+struct Behind {
+    GtkWidget* window = nullptr;
+    GtkWidget* page   = nullptr;
+    GdkRGBA    color{};
+    /// By the monotonic clock. Until the page has loaded, to begin with.
+    gint64     until  = G_MAXINT64;
+    int        width  = 0;
+    int        height = 0;
+};
+
+/// How long a page has to draw itself, or to draw itself at a new size.
+inline constexpr gint64 kDrawsWithin = G_USEC_PER_SEC;
+
+inline gboolean paint_behind(GtkWidget*, cairo_t* cr, gpointer data) {
+    const auto* const behind = static_cast<const Behind*>(data);
+    if (g_get_monotonic_time() < behind->until) {
+        gdk_cairo_set_source_rgba(cr, &behind->color);
+        cairo_paint(cr);
+    }
+    return FALSE;   // and then the page, over it
+}
+
+/// After the window has laid itself out, since it says it is see-through each
+/// time it does: it goes by its own background, which it no longer has.
+inline void on_window_sized(GtkWidget*, GdkRectangle*, gpointer data) {
+    auto* const behind = static_cast<Behind*>(data);
+    GdkWindow* const surface = gtk_widget_get_window(behind->window);
+    GtkAllocation    page{};
+    gtk_widget_get_allocation(behind->page, &page);
+    if (surface != nullptr) {
+        const cairo_rectangle_int_t covered{page.x, page.y, page.width, page.height};
+        cairo_region_t* const       region = cairo_region_create_rectangle(&covered);
+        gdk_window_set_opaque_region(surface, region);
+        cairo_region_destroy(region);
+    }
+    if (page.width != behind->width || page.height != behind->height) {
+        behind->width  = page.width;
+        behind->height = page.height;
+        behind->until  = std::max(behind->until, g_get_monotonic_time() + kDrawsWithin);
+    }
+}
+
+inline void on_page_load(WebKitWebView*, WebKitLoadEvent event, gpointer data) {
+    if (event == WEBKIT_LOAD_FINISHED) {
+        static_cast<Behind*>(data)->until = g_get_monotonic_time() + kDrawsWithin;
+    }
+}
+
+}  // namespace webkit_detail
+
+/// The page covers the whole window, so nothing is painted behind it.
+///
+/// GTK fills a window with its theme's color before what is in it draws, on
+/// the processor, for every frame: at 4K and 150% that is 15 million pixels
+/// under a page that hides all of them. It took five of the six milliseconds
+/// a frame has on a 160 Hz display, on the thread that also answers the page.
+///
+/// `color` is painted instead, and only while there is no page to hide it: as
+/// the window opens, and in what a window made larger has added until the
+/// page has drawn itself at the new size. A CSS color; the theme's own when
+/// it is null.
+inline void page_is_the_window(void* window, void* page, const char* color) {
+    if (window == nullptr || page == nullptr) {
+        return;
+    }
+    auto* const behind = new webkit_detail::Behind;
+    behind->window     = GTK_WIDGET(window);
+    behind->page       = GTK_WIDGET(page);
+    GtkStyleContext* const style = gtk_widget_get_style_context(behind->window);
+    if (color == nullptr || gdk_rgba_parse(&behind->color, color) == FALSE) {
+        if (gtk_style_context_lookup_color(style, "theme_bg_color", &behind->color) == FALSE) {
+            behind->color = GdkRGBA{1.0, 1.0, 1.0, 1.0};
+        }
+    }
+    // The background alone. A window that draws its own title bar and shadow,
+    // as one on GNOME does, goes on drawing them.
+    GtkCssProvider* const none = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(none, "window { background: none; }", -1, nullptr);
+    gtk_style_context_add_provider(style, GTK_STYLE_PROVIDER(none), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(none);
+
+    g_signal_connect(behind->page, "draw", G_CALLBACK(webkit_detail::paint_behind), behind);
+    g_signal_connect(behind->page, "load-changed", G_CALLBACK(webkit_detail::on_page_load), behind);
+    g_signal_connect_after(behind->window, "size-allocate", G_CALLBACK(webkit_detail::on_window_sized), behind);
+    // Kept for as long as the page is, which goes before its window or with it.
+    g_object_set_data_full(G_OBJECT(behind->page), "crucible-behind", behind,
+                           [](gpointer data) {
+                               auto* const gone = static_cast<webkit_detail::Behind*>(data);
+                               g_signal_handlers_disconnect_by_data(gone->window, gone);
+                               delete gone;
+                           });
 }
 
 }  // namespace crucible::gui

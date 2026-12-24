@@ -52,6 +52,7 @@
 #include <vector>
 
 #include "crucible/tools/app_self_test.hpp"
+#include "crucible/tools/page_calls.hpp"
 #include "crucible/tools/page_storage.hpp"
 #include "webkit_env.hpp"
 
@@ -830,12 +831,20 @@ int main(int argc, char** argv) {
     std::optional<Handing> handing(std::in_place);
 #endif
     webview::webview view(/*debug=*/false, nullptr);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    if (const auto window = view.window(), page = view.widget(); window.ok() && page.ok()) {
+        crucible::gui::page_is_the_window(window.value(), page.value(), nullptr);
+    }
+#endif
 #if defined(WEBVIEW_COCOA)
     handing.reset();
 #endif
     view.set_title(name);
     view.set_size(width, height, WEBVIEW_HINT_NONE);
 
+    // An answer the page has is let go of. A page that saves as often as a
+    // game does kept one for every save. See page_calls.hpp.
+    view.init(std::string(crucible::tools::kPageCalls));
     view.bind("__crucibleLoad", [data](const std::string&) -> std::string {
         const json saved = json::parse(read_all(data), nullptr, false);
         return saved.is_discarded() ? std::string("null")

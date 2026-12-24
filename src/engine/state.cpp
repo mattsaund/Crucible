@@ -306,6 +306,11 @@ std::size_t AppState::begin_turn(std::string prompt, std::vector<TurnAttachment>
     return push_turn(std::move(turn));
 }
 
+bool AppState::acted(std::size_t turn) const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return turn < turns_.size() && !turns_[turn]->actions.empty();
+}
+
 void AppState::restore_turn(Turn turn) {
     const std::lock_guard<std::mutex> lock(mutex_);
     turn.streaming = false;
@@ -424,7 +429,7 @@ void AppState::set_project_usage(TokenUsage usage) {
     project_usage_ = usage;
 }
 
-void AppState::fail_turn(std::size_t turn, std::string_view reason) {
+void AppState::fail_turn(std::size_t turn, std::string_view reason, long load_ms) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (turn >= turns_.size()) {
         return;
@@ -432,6 +437,7 @@ void AppState::fail_turn(std::size_t turn, std::string_view reason) {
     Turn& entry = writable(turn);
     entry.streaming = false;
     entry.failed    = true;
+    entry.load_ms   = load_ms;
     live_rate_      = 0.0;
     if (entry.reply.empty()) {
         entry.reply = reason;
@@ -465,14 +471,15 @@ void AppState::set_context_used(int used, int size) {
     context_size_ = size;
 }
 
-void AppState::cancel_turn(std::size_t turn) {
+void AppState::cancel_turn(std::size_t turn, long load_ms) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (turn >= turns_.size()) {
         return;
     }
     Turn& entry = writable(turn);
     entry.streaming = false;
-    entry.canceled = true;
+    entry.canceled  = true;
+    entry.load_ms   = load_ms;
     live_rate_      = 0.0;
 }
 

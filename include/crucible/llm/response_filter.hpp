@@ -63,6 +63,12 @@ public:
     /// model is still working, which is worth saying on screen.
     bool answering() const { return sink_ == Sink::Answer; }
 
+    /// Whether `marker`, what a model opens its thinking with, is one this
+    /// tells apart. Seed's <seed:think> and Mistral's [THINK] are not: those
+    /// models are read by their own templates' readers instead. See
+    /// LoadedModel::by_its_template.
+    static bool knows(std::string_view marker);
+
 private:
     /// Where text is currently going.
     enum class Sink {
@@ -108,5 +114,13 @@ private:
 /// "container.exec", "LIST" -- and `body` is what it carried, usually JSON.
 /// Exposed for the tests; see the comment at the top of this file.
 std::string harmony_call_line(std::string_view recipient, std::string_view body);
+
+namespace detail {
+
+/// Whether `text` starts as one of the protocol's own lines does, "READ:" and
+/// the rest of them.
+bool starts_with_verb(std::string_view text);
+
+}  // namespace detail
 
 }  // namespace crucible

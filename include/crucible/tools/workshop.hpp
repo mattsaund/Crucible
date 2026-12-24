@@ -233,6 +233,29 @@ struct WorkshopSettings {
 /// shell command is not a request to run it.
 std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_view reasoning);
 
+/// Where a reply being written starts to make up what it has just asked for,
+/// or npos: a READ, a LIST or a FIND, and then its answer, in a fence or with
+/// READ's own numbers. A small model that starts on one can go on with it,
+/// file after file, until its context is full, and is shown it again beside
+/// the real one. The call is all of it that is wanted. `from` is where the
+/// piece that has just been added begins: only its lines are looked at, each
+/// with what is above it.
+std::size_t makes_up_what_it_asked_for(std::string_view answer, std::size_t from = 0);
+
+/// What a RENDER asks for: a page, the file it is drawn into and how large.
+struct Drawing {
+    std::string page;
+    std::string file;
+    int         width  = 1280;
+    int         height = 800;
+};
+
+/// A RENDER's words, "index.html to page.png at 1280x800", and what small
+/// models write for them: an arrow for "to", a size in parentheses or after a
+/// comma, a command's options, or a page and nothing else, which is then
+/// drawn into a picture beside it. No page when only the file is named.
+Drawing read_render(std::string_view words);
+
 /// The verb a reply was reaching for but wrote wrongly, or None.
 ///
 /// A line that opens with WRITE, RUN, ASK or DONE and no colon is a tool call
@@ -313,6 +336,13 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
 /// apply -- the EDIT then fails with that same reason.
 std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopSettings& settings,
                                            std::string& error);
+
+/// A WRITE as what it means, whichever way a small model put it. With
+/// SEARCH/REPLACE blocks for its contents it is an EDIT of the file, or the new
+/// lines themselves when there is no such file yet: one in seven of theirs is
+/// like that, and each went into the file with its markers. And the line numbers
+/// READ shows are no part of the file. Any other call comes back as it is.
+ToolCall as_meant(const ToolCall& call, const WorkshopSettings& settings);
 
 /// Whether `path` -- relative, with forward slashes -- matches `glob`. `*`
 /// is any run within a name, `**` any run of names, `?` one character,

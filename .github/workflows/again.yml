@@ -1,0 +1,36 @@
+# A job GitHub had no machine for is asked for again.
+#
+# A job gets a quarter of an hour to find a machine. When GitHub has none to
+# give, a Mac nearly every time, the job is canceled with nothing of it run,
+# and the whole run counts as failed. A release waits for a run that passed, so
+# somebody had to see that and press Re-run, as often as it took. On one day in
+# December 2026 that was eleven of the sixteen runs that failed on next.
+#
+# So this does it, up to a dozen times, which is about three hours. Only for a
+# run that nothing else was wrong with: .github/scripts/again.sh decides, and
+# says why.
+#
+# GitHub runs this from main, for the runs of every branch.
+name: again
+
+on:
+  workflow_run:
+    workflows: [build, installers, runtimes, llama.cpp runtime]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  again:
+    name: Ask again for a machine
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 12
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/again.sh "${{ github.event.workflow_run.id }}" "${{ github.event.workflow_run.run_attempt }}"

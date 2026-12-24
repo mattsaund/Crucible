@@ -56,6 +56,9 @@ CRUCIBLE_ENTRY(int argc, char** argv) {
         return crucible::lab::condense_main(std::vector<std::string>(argv + 1, argv + argc));
     }
 
+    // Before anything starts a thread, as the C library asks.
+    crucible::util::keep_memory_small();
+
     // The programs Crucible fetched for its experts, ahead of the machine's
     // own on this process's PATH, so every command an expert runs finds them.
     // See kit/kit.hpp.

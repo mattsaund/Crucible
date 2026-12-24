@@ -24,6 +24,7 @@
 #include "crucible/engine/engine.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <map>
 #include <stdexcept>
@@ -36,6 +37,7 @@
 #include "crucible/tools/native_tools.hpp"
 #include "crucible/tools/web_search.hpp"
 #include "crucible/tools/workshop.hpp"
+#include "crucible/util/format.hpp"
 #include "crucible/util/text.hpp"
 
 namespace crucible {
@@ -256,14 +258,24 @@ tools::ToolCall Engine::call_from(const json& params) {
 json Engine::parse_reply(const json& params) {
     const std::string answer    = params.value("answer", "");
     const std::string reasoning = params.value("reasoning", "");
-    std::optional<tools::ToolCall> call = tools::parse_tool_call(answer, reasoning);
     // A call the model spelled out in its own format, and what it said first.
-    std::optional<std::string> prose;
-    if (!call) {
-        if (std::optional<tools::CallInText> written = tools::call_in_text(answer)) {
+    // Looked for before the lines, since its tags may have one of those in
+    // them: read as a line, "READ: index.html</arg_value>" names no file. A
+    // line before it is the first call, though, unless it is a NOTE, which
+    // gives way to an action after it. In the thinking only where nothing was
+    // said, as the lines are, and what is round it there is nothing it said.
+    const bool silent = answer.find_first_not_of(" \t\r\n") == std::string::npos;
+    std::optional<tools::ToolCall> call;
+    std::optional<std::string>     prose;
+    if (std::optional<tools::CallInText> written = tools::call_in_text(silent ? reasoning : answer)) {
+        const std::optional<tools::ToolCall> before = tools::parse_tool_call(written->prose, {});
+        if (!before || before->kind == tools::ToolKind::Note) {
             call  = std::move(written->call);
-            prose = std::move(written->prose);
+            prose = silent ? std::string() : std::move(written->prose);
         }
+    }
+    if (!call) {
+        call = tools::parse_tool_call(answer, reasoning);
     }
     // And what it asked to look up, if anything. A search is asked for in a
     // way of its own -- a SEARCH line, or a tool-trained model's own call on
@@ -282,13 +294,11 @@ json Engine::parse_reply(const json& params) {
         }
         // A call in the model's own format that could not be read. The bare
         // tag must never be left standing as what the expert answered.
-        bool in_its_format = false;
-        for (const std::string_view mark : {std::string_view("<tool_call>"), std::string_view("<|tool_call_start|>"),
-                                            std::string_view("<function="), std::string_view("to=functions.")}) {
-            in_its_format = in_its_format || answer.find(mark) != std::string::npos;
-        }
-        if (attempted == tools::ToolKind::None && in_its_format) {
-            return json{{"call", nullptr}, {"attempted", "call"}, {"inline", false}, {"search", search}};
+        if (attempted == tools::ToolKind::None) {
+            if (const std::size_t at = tools::start_of_a_call(answer); at != std::string::npos) {
+                return json{{"call", nullptr}, {"attempted", "call"}, {"inline", false}, {"search", search},
+                            {"prose", format::trim(answer.substr(0, at))}};
+            }
         }
         return json{{"call", nullptr},
                     {"attempted", std::string(tools::tool_kind_name(attempted))},
@@ -363,15 +373,16 @@ struct Engine::ChatTurn {
     std::string             name;      ///< the expert's name, for the status line
     ModelParams             params;
     HeldModel               held;      ///< the model, held until the turn is over
-    long                    load_ms = 0;
+    long                    load_ms = 0;   ///< what it has waited for models to load, every one of them
     tools::WorkshopSettings workshop;
 
     /// The seated model is offered the tools as functions, through its own
-    /// chat template, and calls them the way it was trained to. See
-    /// tools/native_tools.hpp. One with no tools in its template, and a
-    /// provider's, reads the `VERB:` lines instead.
+    /// chat template, and calls them the way it was trained to, on whichever
+    /// runtime it is. See tools/native_tools.hpp. One with no tools in its
+    /// template, and a provider's, reads the `VERB:` lines instead.
     bool                   native = false;
     nlohmann::ordered_json native_tools;
+    int                    native_tokens = 0;   ///< what they take of the context, which is in no message
 
     /// What the seated model takes of an effort and a thinking switch, and
     /// what the box asked of this seat (its own setting, or the box's).
@@ -473,9 +484,9 @@ void Engine::handle(const Request& request) {
     }
     asked["context"]       = "chat";
     asked["turn"]          = turn;
+    asked["worked"]        = turn > 0 && state_.acted(turn - 1);
     asked["attachments"]   = names;
     asked["system_prompt"] = chat->config.system_prompt;
-    asked["effort"]        = chat->config.reasoning_effort;
     asked["web_search"]    = chat->config.tools.web_search;
     asked["search_rounds"] = chat->config.tools.search_rounds;
     asked["actions"]       = chat->config.tools.actions;
@@ -505,7 +516,7 @@ void Engine::handle(const Request& request) {
         const std::string why = error.empty() ? std::string("the turn ended without an answer")
                               : chat->routed  ? error
                                               : "routing failed: " + error;
-        state_.fail_turn(turn, why);
+        state_.fail_turn(turn, why, chat->load_ms);
         state_.set_linked(std::nullopt);
         state_.set_mood(Mood::Error, why);
         chat->ended = true;
@@ -587,15 +598,19 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         // three cards, kept GPT OSS from loading for half an hour.
         chat->held = HeldModel{};
         std::string error;
+        long        took = 0;
         // Held for the whole turn: the lease is what keeps anybody else from
         // freeing this model while the turn is answering with it.
-        chat->held = hold_model(chat->expert, chat->params, chat->name, cancel, chat->load_ms, error);
+        chat->held = hold_model(chat->expert, chat->params, chat->name, cancel, took, error);
+        // A load that failed is waited for as well, and may be followed by
+        // the next expert's. One that was stopped was cut short, not slow.
+        chat->load_ms += error == "stopped" ? 0 : took;
         if (chat->held.model == nullptr) {
             return json{{"ok", false}, {"error", error}};
         }
         // A model loaded for it: reading the prompt starts now, and its time
         // with it, not when the load did.
-        if (chat->load_ms > 0) {
+        if (took > 0) {
             Activity reading;
             reading.kind  = "read";
             reading.label = chat->params.remote() ? "Waiting" : "Reading the prompt";
@@ -607,28 +622,28 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                 wake_();
             }
         }
-        const ChatModel& model       = *chat->held.model;
+        ChatModel& model             = *chat->held.model;
         chat->workshop.sees_pictures = model.sees_images();
-        auto* const local            = dynamic_cast<LoadedModel*>(chat->held.model);
-        chat->native                 = chat->workshop.enabled && local != nullptr && local->speaks_tools();
+        chat->native                 = chat->workshop.enabled && model.speaks_tools() && !model.wants_lines()
+                                       && (params.value("work", true) || !model.tools_for_work_only());
         chat->native_tools           = chat->native
                                            ? tools::native_tools(chat->workshop, chat->config.tools.web_search)
                                            : nlohmann::ordered_json();
+        chat->native_tokens          = 0;
+        if (chat->native) {
+            const std::vector<ChatMessage> offered{ChatMessage{"system", chat->native_tools.dump()}};
+            chat->native_tokens = model.prompt_tokens(offered);
+        }
         chat->reasoning              = model.reasoning();
         chat->asked_for              = reasoning::asked_of(chat->config, chat->params);
         const std::string lines      = tools::workshop_instructions(chat->workshop);
-        // The effort a model here reads from its system message, when it is
-        // told the lines rather than offered the tools (see system_prompt in
-        // chat.py): the level it takes nearest the one asked.
-        const std::string effort =
-            chat->params.remote() ? std::string() : reasoning::nearest(chat->reasoning.levels, chat->asked_for.effort);
         return json{{"ok", true}, {"remote", chat->params.remote()},
                     {"sees_images", model.sees_images()}, {"takes_effort", model.takes_effort()},
-                    {"effort", effort},
                     {"thinking", std::string(reasoning::thinking_word(chat->reasoning.thinking))},
                     {"workshop", chat->workshop.enabled},
                     {"native", chat->native},
                     {"tools", chat->native ? tools::native_instructions(chat->workshop) : lines},
+                    {"native_search", tools::tool_instructions(true)},
                     {"text_tools", lines}};
     }
 
@@ -639,6 +654,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
     // --- the conversation ----------------------------------------------------
     if (method == "turn.open") {
         ChatModel& model = *chat->held.model;
+        const int  size  = model.context_size();
         std::vector<ChatMessage> messages{{"system", params.value("system", std::string())}};
         {
             const std::lock_guard<std::mutex> lock(mutex_);
@@ -649,10 +665,12 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         ChatMessage asked{"user", chat->prompt};
         if (!chat->attachments.empty()) {
             // Read for this model: how much of a long document fits is a
-            // question about its context, less what the conversation takes.
+            // question about its context, less what the conversation takes,
+            // and the tools.
             messages.push_back(asked);
-            attach::Composed composed =
-                read_attachments(chat->attachments, model, messages, params.value("share", 0.75));
+            const double     tools    = size > 0 ? static_cast<double>(chat->native_tokens) / size : 0.0;
+            attach::Composed composed = read_attachments(chat->attachments, model, messages,
+                                                         std::max(0.0, params.value("share", 0.75) - tools));
             messages.pop_back();
             asked.content = composed.text + chat->prompt;
             for (attach::Image& image : composed.images) {
@@ -662,19 +680,27 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         messages.push_back(asked);
         chat->asked   = std::move(asked);
         chat->opening = std::move(messages);
-        return json{{"used", model.prompt_tokens(chat->opening)}, {"size", model.context_size()}};
+        return json{{"used", model.prompt_tokens(chat->opening) + chat->native_tokens},
+                    {"size", size},
+                    {"older", chat->opening.size() - 2}};
     }
     if (method == "turn.fit") {
         // The expert's own tokenizer through its own chat template, which is
         // the only count that means anything. See overflow.hpp.
         ChatModel& model = *chat->held.model;
-        const TokenCounter counter = [&model](const std::vector<ChatMessage>& what) {
-            return model.prompt_tokens(what);
+        const TokenCounter counter = [&](const std::vector<ChatMessage>& what) {
+            return model.prompt_tokens(what) + chat->native_tokens;
         };
+        // Down to so many tokens, or by so many when the runtime has said how
+        // long it all was: what it counts may be put right by that.
+        const int budget = params.contains("free") ? std::max(1, counter(chat->opening) - params.value("free", 0))
+                                                   : params.value("budget", 0);
         const std::size_t dropped = trim_to_budget(overflow_from_id(params.value("policy", std::string())),
-                                                   chat->opening, counter, params.value("budget", 0));
-        state_.set_context_used(model.prompt_tokens(chat->opening), model.context_size());
-        return json{{"dropped", dropped}};
+                                                   chat->opening, counter, budget);
+        const int used = counter(chat->opening);
+        const int size = model.context_size();
+        state_.set_context_used(std::min(used, size), size);
+        return json{{"dropped", dropped}, {"used", used}};
     }
 
     // --- one round -------------------------------------------------------------
@@ -700,21 +726,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         const bool             native = chat->native && params.value("native", false);
         json                   wire   = json::array();
         std::vector<ChatImage> wire_images;
-        const auto             wired = [&wire_images](const ChatMessage& message) {
-            if (message.images.empty()) {
-                return json{{"role", message.role}, {"content", message.content}};
-            }
-            json parts = json::array();
-            for (const ChatImage& image : message.images) {
-                parts.push_back(json{{"type", "media_marker"}});
-                wire_images.push_back(image);
-            }
-            parts.push_back(json{{"type", "text"}, {"text", message.content}});
-            return json{{"role", message.role}, {"content", std::move(parts)}};
-        };
         if (native) {
             for (const ChatMessage& message : messages) {
-                wire.push_back(wired(message));
+                wire.push_back(open_message(message, wire_images));
             }
         }
         for (const json& one : params.value("messages", json::array())) {
@@ -726,7 +740,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                 if (held != chat->pictures.end()) {
                     ChatMessage shown{"user", "That is the picture."};
                     shown.images = held->second;
-                    wire.push_back(wired(shown));
+                    wire.push_back(open_message(shown, wire_images));
                 }
                 continue;
             }
@@ -754,6 +768,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         // again and again. Stopped there rather than run to the end of the
         // context: gpt-oss once wrote 7177 dots.
         bool              looped       = false;
+        // Where the answer started writing out what it had just asked to see,
+        // as if it had been given it. Stopped there, and it is given it.
+        std::size_t       made_up      = std::string::npos;
         bool              first_answer = true;
         bool              first_thought = true;
         std::string       answer;
@@ -845,6 +862,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     }
                 }
                 answer += said;
+                if (made_up == std::string::npos) {
+                    made_up = tools::makes_up_what_it_asked_for(answer, answer.size() - said.size());
+                }
                 if (!quiet) {
                     state_.append_reply(turn, said);
                     // A file written in the lines every model can be told to
@@ -891,7 +911,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         };
 
         ChatSink sink;
-        sink.cancel = [&cancel, &looped, &overthought] { return looped || overthought || cancel(); };
+        sink.cancel = [&cancel, &looped, &overthought, &made_up] {
+            return looped || overthought || made_up != std::string::npos || cancel();
+        };
         // How far through a long prompt the model is, as it reads it: a 32K
         // context on a model split over cards is many seconds before a word.
         sink.on_reading = [this, quiet](float done) {
@@ -948,6 +970,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         ChatResult outcome;
         json       calls     = json::array();
         bool       no_native = false;
+        bool       unread    = false;
         int        too_long  = 0;
         if (native) {
             OpenChat open;
@@ -960,6 +983,8 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                                                                             : std::string();
             open.effort              = effort;
             open.thinking            = thinking;
+            open.passing             = quick;
+            open.reads_lines         = true;
             open.params              = asked_params;
             OpenChatSink open_sink;
             open_sink.cancel   = sink.cancel;
@@ -990,20 +1015,28 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     }
                 }
             };
-            const OpenChatResult result = dynamic_cast<LoadedModel&>(model).open_chat(open, open_sink);
+            const OpenChatResult result = model.open_chat(open, open_sink);
             outcome.stats = result.stats;
             too_long      = result.too_long;
             // A template that will not take this conversation, or these tools,
-            // leaves the lines every model can be told to write.
-            no_native = result.refused || result.untemplated;
-            if (!no_native && too_long == 0) {
-                outcome.error = result.error;
+            // leaves the lines every model can be told to write. So does a
+            // server that cannot read what comes of them.
+            unread    = result.unread;
+            no_native = result.refused || result.untemplated || unread;
+            if (!no_native && too_long == 0 && !result.error.empty()) {
+                outcome.error = runner_failure(chat->expert, result.error);
             }
             for (const ToolCall& call : result.calls) {
                 calls.push_back(json{{"id", call.id}, {"name", call.name}, {"arguments", call.arguments}});
             }
         } else {
-            outcome = model.chat(ChatRequest{messages, asked_params, effort, thinking}, sink);
+            outcome  = model.chat(ChatRequest{messages, asked_params, effort, thinking, quick}, sink);
+            too_long = outcome.too_long;
+            if (too_long > 0 && !chat->params.remote()) {
+                outcome.error.clear();   // a provider's own words are kept, for when nothing can make room
+            } else if (!outcome.error.empty()) {
+                outcome.error = runner_failure(chat->expert, std::move(outcome.error));
+            }
         }
         const GenerationStats& pass = outcome.stats;
 
@@ -1016,15 +1049,28 @@ json Engine::serve_turn(const std::string& method, const json& params) {
             reasoning += last.reasoning;
             answer += last.answer;
         }
+        const bool cut_short = looped || overthought || made_up != std::string::npos;
+        if (made_up != std::string::npos) {
+            const std::size_t beyond = answer.size() - made_up;
+            answer.resize(made_up);
+            const Snapshot said = state_.snapshot();
+            if (!quiet && turn < said.turns.size() && said.turns[turn].reply.size() >= beyond) {
+                const std::string& reply = said.turns[turn].reply;
+                state_.set_reply(turn, reply.substr(0, reply.size() - beyond));
+            }
+        }
 
-        if (outcome.error.empty()) {
+        if (outcome.error.empty() && !no_native && too_long == 0) {   // a prompt it would not take was not read
             GenerationStats& stats = chat->stats;
             stats.prompt_tokens += pass.prompt_tokens;
             stats.prompt_reused += pass.prompt_reused;
             stats.output_tokens += pass.output_tokens;
             stats.prompt_ms     += pass.prompt_ms;
             stats.output_ms     += pass.output_ms;
-            stats.canceled       = pass.canceled && !looped && !overthought;
+            // Not by a round nobody sees. Stopped while its work was checked, a
+            // turn has been answered all the same, and one stopped while its
+            // next step was chosen is stopped again by the round after.
+            stats.canceled       = pass.canceled && !cut_short && !quiet;
             stats.hit_limit      = pass.hit_limit;
         }
         const Snapshot now = state_.snapshot();
@@ -1039,7 +1085,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     {"error", outcome.error},
                     {"discard", outcome.discard_partial},
                     {"notes", outcome.notes},
-                    {"canceled", pass.canceled && !looped && !overthought},
+                    {"canceled", pass.canceled && !cut_short},
                     {"looped", looped},
                     {"overthought", overthought},
                     {"hit_limit", pass.hit_limit},
@@ -1050,13 +1096,14 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     {"output_ms", pass.output_ms},
                     {"calls", std::move(calls)},
                     {"no_native", no_native},
+                    {"unread", unread},
                     {"too_long", too_long},
                     {"reply", turn < now.turns.size() ? now.turns[turn].reply : std::string()}};
     }
 
     // --- the tools ---------------------------------------------------------------
     if (method == "turn.ask_edit") {
-        tools::ToolCall call = call_from(params.value("call", json::object()));
+        tools::ToolCall call = tools::as_meant(call_from(params.value("call", json::object())), chat->workshop);
         // Asked as the file the change would leave: a WRITE's contents, or an
         // EDIT's blocks applied. An EDIT that would not apply is not put to
         // the person -- it fails with its reason when it is run.
@@ -1168,9 +1215,9 @@ json Engine::serve_turn(const std::string& method, const json& params) {
         show();
         const std::string state = params.value("state", std::string("finished"));
         if (state == "failed") {
-            state_.fail_turn(turn, params.value("reason", std::string()));
+            state_.fail_turn(turn, params.value("reason", std::string()), chat->load_ms);
         } else if (state == "canceled") {
-            state_.cancel_turn(turn);
+            state_.cancel_turn(turn, chat->load_ms);
         } else {
             state_.finish_turn(turn, chat->stats, chat->load_ms);
         }

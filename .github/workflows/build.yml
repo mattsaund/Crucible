@@ -145,6 +145,10 @@ jobs:
       - name: Trainer tests
         run: python -m unittest discover -s scripts/trainer/tests -v
 
+      # The server around OpenVINO, with a stand-in for OpenVINO itself.
+      - name: OpenVINO server tests
+        run: python -m unittest discover -s scripts/openvino/tests -v
+
       # The MLX delegator's helper (scripts/mlx). Its tests need MLX and are
       # skipped without it, so on the Mac mlx-lm is installed first, which
       # also says what MLX can do on the runner. The runner is a virtual
@@ -214,10 +218,16 @@ jobs:
       # Then the model host loads the two models on it, asks each for a few
       # words, swaps them, lets them go and loads one again, which has to say
       # the same words, and scores labels with the other as the delegator.
-      # See tools/smoke.cpp. Then the API server, on copies of the 15M model
-      # made with chat templates it has to work around: one that refuses a
-      # conversation, one llama.cpp cannot read, and one that opens every
-      # reply with a thinking block. See tests/test_server.cpp.
+      # See tools/smoke.cpp. Then every case that needs a model (MODEL_TEST in
+      # tests/harness.hpp), but for the few whose model has to know things. Some
+      # run copies of the 15M model made with chat templates the program has
+      # to work around: one that refuses a conversation, one llama.cpp cannot
+      # read, one that opens every reply with a thinking block, one whose end
+      # of turn is not a token the model has. Some run a model made on the
+      # spot that says what it is told to (tests/scripted_model.hpp). The rest
+      # check that the weights loaded are the ones in the file, and that what
+      # was read of a conversation is kept through a stop, a question asked in
+      # passing and a window that slides.
       - name: A model loads, answers and swaps
         shell: bash
         env:
@@ -226,9 +236,7 @@ jobs:
         run: |
           build/bin/crucible-smoke --runtime cpu
           build/bin/crucible-smoke --host tiny-models/stories260K-f32.gguf tiny-models/stories15M-q4_0.gguf
-          CRUCIBLE_TEST_MODEL=tiny-models/stories15M-q4_0.gguf build/bin/crucible_tests \
-            a_chat_template_that_will_not_write_a_conversation_still_answers_it_and_refuses_tools_in_its_words \
-            a_reply_its_template_opens_with_thinking_is_answered_at_once_when_none_is_asked
+          CRUCIBLE_TEST_MODEL=tiny-models/stories15M-q4_0.gguf build/bin/crucible_tests --models
 
       # A made app's reload, in the system's own webview: WebKitGTK's scheme
       # on Linux, WKURLSchemeHandler on macOS and WebView2's
@@ -449,14 +457,9 @@ jobs:
           if ($run.ExitCode -ne 0) { throw "crucible-app --self-test exited with $($run.ExitCode)" }
           exit 0
 
-  # The double-click installers, built on every push and opened or run the
-  # way the platform would: a disk image to drag into Applications, a setup
-  # .exe, and an AppImage that runs where it lands. A release (release.yml)
-  # publishes the ones built here for its commit, rather than building them
-  # for the first time as it goes out, which is when a broken one used to be
-  # found.
-  # The terminal program's own tests, on all three systems, because it is the
-  # one part of Crucible no other job here compiles for each of them first.
+  # The terminal program's own tests, which take a minute. The Mac's are in the
+  # job for its disk image below: GitHub is short of Macs, and one of its own
+  # for this was one more to wait for.
   cli:
     needs: same
     if: needs.same.outputs.run == ''
@@ -464,7 +467,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -472,6 +475,12 @@ jobs:
       - name: Tests
         run: cargo test --locked --manifest-path cli/Cargo.toml
 
+  # The double-click installers, built on every push and opened or run the
+  # way the platform would: a disk image to drag into Applications, a setup
+  # .exe, and an AppImage that runs where it lands. A release (release.yml)
+  # publishes the ones built here for its commit, rather than building them
+  # for the first time as it goes out, which is when a broken one used to be
+  # found.
   dmg:
     needs: same
     if: needs.same.outputs.run == ''
@@ -542,6 +551,9 @@ jobs:
         with:
           name: Crucible-macOS
           path: dist/Crucible-macOS.dmg
+
+      - name: Terminal program's tests
+        run: cargo test --locked --manifest-path cli/Cargo.toml
 
       # The terminal download, from the engine this job just built.
       - name: Terminal download
@@ -633,6 +645,8 @@ jobs:
           cmake --install build --component cli --prefix "$PWD\cli-stage\cruciblecli"
           if ($LASTEXITCODE -ne 0) { throw "the install failed with $LASTEXITCODE" }
           Copy-Item cli\target\release\cruciblecli.exe cli-stage\cruciblecli\bin\
+          # The licenses of the crates it is built from, which go wherever it does.
+          Copy-Item cli\NOTICES.txt cli-stage\cruciblecli\
           $built = ((& .\cli-stage\cruciblecli\bin\crucible-engine.exe --version) | Select-Object -First 1).Split(' ')[-1]
           $said = (& .\cli-stage\cruciblecli\bin\cruciblecli.exe --version).Split(' ')[-1]
           if ($built -ne $said) { throw "the engine is $built and cruciblecli is $said (cli/Cargo.toml)" }
@@ -653,6 +667,7 @@ jobs:
           $root = Join-Path $env:LOCALAPPDATA 'Programs\CrucibleCLI'
           & "$root\bin\cruciblecli.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'cruciblecli did not run' }
+          if (-not (Test-Path "$root\NOTICES.txt")) { throw 'the download has no license notices in it' }
           $info = [Diagnostics.ProcessStartInfo]::new("$root\bin\crucible-engine.exe")
           $info.UseShellExecute = $false
           $info.RedirectStandardInput = $true

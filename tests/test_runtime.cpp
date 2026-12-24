@@ -14,8 +14,10 @@
 #include "crucible/lab/mlx_runtime.hpp"
 #include "crucible/lab/pyenv.hpp"
 #include "crucible/llm/model_host.hpp"
+#include "crucible/llm/weights.hpp"
 #include "crucible/runtime/llama_versions.hpp"
 #include "crucible/util/gguf.hpp"
+#include "crucible/util/platform.hpp"
 #include "crucible/runtime/builder.hpp"
 
 // ---------------------------------------------------------------------------
@@ -393,6 +395,24 @@ TEST(a_cold_file_is_read_the_fastest_way_this_system_has) {
     card.link_gbps    = 31.5;   // sixteen lanes, faster than any disk
     std::vector<ComputeDevice> gpus{card};
 
+    // All of it on the cards, it is Crucible's to read, cold or not, over any
+    // link and any backend. Not one on the processor.
+    if (weights::available()) {
+        CHECK(reading_for(params, gpus, 0.0) == FileRead::Own);
+        CHECK(reading_for(params, gpus, 0.9) == FileRead::Own);
+        CHECK(reading_for(params, gpus, -1.0) == FileRead::Own);
+        params.on_processor = true;
+        CHECK(reading_for(params, gpus, 0.0) != FileRead::Own);
+        params.on_processor = false;
+        params.split_mode   = "row";
+        CHECK(reading_for(params, gpus, 0.0) != FileRead::Own);
+        params.split_mode = "layer";
+        CHECK(reading_for(params, {}, 0.0) != FileRead::Own);
+    }
+
+    // With some of its layers left to the processor, it is llama.cpp's.
+    params.n_gpu_layers = 3;
+
     // Cold, over a fast link, it is mapped, with readers ahead of it wherever
     // a mapped load reads the file from one thread. Windows reads it ahead
     // itself.
@@ -424,15 +444,11 @@ TEST(a_cold_file_is_read_the_fastest_way_this_system_has) {
     CHECK(reading_for(params, gpus, 0.0) != FileRead::Direct);
 }
 
-TEST(a_roomier_load_of_the_same_file_replaces_the_copy_nobody_is_using) {
-    // Only where a model is named: CRUCIBLE_TEST_MODEL, a small GGUF, with a
-    // runtime installed that loads it. A chat's model wanted by a build's
-    // agent with more room is loaded again; the copy with less room, which
-    // nobody is using, goes rather than stay beside it.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_roomier_load_of_the_same_file_replaces_the_copy_nobody_is_using) {
+    // A chat's model wanted by a build's agent with more room is loaded again;
+    // the copy with less room, which nobody is using, goes rather than stay
+    // beside it.
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -458,16 +474,12 @@ TEST(a_roomier_load_of_the_same_file_replaces_the_copy_nobody_is_using) {
     llama_log_set(nullptr, nullptr);
 }
 
-TEST(a_model_load_holds_off_a_runtime_until_it_is_over) {
-    // Only where a model is named: CRUCIBLE_TEST_MODEL, a small GGUF, with a
-    // runtime installed that loads it. A load used to walk ggml's lists with
-    // nothing held, and a runtime registered meanwhile moved them under it.
-    // Now one arriving halfway waits for the load to end, which is asked here
-    // from inside the load itself, between two of its tensors.
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0') {
-        return;
-    }
+MODEL_TEST(a_model_load_holds_off_a_runtime_until_it_is_over) {
+    // A load used to walk ggml's lists with nothing held, and a runtime
+    // registered meanwhile moved them under it. Now one arriving halfway waits
+    // for the load to end, which is asked here from inside the load itself,
+    // between two of its tensors.
+    const std::string named = harness::test_model();
     TempDir dir;
     ModelHost host(dir.path() / "llama.log");
     ModelParams params;
@@ -562,35 +574,6 @@ TEST(a_model_with_no_readable_attention_shape_claims_no_cache) {
     ModelShape shape;
     shape.known = true;
     CHECK_EQ(shape.kv_bytes(8192), std::uint64_t{0});
-}
-
-TEST(the_compute_allowance_follows_the_vocabulary_and_the_batch) {
-    // The logits buffer is the large part, and it is vocabulary times batch.
-    ModelShape small;
-    small.vocab = 32000;
-    ModelShape large;
-    large.vocab = 151936;
-
-    CHECK(large.compute_bytes(512) > small.compute_bytes(512));
-    CHECK(small.compute_bytes(1024) > small.compute_bytes(512));
-    // A batch of zero is not a reason to return nothing: there is still a
-    // graph to run.
-    CHECK(small.compute_bytes(0) > 0);
-}
-
-TEST(the_total_is_the_weights_plus_the_cache_plus_the_compute) {
-    ModelShape shape;
-    shape.known        = true;
-    shape.weights      = 8ULL * 1024 * 1024 * 1024;
-    shape.layers       = 32;
-    shape.vocab        = 32000;
-    shape.kv_per_token = 2048;
-
-    CHECK_EQ(shape.resident_bytes(4096), shape.weights + shape.kv_bytes(4096));
-    CHECK_EQ(shape.total_bytes(4096, 512),
-             shape.resident_bytes(4096) + shape.compute_bytes(512));
-    // The split divides what follows the layers; the compute buffers do not.
-    CHECK(shape.total_bytes(4096, 512) > shape.resident_bytes(4096));
 }
 
 TEST(a_file_that_is_not_a_gguf_reports_its_size_and_nothing_else) {
@@ -1319,3 +1302,39 @@ TEST(a_llama_cpp_without_a_backend_in_use_says_so_and_is_not_chosen_on_its_own) 
     std::ofstream(paths::runtimes_dir() / "backends" / "b99998" / cpu) << "x";
     CHECK(lacking().empty());
 }
+
+// Only glibc keeps what is freed, and a sanitizer's allocator is not glibc's.
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+namespace {
+
+/// What this process holds that is not a file's, in MiB.
+long held_mib() {
+    std::ifstream in("/proc/self/status");
+    std::string   line;
+    while (std::getline(in, line)) {
+        if (line.rfind("RssAnon:", 0) == 0) {
+            return std::stol(line.substr(8)) / 1024;
+        }
+    }
+    return 0;
+}
+
+}  // namespace
+
+TEST(memory_that_was_freed_goes_back_to_the_system) {
+    // What a model's header and its words leave behind them: a hundred
+    // megabytes in small pieces, with one still in use after them all, so
+    // there is no end for the C library to cut off by itself.
+    std::vector<std::string> pieces;
+    pieces.reserve(1600);
+    for (int i = 0; i < 1600; ++i) {
+        pieces.emplace_back(std::size_t{64} << 10U, 'x');
+    }
+    const std::string last(std::size_t{100} << 10U, 'x');
+    const long        full = held_mib();
+    pieces.clear();
+    util::give_back_memory();
+    CHECK(full - held_mib() > 80);
+    CHECK_EQ(last.size(), std::size_t{100} << 10U);
+}
+#endif

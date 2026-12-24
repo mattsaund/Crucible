@@ -160,10 +160,16 @@ std::string escaping_argument(const std::vector<std::string>& args, const std::f
     } else if (name == "worktree" && operands.size() >= 2 && operands[0] == "add") {
         made = operands[1];
     }
-    if (!made.empty() && !resolve_in_root(root, made)) {
-        return made;
+    if (made.empty()) {
+        return {};
     }
-    return {};
+    // Where git takes it to be, which is where it says. What an expert writes
+    // from the top of a disk that has no such place is taken as in the project
+    // elsewhere, and git would make it there.
+    const std::optional<std::filesystem::path> there = resolve_in_root(root, made);
+    const std::filesystem::path                written(made);
+    std::error_code                            ec;
+    return !there || (written.has_root_directory() && std::filesystem::weakly_canonical(written, ec) != *there) ? made : std::string();
 }
 
 Output run(const std::filesystem::path& root, const std::vector<std::string>& args,

@@ -120,7 +120,7 @@ bool Link::start(std::string& error) {
         ended_ = true;
         return false;
     };
-    if (hello.value("method", "") != "hello") {
+    if (!hello.is_object()) {   // it ended without a word, or has said none for half a minute
         return refuse(gone("start"), error);
     }
     const int protocol = hello.contains("params") ? hello["params"].value("protocol", 0) : 0;

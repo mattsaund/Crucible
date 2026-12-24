@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
-#include <fstream>
+#include <cmath>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -14,8 +16,8 @@
 #include <common/chat.h>
 #include <nlohmann/json.hpp>
 
+#include "crucible/runner/format.hpp"
 #include "crucible/util/format.hpp"
-#include "crucible/util/gguf.hpp"
 
 namespace crucible::reasoning {
 namespace {
@@ -264,10 +266,13 @@ Profile from_template(const std::string& source, bool shut_here) {
     }
 
     // --- thinking -------------------------------------------------------------
-    const bool thinks = plain->supports_thinking || harmony || none_apart || !profile.levels.empty();
+    const std::optional<common_chat_params> off = render(std::nullopt, false);
+    const bool switched = off && off->prompt.str() != written;
+    // One that writes another prompt with it off thinks, whether or not
+    // llama.cpp could make out how: a LiteRT file's Qwen, which leaves the
+    // tags to the runtime.
+    const bool thinks = plain->supports_thinking || harmony || none_apart || switched || !profile.levels.empty();
     if (thinks) {
-        const std::optional<common_chat_params> off = render(std::nullopt, false);
-        const bool switched = off && off->prompt.str() != written;
         // Only where the prompt is written here: a server rendering the
         // template itself leaves the block open.
         const bool opened   = shut_here && plain->supports_thinking && !plain->thinking_start_tag.empty()
@@ -288,65 +293,30 @@ Profile from_template(const std::string& source, bool shut_here) {
     return profile;
 }
 
-namespace {
-
-/// The chat template a model on this machine was made with: a GGUF's own,
-/// or an MLX folder's, which is in chat_template.jinja or in
-/// tokenizer_config.json. Empty when it has none to read.
-std::string template_of(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec)) {
-        if (std::ifstream jinja(path / "chat_template.jinja", std::ios::binary); jinja) {
-            return std::string(std::istreambuf_iterator<char>(jinja), std::istreambuf_iterator<char>());
-        }
-        std::ifstream config(path / "tokenizer_config.json", std::ios::binary);
-        const json    doc = json::parse(config, nullptr, /*allow_exceptions=*/false);
-        const auto    found = doc.is_object() ? doc.find("chat_template") : doc.end();
-        if (!doc.is_object() || found == doc.end()) {
-            return {};
-        }
-        if (found->is_string()) {
-            return found->get<std::string>();
-        }
-        // A list of named templates, of which "default" is the chat's.
-        if (found->is_array()) {
-            for (const json& one : *found) {
-                if (one.is_object() && one.value("name", std::string()) == "default") {
-                    return one.value("template", std::string());
-                }
-            }
-        }
-        return {};
-    }
-    const std::optional<gguf::File> header = gguf::File::read(path);
-    return header ? header->text("tokenizer.chat_template") : std::string();
-}
-
-}  // namespace
-
-Profile of_local_model(const std::filesystem::path& path) {
+Profile of_local_model(const std::filesystem::path& path, bool shut_here) {
     // Kept for as long as the file is the same: rendering a template a dozen
     // times is a moment, and the box asks every time an expert is chosen in
     // it, as an MLX expert's client does every turn.
     static std::mutex mutex;
     static std::map<std::string, std::pair<std::filesystem::file_time_type, Profile>> known;
-    std::error_code ec;
+    std::error_code   ec;
+    const std::string key = (shut_here ? "" : "served\n") + path.string();
     const std::filesystem::file_time_type stamp = std::filesystem::last_write_time(path, ec);
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        if (const auto found = known.find(path.string()); found != known.end() && found->second.first == stamp) {
+        if (const auto found = known.find(key); found != known.end() && found->second.first == stamp) {
             return found->second.second;
         }
     }
-    // An MLX folder's is rendered by MLX's server, which is told only what
-    // the template's variables can say.
+    // A folder's is rendered by the server that runs it, which is told only
+    // what the template's variables can say.
     std::error_code folder;
-    Profile profile = from_template(template_of(path), !std::filesystem::is_directory(path, folder));
+    Profile profile = from_template(runner::chat_template(path), shut_here && !std::filesystem::is_directory(path, folder));
     const std::lock_guard<std::mutex> lock(mutex);
     if (known.size() > 64) {
         known.clear();
     }
-    known[path.string()] = {stamp, profile};
+    known[key] = {stamp, profile};
     return profile;
 }
 
@@ -401,35 +371,71 @@ Profile from_anthropic(const json& capabilities) {
     return profile;
 }
 
-Profile claude_by_name(std::string_view model) {
-    const std::string name = bare_name(model);
-    const auto either = [&name](std::string_view dashed, std::string_view dotted) {
-        return contains(name, dashed) || contains(name, dotted);
+namespace {
+
+/// What a Claude's name says of it: its family, and its version as ten times
+/// the major and the minor, so that claude-opus-4-5-20251101, claude-opus-4.5
+/// and claude-3-5-sonnet are 45, 45 and 35. 0 for a version it does not say.
+struct ClaudeName {
+    std::string family;
+    int         version = 0;
+};
+
+ClaudeName claude_name(const std::string& name) {
+    ClaudeName  out;
+    int         numbers = 0;
+    std::string part;
+    const auto  take = [&] {
+        const bool number = !part.empty() && std::all_of(part.begin(), part.end(), [](char c) { return c >= '0' && c <= '9'; });
+        if (number && part.size() <= 2 && numbers < 2) {
+            out.version = numbers == 0 ? std::stoi(part) * 10 : out.version + std::min(std::stoi(part), 9);
+            ++numbers;
+        } else if (number) {
+            numbers = 2;   // a date: what comes after it is no version
+        } else if (part == "opus" || part == "sonnet" || part == "haiku" || part == "fable" || part == "mythos") {
+            out.family = part;
+        }
+        part.clear();
     };
-    // platform.claude.com/docs/en/build-with-claude/effort, 2026-11: five
-    // levels on the 5.x models and Opus 4.7 and 4.8; max but no xhigh on the
-    // 4.6 models; low to high on Opus 4.5. Thinking cannot be turned off on
-    // Opus 5.5 or the Fable and Mythos models, and can on the rest at high
-    // and below.
+    for (const char c : name) {
+        if (std::isalnum(static_cast<unsigned char>(c)) != 0) {
+            part += c;
+        } else {
+            take();
+        }
+    }
+    take();
+    return out;
+}
+
+} // namespace
+
+Profile claude_by_name(std::string_view model) {
+    // platform.claude.com/docs/en/build-with-claude/effort and
+    // about-claude/models/overview, 2026-12: xhigh and max from 4.7 on, max
+    // alone on the 4.6 models. Opus 5.5, Opus 5.6, Sonnet 5.6 and Haiku 5.5
+    // work at medium unless told otherwise and the rest at high. The Fable
+    // and Mythos models, Opus from 5.5 on and Sonnet from 5.6 on always
+    // think. A newer one is taken to be like the newest known here, and so is
+    // a name with no version in it.
+    ClaudeName claude = claude_name(bare_name(model));
     const std::vector<std::string> five{"low", "medium", "high", "xhigh", "max"};
-    if (either("opus-5-5", "opus-5.5")) {
-        return with_levels(five, Thinking::Always, "medium");
-    }
-    if (either("haiku-5-5", "haiku-5.5")) {
-        return with_levels(five, Thinking::Optional, "medium");
-    }
-    if (contains(name, "fable") || contains(name, "mythos")) {
+    if (claude.family == "fable" || claude.family == "mythos") {
         return with_levels(five, Thinking::Always, "high");
     }
-    if (either("4-6", "4.6")) {
+    if (claude.version == 0 && !claude.family.empty()) {
+        claude.version = 99;
+    }
+    if (claude.version >= 47) {
+        const bool always = claude.version >= (claude.family == "opus" ? 55 : 56) && claude.family != "haiku";
+        const bool medium = always || (claude.family == "haiku" && claude.version >= 55);
+        return with_levels(five, always ? Thinking::Always : Thinking::Optional, medium ? "medium" : "high");
+    }
+    if (claude.version == 46) {
         return with_levels({"low", "medium", "high", "max"}, Thinking::Optional, "high");
     }
-    if (either("opus-4-5", "opus-4.5")) {
+    if (claude.version == 45 && claude.family == "opus") {
         return with_levels({"low", "medium", "high"}, Thinking::Optional, "high");
-    }
-    if (either("4-7", "4.7") || either("4-8", "4.8") || either("opus-5", "opus-5") || either("sonnet-5", "sonnet-5")
-        || either("haiku-5", "haiku-5")) {
-        return with_levels(five, Thinking::Optional, "high");
     }
     // Claude 4.5's Sonnet and Haiku and everything before: thinking with a
     // budget, switched on by asking, and the levels are how large a budget.

@@ -23,9 +23,10 @@
 #include <mtmd.h>
 #endif
 
+#include "crucible/llm/decode.hpp"
 #include "crucible/llm/sampling.hpp"
 #include "crucible/util/format.hpp"
-#include "crucible/util/text.hpp"
+#include "crucible/util/platform.hpp"
 
 namespace crucible {
 namespace {
@@ -122,20 +123,22 @@ LoadedModel::LoadedModel(llama_model* model, llama_context* ctx, std::string pat
 
 LoadedModel::~LoadedModel() {
     serving_.reset();   // its context reads these weights
-    if (embedder_ != nullptr) {
-        llama_free(embedder_);
-    }
+    free_context(embedder_);
 #if defined(CRUCIBLE_HAS_MTMD)
     if (vision_ != nullptr) {
         mtmd_free(vision_);
     }
 #endif
-    if (ctx_ != nullptr) {
-        llama_free(ctx_);
-    }
+    free_context(ctx_);
     if (model_ != nullptr && owns_model_) {
         llama_model_free(model_);
+        util::give_back_memory();
     }
+}
+
+std::string LoadedModel::failed() const {
+    const std::string why = gave_up(ctx_);
+    return why.empty() && embedder_ != nullptr ? gave_up(embedder_) : why;
 }
 
 int LoadedModel::count_tokens(const std::string& text) const {
@@ -157,14 +160,45 @@ bool LoadedModel::sees_images() const {
 
 ChatResult LoadedModel::chat(const ChatRequest& request, const ChatSink& sink) {
     const std::lock_guard<std::recursive_mutex> lock(use_);
+    const reasoning::Profile profile = reasoning();
+    const std::string        level   = reasoning::nearest(profile.levels, request.effort);
+    const bool               off     = request.thinking == "off" || request.effort == "none";
+    if (!level.empty() || (off && profile.can_switch()) || by_its_template()) {
+        if (std::optional<ChatResult> answered = chat_as_told(request, sink)) {
+            return *std::move(answered);
+        }
+        // Its template will not write this conversation, so nothing can be
+        // switched. The effort is left where gpt-oss looks for it.
+        if (!level.empty()) {
+            const std::vector<ChatMessage> messages = detail::with_effort(request.messages, level);
+            return chat_as_listed(ChatRequest{messages, request.params, {}, {}, request.passing}, sink);
+        }
+    }
+    return chat_as_listed(request, sink);
+}
+
+ChatResult LoadedModel::chat_as_listed(const ChatRequest& request, const ChatSink& sink) {
     if (sees_images()
         && std::any_of(request.messages.begin(), request.messages.end(),
                        [](const ChatMessage& m) { return !m.images.empty(); })) {
         return chat_with_pictures(request, sink);
     }
-    ChatResult result;
-    result.stats = generate(chat_prompt(request, request.messages), request.params, sink.on_text, sink.cancel, {},
-                            sink.on_reading);
+    ChatResult             result;
+    const TurnEnd&         end = turn_end();
+    const detail::Aborting aborting(ctx_, sink.cancel);
+    // Measured before it is read, as open_chat does and for the same reason.
+    std::vector<llama_token> tokens = prompt_tokens(format_chat(request.messages, /*add_assistant_prefix=*/true));
+    if (static_cast<int>(tokens.size()) >= context_size()) {
+        result.too_long = static_cast<int>(tokens.size());
+        result.error    = detail::does_not_fit(context_size(), result.too_long);
+        return result;
+    }
+    passing_ = request.passing;
+    if (read_tokens(std::move(tokens), request.params, sink.cancel, result.stats, sink.on_reading)) {
+        result.error = sample(request.params, sink.on_text, sink.cancel, {}, end, result.stats);
+    } else if (result.error = failed(); result.error.empty() && !result.stats.canceled) {
+        result.error = "the model could not read the prompt";
+    }
     return result;
 }
 
@@ -191,6 +225,29 @@ reasoning::Profile LoadedModel::reasoning() const {
         reasoning_       = reasoning::from_template(tmpl != nullptr ? std::string(tmpl) : std::string());
     }
     return *reasoning_;
+}
+
+const TurnEnd& LoadedModel::turn_end() const {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    if (!turn_end_) {
+        const char* source = llama_model_chat_template(model_, nullptr);
+        // One that is not on the list is written by its template, which is
+        // asked there anyway.
+        ConversationWriter written;
+        if (source == nullptr || detail::listed_format(source)) {
+            written = [this](const std::vector<ChatMessage>& messages, bool opening) {
+                return format_chat(messages, opening);
+            };
+        }
+        turn_end_ = turn_end_of(model_, written);
+        // Its messages are told apart by their markers, so by a vocabulary
+        // that has them.
+        const llama_vocab* vocab = llama_model_get_vocab(model_);
+        turn_end_->harmony = source != nullptr && detail::is_harmony(source)
+                          && tokenize(vocab, "<|channel|>", /*add_special=*/false).size() == 1
+                          && tokenize(vocab, "<|message|>", /*add_special=*/false).size() == 1;
+    }
+    return *turn_end_;
 }
 
 std::string LoadedModel::format_chat(const std::vector<ChatMessage>& messages,
@@ -233,6 +290,10 @@ std::string LoadedModel::format_chat(const std::vector<ChatMessage>& messages,
                                             static_cast<int32_t>(buffer.size()));
     }
     if (written < 0) {
+        // Not on that list, so the template itself has to write it.
+        if (std::string own = in_its_template(messages, add_assistant_prefix); !own.empty()) {
+            return own;
+        }
         // Last resort: a plain transcript. Worse quality than the real
         // template, but it still produces an answer.
         std::string plain;
@@ -250,6 +311,11 @@ std::string LoadedModel::format_chat(const std::vector<ChatMessage>& messages,
 }
 
 namespace detail {
+
+bool listed_format(const char* chat_template) {
+    const llama_chat_message one{"user", "Hello"};
+    return llama_chat_apply_template(chat_template, &one, 1, /*add_ass=*/true, nullptr, 0) >= 0;
+}
 
 bool is_harmony(std::string_view chat_template) {
     return chat_template.find("<|start|>") != std::string_view::npos
@@ -272,6 +338,18 @@ std::string harmony_chat(const std::vector<ChatMessage>& messages, bool add_assi
     return out;
 }
 
+std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& level) {
+    const std::string line = "Reasoning: " + level;
+    for (ChatMessage& message : messages) {
+        if (message.role == "system") {
+            message.content += "\n" + line;
+            return messages;
+        }
+    }
+    messages.insert(messages.begin(), ChatMessage{"system", line});
+    return messages;
+}
+
 std::size_t reusable_prefix(const std::vector<llama_token>& cached,
                             const std::vector<llama_token>& wanted) {
     std::size_t common = 0;
@@ -285,12 +363,19 @@ std::size_t reusable_prefix(const std::vector<llama_token>& cached,
     return common;
 }
 
-bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window) {
+bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window, bool chunked) {
     if (window <= 0) {
         return true;
     }
-    const auto at = static_cast<std::int64_t>(position);
-    return oldest >= 0 && oldest <= std::max<std::int64_t>(0, at - window);
+    const auto at   = static_cast<std::int64_t>(position);
+    const auto from = chunked ? at / window * window : std::max<std::int64_t>(0, at - window);
+    return oldest >= 0 && oldest <= from;
+}
+
+bool chunked_window(const llama_model* model) {
+    char      architecture[32] = {};
+    const int length = llama_model_meta_val_str(model, "general.architecture", architecture, sizeof(architecture));
+    return length > 0 && std::string_view(architecture) == "llama4";
 }
 
 // Stop asked inside a decode as well as between them. A batch of prompt is
@@ -315,13 +400,11 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
     llama_memory_t memory = llama_get_memory(ctx_);
 
     const std::size_t common = detail::reusable_prefix(cached_, tokens);
-    // After a decode that did not finish, only the checkpoint is the truth:
-    // the state is put back as it was there, whatever else would do.
+    // After a decode that did not finish, only a checkpoint is the truth: the
+    // state is put back as it was there, whatever else would do.
     if (std::exchange(rewind_, false)) {
-        if (common > 0 && checkpoint_.tokens == cached_.size() && checkpoint_.tokens <= common
-            && put_back(ctx_, checkpoint_.state, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
-            && llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(checkpoint_.tokens), -1)) {
-            return checkpoint_.tokens;
+        if (const std::size_t held = back_to_checkpoint(common); held > 0) {
+            return held;
         }
         llama_memory_clear(memory, true);
         forget();
@@ -345,19 +428,16 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
         const auto at = static_cast<llama_pos>(common);
         if (holds_window_before(common) && llama_memory_seq_rm(memory, 0, at, -1) && reads_on_from(common)) {
             cached_.resize(common);
-            if (checkpoint_.tokens > common) {
-                checkpoint_ = {};
+            while (!checkpoints_.empty() && checkpoints_.back().tokens > common) {
+                checkpoints_.pop_back();
             }
             return common;
         }
-        // Where a cut alone cannot do it, the checkpoint puts back what the
-        // cut cannot, as it stood at the end of the last prompt, and only what
-        // came after that is read again.
-        if (checkpoint_.tokens > 0 && checkpoint_.tokens <= common
-            && put_back(ctx_, checkpoint_.state, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
-            && llama_memory_seq_rm(memory, 0, static_cast<llama_pos>(checkpoint_.tokens), -1)) {
-            cached_.resize(checkpoint_.tokens);
-            return checkpoint_.tokens;
+        // Where a cut alone cannot do it, a checkpoint puts back what the cut
+        // cannot, as it stood when it was taken, and only what came after
+        // that is read again.
+        if (const std::size_t held = back_to_checkpoint(common); held > 0) {
+            return held;
         }
     }
 
@@ -371,7 +451,8 @@ std::size_t LoadedModel::reuse_prefix(const std::vector<llama_token>& tokens) {
 bool LoadedModel::holds_window_before(std::size_t position) const {
     const llama_pos window = llama_model_n_swa(model_);
     return window <= 0
-        || detail::holds_window(llama_memory_seq_pos_min(llama_get_memory(ctx_), 0), position, window);
+        || detail::holds_window(llama_memory_seq_pos_min(llama_get_memory(ctx_), 0), position, window,
+                                detail::chunked_window(model_));
 }
 
 bool LoadedModel::reads_on_from(std::size_t position) const {
@@ -382,25 +463,66 @@ bool LoadedModel::reads_on_from(std::size_t position) const {
     return next == static_cast<llama_pos>(position) && (position == 0 || holds_window_before(position));
 }
 
+bool LoadedModel::needs_checkpoints() const {
+    return window_cache_ || llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
+}
+
+namespace {
+/// How many checkpoints are kept, and how much of the machine's memory they
+/// may take before there are only two of them. A recurrent state is a few
+/// megabytes on a small model and a hundred or so on a large one, and a large
+/// model's window more than that.
+constexpr std::size_t kCheckpoints     = 4;
+constexpr std::size_t kCheckpointBytes = std::size_t{768} << 20U;
+}  // namespace
+
 void LoadedModel::keep_checkpoint() {
-    checkpoint_ = {};
-    if (!window_cache_ && !llama_model_is_recurrent(model_) && !llama_model_is_hybrid(model_)) {
-        return;   // a cut rewinds the whole cache to anywhere
+    if (!needs_checkpoints() || cached_.empty()
+        || (!checkpoints_.empty() && checkpoints_.back().tokens == cached_.size())) {
+        return;   // a cut rewinds it to anywhere, or it is kept here already
     }
     std::vector<std::uint8_t> state = state_of(ctx_, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-    if (!state.empty()) {
-        checkpoint_.tokens = cached_.size();
-        checkpoint_.state  = std::move(state);
+    if (state.empty()) {
+        return;
     }
+    checkpoints_.push_back({cached_.size(), std::move(state)});
+    std::size_t held = 0;
+    for (const Checkpoint& one : checkpoints_) {
+        held += one.state.size();
+    }
+    while (checkpoints_.size() > kCheckpoints || (checkpoints_.size() > 2 && held > kCheckpointBytes)) {
+        held -= checkpoints_[1].state.size();
+        checkpoints_.erase(checkpoints_.begin() + 1);
+    }
+}
+
+std::size_t LoadedModel::back_to_checkpoint(std::size_t position) {
+    while (!checkpoints_.empty() && checkpoints_.back().tokens > position) {
+        checkpoints_.pop_back();
+    }
+    if (checkpoints_.empty()) {
+        return 0;
+    }
+    const Checkpoint& last = checkpoints_.back();
+    if (!put_back(ctx_, last.state, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)
+        || !llama_memory_seq_rm(llama_get_memory(ctx_), 0, static_cast<llama_pos>(last.tokens), -1)) {
+        return 0;
+    }
+    cached_.resize(last.tokens);
+    return last.tokens;
 }
 
 void LoadedModel::forget() {
     cached_.clear();
-    checkpoint_ = {};
-    rewind_     = false;
+    checkpoints_.clear();
+    rewind_ = false;
 }
 
 void LoadedModel::keep_what_was_read() {
+    if (!failed().empty()) {
+        forget();   // nothing on the card is to be trusted, nor touched
+        return;
+    }
     if (!llama_model_is_recurrent(model_) && !llama_model_is_hybrid(model_)) {
         // llama.cpp takes the positions of a micro-batch it did not finish
         // back out of the cache itself; this cut makes sure of it, and of the
@@ -420,8 +542,8 @@ void LoadedModel::keep_what_was_read() {
     // a window written over cannot be read again. Either goes back to the
     // checkpoint taken near the end of the prompt, and the next round reads
     // on from there; with none, the model starts over.
-    if (checkpoint_.tokens > 0 && checkpoint_.tokens <= cached_.size() && !checkpoint_.state.empty()) {
-        cached_.resize(checkpoint_.tokens);
+    if (!checkpoints_.empty() && checkpoints_.back().tokens <= cached_.size()) {
+        cached_.resize(checkpoints_.back().tokens);
         rewind_ = true;
     } else {
         forget();
@@ -430,16 +552,14 @@ void LoadedModel::keep_what_was_read() {
 
 bool LoadedModel::read(const std::vector<llama_token>& tokens, std::size_t from, std::size_t to,
                        const CancelCallback& cancel) {
-    const int batch_size = std::max(1, static_cast<int>(llama_n_batch(ctx_)));
-    for (std::size_t offset = from; offset < to; offset += static_cast<std::size_t>(batch_size)) {
+    const std::size_t batch_size = std::max<std::size_t>(1, llama_n_batch(ctx_));
+    Batch             batch(ctx_);
+    for (std::size_t offset = from; offset < to; offset += batch_size) {
         if (cancel && cancel()) {
             return false;
         }
-        const int count = static_cast<int>(
-            std::min<std::size_t>(static_cast<std::size_t>(batch_size), to - offset));
-        // llama_batch_get_one only reads through the pointer it is given.
-        llama_batch batch = llama_batch_get_one(const_cast<llama_token*>(tokens.data()) + offset, count);
-        if (llama_decode(ctx_, batch) != 0) {
+        batch.follow(tokens.data() + offset, std::min(batch_size, to - offset));
+        if (batch.read() != 0) {
             return false;
         }
     }
@@ -485,6 +605,9 @@ std::vector<float> LoadedModel::score_labels(const std::string& prompt,
     if (labels.empty()) {
         return scores;
     }
+    // Inside a decode as well: a roster read on the processor is one of a
+    // second or more, and whoever stopped it is waiting on it.
+    const detail::Aborting aborting(ctx_, cancel);
 
     const llama_vocab* vocab = llama_model_get_vocab(model_);
     llama_memory_t     memory = llama_get_memory(ctx_);
@@ -566,46 +689,40 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
         // token -- eight an order on gpt-oss, which was most of a route once
         // the prompt was kept. The prompt's own sequence is never touched, so
         // nothing has to be put back after.
-        const int batch_size = std::max(1, static_cast<int>(llama_n_batch(ctx_)));
+        // Every token of them asks for an output, so a pass takes no more of
+        // them than it has room for: a roster of longer names takes two. A
+        // name longer than all of that room is scored on what fits in it.
+        const auto most = static_cast<std::size_t>(
+            std::max(1, std::min(static_cast<int>(llama_n_batch(ctx_)),
+                                 outputs_at_once(static_cast<int>(llama_n_seq_max(ctx_))))));
+        const auto rest = [&](std::size_t label) { return std::min(labels[label].size() - 1, most); };
+        Batch       batch(ctx_);
         std::size_t next = 0;
         while (next < longer.size()) {
             if (cancel && cancel()) {
                 return false;   // nothing half scored is handed back
             }
             std::vector<std::size_t> group;
-            int count = 0;
-            while (next < longer.size() && group.size() < branches
-                   && count + static_cast<int>(labels[longer[next]].size()) - 1 <= batch_size) {
-                count += static_cast<int>(labels[longer[next]].size()) - 1;
+            std::size_t              count = 0;
+            while (next < longer.size() && group.size() < branches && count + rest(longer[next]) <= most) {
+                count += rest(longer[next]);
                 group.push_back(longer[next++]);
             }
-            if (group.empty()) {
-                return false;   // a label longer than a batch
-            }
 
-            llama_batch batch = llama_batch_init(count, 0, 1);
-            struct BatchGuard {
-                llama_batch& batch;
-                ~BatchGuard() { llama_batch_free(batch); }
-            } batch_guard{batch};
+            batch.clear();
             for (std::size_t g = 0; g < group.size(); ++g) {
                 const auto branch = static_cast<llama_seq_id>(g + 1);
                 llama_memory_seq_cp(memory, 0, branch, -1, -1);
                 const std::vector<llama_token>& label = labels[group[g]];
-                for (std::size_t t = 0; t + 1 < label.size(); ++t) {
-                    const int at        = batch.n_tokens++;
-                    batch.token[at]     = label[t];
-                    batch.pos[at]       = end + static_cast<llama_pos>(t);
-                    batch.n_seq_id[at]  = 1;
-                    batch.seq_id[at][0] = branch;
-                    batch.logits[at]    = 1;
+                for (std::size_t t = 0; t < rest(group[g]); ++t) {
+                    batch.add(label[t], static_cast<std::size_t>(end) + t, branch, true);
                 }
             }
-            bool read = llama_decode(ctx_, batch) == 0;
+            bool read = batch.read() == 0;
             int  at   = 0;
             for (std::size_t g = 0; g < group.size(); ++g) {
                 const std::vector<llama_token>& label = labels[group[g]];
-                for (std::size_t t = 0; read && t + 1 < label.size(); ++t, ++at) {
+                for (std::size_t t = 0; read && t < rest(group[g]); ++t, ++at) {
                     const float* logits = llama_get_logits_ith(ctx_, at);
                     read = logits != nullptr;
                     if (read) {
@@ -635,14 +752,15 @@ bool LoadedModel::score_rest(const std::vector<std::vector<llama_token>>& labels
     if (partial && !longer.empty() && at_prompt.empty()) {
         return false;
     }
+    Batch batch(ctx_);
     for (const std::size_t i : longer) {
         if (cancel && cancel()) {
             return false;
         }
-        std::vector<llama_token> label = labels[i];
+        const std::vector<llama_token>& label = labels[i];
         for (std::size_t t = 0; t + 1 < label.size(); ++t) {
-            llama_batch batch = llama_batch_get_one(&label[t], 1);
-            const float* logits = llama_decode(ctx_, batch) == 0 ? llama_get_logits_ith(ctx_, -1) : nullptr;
+            batch.follow(&label[t], 1);
+            const float* logits = batch.read() == 0 ? llama_get_logits_ith(ctx_, -1) : nullptr;
             if (logits == nullptr) {
                 return false;
             }
@@ -666,7 +784,7 @@ GenerationStats LoadedModel::generate(const std::string& prompt,
     GenerationStats stats;
     const detail::Aborting aborting(ctx_, cancel);
     if (read_prompt(prompt, params, cancel, stats, on_reading)) {
-        sample(params, on_token, cancel, grammar, stats);
+        sample(params, on_token, cancel, grammar, {}, stats);
     }
     return stats;
 }
@@ -675,6 +793,10 @@ namespace {
 /// How far before the end of a prompt the checkpoint of a cache that cannot be
 /// cut is taken: more than any template's opening of a reply.
 constexpr std::size_t kCheckpointBack = 32;
+
+/// How much two prompts have to open with alike for where they part to be
+/// worth a checkpoint of its own.
+constexpr std::size_t kSharedOpening = 256;
 }  // namespace
 
 std::vector<llama_token> LoadedModel::prompt_tokens(const std::string& prompt) const {
@@ -707,7 +829,9 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
     // conversation resends its whole history each turn and all but the newest
     // exchange of it is identical, so on a large expert this is most of the
     // wait before the first token. See LoadedModel::cached_.
-    const std::size_t reused = reuse_prefix(tokens);
+    const std::size_t shared  = detail::reusable_prefix(cached_, tokens);
+    const std::size_t reused  = reuse_prefix(tokens);
+    const bool        passing = std::exchange(passing_, false);
     stats.prompt_reused = static_cast<int>(reused);
 
     // --- prompt ingestion --------------------------------------------------
@@ -723,13 +847,33 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
     // have), so a checkpoint at the very end was one token past what the next
     // prompt shared, and every round read the whole conversation again. It is
     // taken a little before the end instead.
-    const bool        checkpointed = window_cache_ || llama_model_is_recurrent(model_) || llama_model_is_hybrid(model_);
-    const std::size_t mark         = checkpointed && tokens.size() > reused + kCheckpointBack
-                                         ? tokens.size() - kCheckpointBack
-                                         : tokens.size();
+    //
+    // With less than that to read, or a question asked in passing at the end
+    // of it, which the next prompt will not have, it is taken before any of
+    // that is read. And where this prompt parted from the last one with
+    // nothing nearer to go back to, as a new chat does after what they all
+    // open with, the next is likely to part as well.
+    std::vector<std::size_t> marks;
+    if (needs_checkpoints()) {
+        const std::size_t last   = !passing && tokens.size() > reused + kCheckpointBack
+                                       ? tokens.size() - kCheckpointBack
+                                       : reused;
+        const std::size_t parted = shared >= kSharedOpening ? shared - kCheckpointBack : 0;
+        if (last == reused) {
+            keep_checkpoint();
+        }
+        if (parted > reused && parted < last) {
+            marks.push_back(parted);
+        }
+        if (last > reused) {
+            marks.push_back(last);
+        }
+    }
+    std::size_t next_mark = 0;
+    Batch batch(ctx_);
     for (std::size_t offset = reused; offset < tokens.size();) {
         if (cancel && cancel()) {
-            // Between two decodes, nothing is half read: the cache holds what
+            // Between two passes, nothing is half read: the cache holds what
             // cached_ says, and the next round reads on from its end. A
             // recurrent state put back to its checkpoint here threw away all
             // that had been read since.
@@ -737,11 +881,11 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
             stats.prompt_ms = ms_since(prompt_start);
             return false;
         }
-        const std::size_t until = offset < mark ? mark : tokens.size();
+        const std::size_t until = next_mark < marks.size() ? marks[next_mark] : tokens.size();
         const int count = static_cast<int>(
             std::min<std::size_t>(static_cast<std::size_t>(batch_size), until - offset));
-        llama_batch batch = llama_batch_get_one(tokens.data() + offset, count);
-        if (llama_decode(ctx_, batch) != 0) {
+        batch.follow(tokens.data() + offset, static_cast<std::size_t>(count));
+        if (batch.read() != 0) {
             stats.canceled  = cancel && cancel();   // aborted from inside, by Stop
             stats.prompt_ms = ms_since(prompt_start);
             keep_what_was_read();
@@ -755,19 +899,18 @@ bool LoadedModel::read_tokens(std::vector<llama_token> tokens, [[maybe_unused]] 
         if (on_reading && tokens.size() - reused > static_cast<std::size_t>(batch_size)) {
             on_reading(static_cast<float>(offset - reused) / static_cast<float>(tokens.size() - reused));
         }
-        if (offset == mark && mark < tokens.size()) {
+        if (next_mark < marks.size() && offset == marks[next_mark]) {
             keep_checkpoint();
+            ++next_mark;
         }
-    }
-    if (mark == tokens.size()) {
-        keep_checkpoint();
     }
     stats.prompt_ms = ms_since(prompt_start);
     return true;
 }
 
-void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
-                         const std::string& grammar, GenerationStats& stats) {
+std::string LoadedModel::sample(const ModelParams& params, const TokenCallback& on_token,
+                                const CancelCallback& cancel, const std::string& grammar, const TurnEnd& end,
+                                GenerationStats& stats) {
     const llama_vocab* vocab = llama_model_get_vocab(model_);
     const int context_size = static_cast<int>(llama_n_ctx(ctx_));
     llama_sampler* chain = llm::build_sampler_chain(vocab, params, grammar);
@@ -779,7 +922,9 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
     // --- token generation --------------------------------------------------
     const auto output_start = Clock::now();
     const int limit = params.max_tokens > 0 ? params.max_tokens : context_size;
-    std::string pending;  // holds bytes of an unfinished UTF-8 sequence
+    ReplyText   text(end);
+    Batch       batch(ctx_);
+    std::string why;
 
     for (int produced = 0; produced < limit; ++produced) {
         if (cancel && cancel()) {
@@ -792,37 +937,40 @@ void LoadedModel::sample(const ModelParams& params, const TokenCallback& on_toke
         // accept advances the grammar twice and empties its stack, which
         // surfaces as "Unexpected empty grammar stack after accepting piece".
         const llama_token token = llama_sampler_sample(chain, ctx_, -1);
-        if (llama_vocab_is_eog(vocab, token)) {
+        if (llama_vocab_is_eog(vocab, token) || end.is(token)) {
             break;
         }
 
-        pending += piece_for(vocab, token);
-        if (std::string ready = detail::take_complete_utf8(pending);
-            !ready.empty() && on_token) {
+        if (const std::string ready = text.feed(piece_for(vocab, token)); !ready.empty() && on_token) {
             on_token(ready);
         }
 
         ++stats.output_tokens;
+        if (text.over()) {
+            break;   // it wrote its end of turn out: see turn_end.hpp
+        }
         if (produced + 1 >= limit) {
             stats.hit_limit = true;
         }
 
-        llama_token next = token;
-        llama_batch batch = llama_batch_get_one(&next, 1);
-        if (llama_decode(ctx_, batch) != 0) {
-            stats.canceled = cancel && cancel();
+        batch.follow(&token, 1);
+        if (const int went = batch.read(); went != 0) {
+            why             = failed();
+            stats.canceled  = why.empty() && cancel && cancel();
+            stats.hit_limit = stats.hit_limit || went == kContextFull;
             keep_what_was_read();
             break;
         }
-        cached_.push_back(next);
+        cached_.push_back(token);
     }
 
-    // Flush whatever is left, even if it is an incomplete sequence -- the model
-    // is finished, so no more bytes are coming.
-    if (!pending.empty() && on_token) {
-        on_token(pending);
+    // Whatever was held back, even an incomplete character: the model is
+    // finished, so no more bytes are coming.
+    if (const std::string left = text.flush(); !left.empty() && on_token) {
+        on_token(left);
     }
     stats.output_ms = ms_since(output_start);
+    return why;
 }
 
 ChatResult LoadedModel::chat_with_pictures(const ChatRequest& request, const ChatSink& sink) {
@@ -858,14 +1006,14 @@ ChatResult LoadedModel::chat_with_pictures(const ChatRequest& request, const Cha
             marked[m].content = markers[m] + marked[m].content;
             marked[m].images.clear();
         }
-        return chat_prompt(request, marked);
+        return format_chat(marked, /*add_assistant_prefix=*/true);
     };
     const detail::Aborting aborting(ctx_, sink.cancel);
     result.error = read_pictures(blobs, owners, render, request.params, sink.cancel, result.stats);
     if (!result.error.empty() || result.stats.canceled) {
         return result;
     }
-    sample(request.params, sink.on_text, sink.cancel, {}, result.stats);
+    result.error = sample(request.params, sink.on_text, sink.cancel, {}, turn_end(), result.stats);
     // What the context now holds starts with pictures, which no later prompt
     // of text can share: the next turn starts over too.
     forget();
@@ -984,10 +1132,13 @@ std::string LoadedModel::read_pictures(const std::vector<std::string>& blobs, co
     const auto prompt_start = Clock::now();
     stats.prompt_tokens = static_cast<int>(mtmd_helper_get_n_tokens(chunks.get()));
     llama_pos past = 0;
-    if (mtmd_helper_eval_chunks(vision_, ctx_, chunks.get(), 0, 0, batch_size,
-                                /*logits_last=*/true, &past) != 0) {
-        stats.canceled = cancel && cancel();
-        return stats.canceled ? std::string() : std::string("the model could not read the pictures");
+    const std::int32_t read = on_card(ctx_, [&] {
+        return mtmd_helper_eval_chunks(vision_, ctx_, chunks.get(), 0, 0, batch_size, /*logits_last=*/true, &past);
+    });
+    if (read != 0) {
+        const std::string why = failed();
+        stats.canceled        = why.empty() && cancel && cancel();
+        return !why.empty() ? why : stats.canceled ? std::string() : std::string("the model could not read the pictures");
     }
     stats.prompt_ms = ms_since(prompt_start);
     return {};

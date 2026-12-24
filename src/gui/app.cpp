@@ -31,7 +31,9 @@
 #include "crucible/runtime/backend.hpp"
 #include "crucible/runtime/llama_versions.hpp"
 #include "crucible/lab/mlx_runtime.hpp"
+#include "crucible/runner/installs.hpp"
 #include "crucible/util/http.hpp"
+#include "crucible/util/log.hpp"
 #include "crucible/util/platform.hpp"
 #include "crucible/util/subprocess.hpp"
 
@@ -64,6 +66,10 @@ App::App(Config config, std::vector<std::string> warnings, bool skip_trust)
     if (const std::string crashed = crash::since_last_start(paths::data_dir() / "crash.log");
         !crashed.empty()) {
         state_.add_notice(crashed);
+    }
+    // The runtime chosen is not the one this is: the launcher said why.
+    if (const char* passed = std::getenv("CRUCIBLE_RUNTIME_PASSED_OVER"); passed != nullptr && *passed != '\0') {
+        state_.add_notice(std::string(passed) + ": back on llama.cpp " + llama_versions::running_tag());
     }
 
     state_.configure_seats(config_);
@@ -140,16 +146,22 @@ std::string App::apply_config(Config edited) {
 }
 
 void App::housekeeping() {
-    follow_config_file();
-    persist_session();
-    name_sessions();
-    name_old_session();
-    absorb_starter_model();
-    absorb_written_examples();
-    absorb_finished_run();
-    absorb_finished_build();
-    collect_update_check();
-    keep_runtimes_current();
+    // Each by its name, so that one that holds the window up is known by it
+    // (util/log.hpp).
+    const auto job = [this](const char* name, void (App::*work)()) {
+        const log::Watch watch(name);
+        (this->*work)();
+    };
+    job("following the config file", &App::follow_config_file);
+    job("keeping the chat", &App::persist_session);
+    job("naming the chat", &App::name_sessions);
+    job("naming an old chat", &App::name_old_session);
+    job("seating the first model", &App::absorb_starter_model);
+    job("taking written examples", &App::absorb_written_examples);
+    job("taking a finished run", &App::absorb_finished_run);
+    job("taking a finished build", &App::absorb_finished_build);
+    job("the update check", &App::collect_update_check);
+    job("the runtimes' check", &App::keep_runtimes_current);
 }
 
 void App::keep_runtimes_current() {
@@ -175,6 +187,7 @@ void App::keep_runtimes_current() {
     runtime_checked_ = now;
     workers_.post([this] {
         std::string error;
+        llama_versions::tidy();
         if (llama_versions::refresh_releases(error)) {
             if (const std::string newer = llama_versions::newer_than_here(); !newer.empty()) {
                 llama_versions::start_fetch(newer, /*automatic=*/true);
@@ -184,6 +197,8 @@ void App::keep_runtimes_current() {
         if (lab::mlx::versions().present && lab::mlx::check(error) && lab::mlx::update_available()) {
             lab::mlx::start_update();
         }
+        // And the ones chosen beside them, each from whoever makes it.
+        runner::update_all();
         runtime_checking_ = false;
     });
 }
@@ -338,20 +353,80 @@ std::string App::shelf_remove(const std::string& path) {
     return error;
 }
 
-void App::gather_made(bool finished) {
+void App::gather_made() {
     if (!store_ || !made_from_) {
         return;
     }
-    const std::vector<std::string> made = shelf::made_since(project_root(), *made_from_);
+    {
+        const std::lock_guard<std::mutex> lock(gathering_->mutex);
+        gathering_->since = *made_from_;
+        if (gathering_->looking) {
+            gathering_->again = true;   // the one under way may have passed it by
+            return;
+        }
+        gathering_->looking = true;
+    }
+    workers_.post([this, gathering = gathering_, root = project_root(), since = *made_from_] {
+        for (bool more = true; more;) {
+            std::vector<std::string> made;
+            try {
+                made = shelf::made_since(root, since);
+            } catch (...) {
+                // A folder that changed under the walk. The next look has it.
+            }
+            const std::lock_guard<std::mutex> lock(gathering->mutex);
+            gathering->found = std::move(made);
+            more = std::exchange(gathering->again, false);
+            gathering->looking = more;
+        }
+        wake();
+    });
+}
+
+void App::shelve(const std::vector<std::string>& made) {
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                          std::chrono::system_clock::now().time_since_epoch()).count();
     if (shelf::merge(store_->shelf(), made, now)) {
         ++shelf_revision_;
+        unsaved_ = true;
     }
-    if (finished) {
-        made_from_.reset();
-        made_actions_ = 0;
+}
+
+void App::shelve_found() {
+    std::optional<std::vector<std::string>> made;
+    {
+        const std::lock_guard<std::mutex> lock(gathering_->mutex);
+        made = std::exchange(gathering_->found, std::nullopt);
     }
+    if (made && store_) {
+        shelve(*made);
+    }
+}
+
+void App::put_away_session() {
+    persist_session();
+    if (!store_) {
+        return;
+    }
+    bool                            looking = false;
+    std::filesystem::file_time_type since{};
+    {
+        const std::lock_guard<std::mutex> lock(gathering_->mutex);
+        looking = gathering_->looking;
+        since   = gathering_->since;
+    }
+    if (looking) {
+        // A click straight after the prompt ended, so this is rare, and the
+        // look is over sooner here than behind whatever the workers are at.
+        shelve(shelf::made_since(project_root(), since));
+    }
+    gathering_ = std::make_shared<Gathering>();
+    persist_session();
+}
+
+void App::persist_at_close() {
+    running_kept_ = {};
+    persist_session();
 }
 
 void App::persist_session() {
@@ -362,16 +437,22 @@ void App::persist_session() {
     if (!store_) {
         return;
     }
+    shelve_found();
     const Snapshot snapshot = state_.snapshot();
-    // The shelf. A prompt is looked at from when it began, as each of its
-    // actions lands -- a file written, a command run -- and once more when
-    // it ends, so a page or a PDF is on the shelf as soon as it is made.
-    const Turn* running = nullptr;
+    const Turn*   running  = nullptr;
+    std::size_t   finished = 0;
+    std::uint64_t newest   = 0;
     for (const Turn& turn : snapshot.turns) {
         if (turn.streaming) {
             running = &turn;
+        } else {
+            ++finished;
+            newest = std::max(newest, turn.revision);
         }
     }
+    // The shelf. A prompt is looked at from when it began, as each of its
+    // actions lands -- a file written, a command run -- and once more when
+    // it ends, so a page or a PDF is on the shelf as soon as it is made.
     if (running != nullptr) {
         if (!made_from_) {
             // A moment of slack: a file system that keeps whole seconds would
@@ -380,20 +461,22 @@ void App::persist_session() {
         }
         if (running->actions.size() > made_actions_) {
             made_actions_ = running->actions.size();
-            gather_made(false);
+            gather_made();
         }
     } else if (made_from_) {
-        gather_made(true);
+        gather_made();
+        made_from_.reset();
+        made_actions_ = 0;
     }
-    std::size_t   finished = 0;
-    std::uint64_t newest   = 0;
-    for (const Turn& turn : snapshot.turns) {
-        if (!turn.streaming) {
-            ++finished;
-            newest = std::max(newest, turn.revision);
-        }
+    bool changed = unsaved_ || finished != persisted_turns_ || newest != persisted_revision_;
+    if (running == nullptr) {
+        running_kept_ = {};
+    } else if (running->revision != running_kept_.revision) {
+        const bool acted = running->actions.size() != running_kept_.actions;
+        changed = changed || std::chrono::steady_clock::now() - running_kept_.at
+                                 >= (acted ? std::chrono::seconds(2) : std::chrono::seconds(10));
     }
-    if (finished == persisted_turns_ && newest == persisted_revision_) {
+    if (!changed) {
         return;
     }
     std::string error;
@@ -405,6 +488,10 @@ void App::persist_session() {
     }
     persisted_turns_    = finished;
     persisted_revision_ = newest;
+    unsaved_            = false;
+    if (running != nullptr) {
+        running_kept_ = {running->revision, running->actions.size(), std::chrono::steady_clock::now()};
+    }
 }
 
 void App::absorb_written_examples() {
@@ -460,7 +547,7 @@ std::string App::open_project(const std::filesystem::path& root) {
     }
 
     const Project project = Project::at(root);
-    persist_session();
+    put_away_session();
 
     store_ = std::make_unique<SessionStore>(project);
     engine_->set_project(project.root);
@@ -507,7 +594,7 @@ std::string App::open_scratchpad() {
 }
 
 void App::close_project() {
-    persist_session();
+    put_away_session();
     store_.reset();
     engine_->set_project({});
     engine_->reset_history();
@@ -716,7 +803,7 @@ void App::answer_trust(bool trusted) {
 // Actions
 // ---------------------------------------------------------------------------
 
-bool App::retry_turn(std::size_t index) {
+bool App::retry_turn(std::size_t index, std::optional<ExpertId> expert) {
     if (engine_->is_busy()) {
         return false;   // the buttons are not offered then; this is the belt to that brace
     }
@@ -736,7 +823,7 @@ bool App::retry_turn(std::size_t index) {
     }
     state_.truncate_turns(index);
     rebuild_history();
-    engine_->submit(prompt, std::nullopt, std::move(attachments));
+    engine_->submit(prompt, std::move(expert), std::move(attachments));
     return true;
 }
 
@@ -751,19 +838,7 @@ bool App::delete_turn(std::size_t index) {
 }
 
 void App::rebuild_history() {
-    const Snapshot snapshot = state_.snapshot();
-    std::vector<ChatMessage> history;
-    for (const Turn& turn : snapshot.turns) {
-        // The same rule the session resume uses: only exchanges that actually
-        // produced an answer go back to the expert. A failed or canceled turn
-        // in the context teaches it that not answering is a thing that happens
-        // here.
-        if (!turn.failed && !turn.canceled && !turn.reply.empty()) {
-            history.push_back({"user", attach::recalled(turn.attachments) + turn.prompt});
-            history.push_back({"assistant", turn.reply});
-        }
-    }
-    engine_->restore_history(std::move(history));
+    engine_->restore_history(history_of(state_.snapshot().turns));
 
     // The session file is written from the turn count, so a shorter transcript
     // has to reset it or the next save believes it has already stored turns
@@ -790,7 +865,7 @@ std::string App::open_session(const std::string& id) {
     // the turns back without the history would give an expert a transcript it
     // has no memory of, and it would answer the next question as though the
     // conversation had not happened.
-    persist_session();
+    put_away_session();
     state_.clear_turns();
     state_.set_session_usage(usage);
     for (Turn& turn : turns) {

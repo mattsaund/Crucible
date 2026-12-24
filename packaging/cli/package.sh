@@ -19,18 +19,20 @@ STAGE="$WORK/cruciblecli"
 
 cmake --install "$BUILD" --config Release --component cli --prefix "$STAGE" >/dev/null
 install -m 755 "$CLI" "$STAGE/bin/cruciblecli"
+# The licenses of the crates it is built from, which go wherever it does.
+install -m 644 "$(dirname "$0")/../../cli/NOTICES.txt" "$STAGE/NOTICES.txt"
 
 case "$(uname -s)" in
     Linux)
         # OpenMP's runtime is not on a minimal server, and the engine will not
         # start without it. The RPATH finds this copy first. The module is
         # what links it: the launcher in bin/ links nothing of llama.cpp's.
-        gomp="$(ldd "$STAGE/lib/crucible/libcrucible-engine-program.so" | awk '/libgomp/ {print $3}')"
-        if [ -z "$gomp" ]; then
+        # shellcheck source=packaging/linux/libgomp.sh
+        . "$(dirname "$0")/../linux/libgomp.sh"
+        if ! carry_libgomp "$STAGE/lib/crucible/libcrucible-engine-program.so" "$STAGE/lib/crucible"; then
             echo "error: the engine does not link OpenMP, or its module is not in lib/crucible" >&2
             exit 1
         fi
-        cp -L "$gomp" "$STAGE/lib/crucible/"
         ;;
     Darwin)
         # Installing rewrites each file's paths, which breaks the signature

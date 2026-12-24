@@ -310,13 +310,18 @@ void Downloads::run(const std::shared_ptr<Job>& job, std::filesystem::path model
     if (!model(job->download.repo, job->download.format, detail, error)) {
         return fail(error);
     }
-    const auto found = std::find_if(detail.options.begin(), detail.options.end(),
-                                    [&job](const Option& o) { return o.name == job->download.option; });
+    // A repository of MLX, Safetensors or OpenVINO is one option whatever it
+    // was called beside its siblings; what the others hold is told apart by name.
+    const bool whole = job->download.format == Format::Mlx || job->download.format == Format::Safetensors
+                    || job->download.format == Format::OpenVino;
+    const auto found = std::find_if(detail.options.begin(), detail.options.end(), [&](const Option& o) {
+        return o.repo == detail.listing.id && (whole || o.name == job->download.option);
+    });
     if (found == detail.options.end()) {
         return fail(job->download.option + " is not offered any more");
     }
     const Option option = *found;
-    const std::filesystem::path folder = destination(models_dir, option.repo);
+    const std::filesystem::path folder = destination(models_dir, option.repo, option.revision);
 
     // What is here already counts, and what is left has to fit.
     std::uint64_t present = 0;
@@ -361,7 +366,7 @@ void Downloads::run(const std::shared_ptr<Job>& job, std::filesystem::path model
                 when = t;
             }
         };
-        if (!fetch(file_url(option.repo, file.path), to, file.bytes, file.sha256, progress, stop, error)) {
+        if (!fetch(file_url(option.repo, file.path, option.revision), to, file.bytes, file.sha256, progress, stop, error)) {
             if (job->canceled.load()) {
                 // Canceled is not paused: what it fetched goes.
                 for (const File& each : option.files) {

@@ -25,15 +25,16 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "crucible/llm/chat_model.hpp"
 
-struct llama_batch;
 
 namespace crucible {
 
+class Batch;
 class LoadedModel;
 struct ModelShape;
 
@@ -52,11 +53,22 @@ public:
     /// One question: what LoadedModel::chat takes, owned, and where the
     /// answer goes. `sink` and `done` are called on the thread that decodes,
     /// `done` once, whether the answer finished, was stopped or failed.
+    ///
+    /// A reply comes on `sink.on_text` as the model writes it, for whoever
+    /// asked to sort. One that only the model's own template can read
+    /// (LoadedModel::by_its_template) comes on `sink.on_reasoning` instead,
+    /// markers and all, and its answer alone on `on_text` once it is over.
     struct Ask {
         std::vector<ChatMessage>        messages;
         ModelParams                     params;
         ChatSink                        sink;
         std::function<void(ChatResult)> done;
+
+        /// How hard to think, as ChatRequest has it. A thinking block the
+        /// prompt opens for it is handed on as the start tag the model would
+        /// have written, so that whoever sorts the reply knows where it
+        /// begins.
+        std::string effort = {};
     };
 
     /// Answers from `model`, `slots` at a time: no more than the context
@@ -95,7 +107,7 @@ private:
 
     /// One pass over the slots: read, then sample each one that has
     /// something to say. False when the decode failed or was stopped.
-    bool pass(llama_batch& batch, std::size_t room);
+    bool pass(Batch& batch, std::size_t room);
 
     /// The answer in `slot` is over: its sequence cleared, `done` told.
     void finish(Slot& slot);

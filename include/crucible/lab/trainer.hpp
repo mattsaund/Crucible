@@ -162,7 +162,7 @@ public:
     /// a run is already going, with `error` saying which.
     ///
     /// `convert_script` and `quantize_bin` are llama.cpp's exporter and
-    /// quantizer. Both may be empty: the run then stops at a Huggingface
+    /// quantizer. Both may be empty: the run then stops at a Hugging Face
     /// model directory and says so, which is a result, just not a file.
     ///
     /// `export_dir` is where the finished GGUF is put -- the models directory,

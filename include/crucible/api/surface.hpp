@@ -34,6 +34,7 @@
 #include <mutex>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -204,11 +205,12 @@ public:
         return "conversations cannot be deleted from here";
     }
 
-    /// Ask a turn again, or take it off the transcript.
+    /// Ask a turn again, of this expert or of whoever the delegator picks,
+    /// or take it off the transcript.
     ///
     /// Both rewrite what the expert can see as well as what is on screen, and
     /// both refuse while the engine is busy. False when this host cannot.
-    virtual bool retry_turn(std::size_t) { return false; }
+    virtual bool retry_turn(std::size_t, std::optional<ExpertId>) { return false; }
     virtual bool delete_turn(std::size_t) { return false; }
 
     // --- trying a fine-tune before keeping it ------------------------------
@@ -251,6 +253,9 @@ public:
 struct Prepared {
     /// True when the answer may be worked out on any thread.
     bool background = false;
+
+    /// What was asked for, to name it by when it took too long.
+    std::string name;
 
     /// Everything else, which is nobody's business but the surface's.
     struct Impl;
@@ -361,6 +366,16 @@ public:
     /// cannot reach the session by accident: it is never handed one.
     Prepared    prepare(std::string_view request);
     std::string run(const Prepared& prepared);
+
+    /// `run`, for an action, with the slow end of it left over: a file to
+    /// copy, gigabytes to delete. `text` is the answer, unless there is a
+    /// `rest`, and then that is what gives it, called once and on any thread.
+    /// `run` does both where it is called.
+    struct Started {
+        std::string                  text;
+        std::function<std::string()> rest;
+    };
+    Started start(const Prepared& prepared);
 
     /// The state an interface draws, as JSON text: the engine's snapshot and
     /// what the session knows that the engine does not.

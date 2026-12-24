@@ -65,7 +65,7 @@ bool fetch(const std::string& url, std::string& body, std::string& error) {
 
     util::http::Response response = util::http::send(request);
     if (!response.ok()) {
-        error = "Huggingface could not be reached (" + response.reason() + ")";
+        error = "Hugging Face could not be reached (" + response.reason() + ")";
         return false;
     }
     body = std::move(response.body);

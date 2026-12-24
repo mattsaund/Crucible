@@ -77,15 +77,22 @@ struct ChatRequest {
     /// or empty to leave it to the model. Each model is sent the nearest level
     /// it takes (reasoning::nearest).
     ///
-    /// Here rather than in the system prompt because the two kinds of model
-    /// want it in different places. A local one reads it as a line of the
-    /// prompt, which the engine writes; a provider takes it as a field of the
-    /// request, and a stray "Reasoning: high" in its system prompt is noise.
+    /// Here rather than in the system prompt because each kind of model wants
+    /// it in a place of its own. One on this machine is told through its chat
+    /// template, which writes it where the model was trained to read it (see
+    /// LoadedModel::chat). A provider takes it as a field of the request. A
+    /// stray "Reasoning: high" in the system prompt of either is noise.
     std::string_view effort;
 
     /// Whether a model that can think or not should: "on", "off", or empty
     /// for its own default. Not sent to a model that cannot be switched.
     std::string_view thinking = {};
+
+    /// The last message ends in a question that is not part of the
+    /// conversation: what the next step is, asked in passing. The next prompt
+    /// parts from this one where it began, so a model whose cache cannot be cut
+    /// keeps its place there.
+    bool passing = false;
 };
 
 /// Where an answer goes as it arrives.
@@ -123,7 +130,15 @@ struct ChatResult {
     /// an answer and must not be left on screen as one. A model that declines
     /// partway through has not half-answered.
     bool discard_partial = false;
+
+    /// Set with `error` when the model's context does not hold the prompt: how
+    /// long that is, in tokens. Nothing was asked, and a shorter one can be.
+    int too_long = 0;
 };
+
+struct OpenChat;         // these three are open_chat.hpp's
+struct OpenChatSink;
+struct OpenChatResult;
 
 class ChatModel {
 public:
@@ -166,6 +181,23 @@ public:
     /// The levels it takes and whether its thinking can be switched, as well
     /// as it is known. See llm/reasoning.hpp.
     virtual reasoning::Profile reasoning() const { return {}; }
+
+    /// Whether it can be offered tools in the format it was trained to call
+    /// them in, through open_chat. One that cannot is told in words to write
+    /// a line for each, see tools/workshop.hpp.
+    virtual bool speaks_tools() { return false; }
+
+    /// Whether it is offered them for work alone, and told in words when all
+    /// it is asked is a question. See detail::turns_questions_down.
+    virtual bool tools_for_work_only() { return false; }
+
+    /// Whether an expert is better told in words all the same: with tools on
+    /// offer the runtime hands a reply on only once it is whole.
+    virtual bool wants_lines() const { return false; }
+
+    /// Answer a conversation in OpenAI's shape, tools and all. Refused by a
+    /// model that does not speak them.
+    virtual OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink);
 };
 
 }  // namespace crucible

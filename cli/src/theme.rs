@@ -3,7 +3,7 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier, Style};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -23,6 +23,8 @@ pub struct Palette {
     pub add_bg: Color,
     pub del_bg: Color,
     pub code_bg: Color,
+    /// A comment in code.
+    pub comment: Color,
 }
 
 const fn rgb(v: u32) -> Color {
@@ -46,6 +48,7 @@ const DARK: Palette = Palette {
     add_bg: rgb(0x12301F),
     del_bg: rgb(0x3A1A18),
     code_bg: rgb(0x141417),
+    comment: rgb(0x6E6E76),
 };
 
 const LIGHT: Palette = Palette {
@@ -65,24 +68,130 @@ const LIGHT: Palette = Palette {
     add_bg: rgb(0xDDF3E4),
     del_bg: rgb(0xFBE3E0),
     code_bg: rgb(0xF6F6F8),
+    comment: rgb(0x7A7A82),
 };
 
-static LIGHT_ON: AtomicBool = AtomicBool::new(false);
+impl Palette {
+    /// The same on a terminal whose window is another color: what is quiet,
+    /// raised or behind a change is as far from it as it is from the app's
+    /// own. On Konsole's gray, the band of the row chosen was the color of
+    /// the window, and a menu was darker than what it was over.
+    fn on(self, window: [u8; 3]) -> Palette {
+        let Color::Rgb(r, g, b) = self.ink else { return self };
+        let own = [r, g, b];
+        let moved = |color: Color| -> Color {
+            let Color::Rgb(r, g, b) = color else { return color };
+            let [r, g, b] = [(r, 0), (g, 1), (b, 2)].map(|(v, i)| {
+                let share = |v: u8, there: u8, own: u8| (u16::from(v) * u16::from(there) / u16::from(own)) as u8;
+                if own[i] == 255 {
+                    share(v, window[i], 255)
+                } else {
+                    // The same part of the way from the window to white. One
+                    // darker than the app's is as good as the app's.
+                    255 - share(255 - v, 255 - window[i].max(own[i]), 255 - own[i])
+                }
+            });
+            Color::Rgb(r, g, b)
+        };
+        Palette {
+            raised: moved(self.raised),
+            hover: moved(self.hover),
+            edge: moved(self.edge),
+            dim: moved(self.dim),
+            faint: moved(self.faint),
+            add_bg: moved(self.add_bg),
+            del_bg: moved(self.del_bg),
+            code_bg: moved(self.code_bg),
+            comment: moved(self.comment),
+            ..self
+        }
+    }
+}
 
-pub fn set_light(on: bool) {
-    LIGHT_ON.store(on, Ordering::Relaxed);
+/// The terminal's own window: whether it is a light one, and its color where
+/// it says.
+#[derive(Clone, Copy, Default)]
+pub struct Window {
+    pub light: bool,
+    pub color: Option<[u8; 3]>,
+}
+
+impl Window {
+    pub fn of(color: [u8; 3]) -> Window {
+        let [r, g, b] = color.map(f64::from);
+        Window { light: 0.2126 * r + 0.7152 * g + 0.0722 * b > 127.5, color: Some(color) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Look {
+    window: Window,
+    light: bool,
+    palette: Palette,
+}
+
+thread_local! {
+    /// How everything is drawn now, by the one thread that draws.
+    static LOOK: Cell<Look> = const { Cell::new(Look { window: Window { light: false, color: None }, light: false, palette: DARK }) };
+}
+
+/// What the terminal's window turned out to be. Before anything is drawn.
+pub fn begin(window: Window) {
+    LOOK.set(Look { window, ..LOOK.get() });
+    choose("");
+}
+
+/// Draw everything in the "light" theme from now on, in the "dark" one, or in
+/// whichever goes with the terminal. True when that is another than it was.
+pub fn choose(theme: &str) -> bool {
+    let Look { window, light: before, .. } = LOOK.get();
+    let light = match theme {
+        "light" => true,
+        "dark" => false,
+        _ => window.light,
+    };
+    let own = if light { LIGHT } else { DARK };
+    // The other one's window is painted, in its own color: see paint().
+    let palette = window.color.filter(|_| light == window.light).map_or(own, |color| own.on(color));
+    LOOK.set(Look { window, light, palette });
+    light != before
 }
 
 pub fn is_light() -> bool {
-    LIGHT_ON.load(Ordering::Relaxed)
+    LOOK.get().light
 }
 
-pub fn p() -> &'static Palette {
-    if is_light() {
-        &LIGHT
-    } else {
-        &DARK
+/// The color of the window everything is drawn on, as far as it is known.
+pub fn window() -> [u8; 3] {
+    let look = LOOK.get();
+    match (look.window.color, look.palette.ink) {
+        (Some(color), _) if look.light == look.window.light => color,
+        (_, Color::Rgb(r, g, b)) => [r, g, b],
+        _ => [0; 3],
     }
+}
+
+/// Everything in the frame that was left to the terminal's own colors, for a
+/// theme that is not the terminal's: dark words on a dark window are not
+/// there to be read.
+pub fn paint(buffer: &mut Buffer) {
+    let look = LOOK.get();
+    if look.light == look.window.light {
+        return;
+    }
+    for cell in &mut buffer.content {
+        if cell.bg == Color::Reset {
+            // The color of words on a band is that of the window under it.
+            cell.bg = p().ink;
+        }
+        if cell.fg == Color::Reset {
+            cell.fg = p().text;
+        }
+    }
+}
+
+pub fn p() -> Palette {
+    LOOK.get().palette
 }
 
 pub fn fg(color: Color) -> Style {
@@ -169,5 +278,65 @@ pub fn downgrade(buffer: &mut Buffer) {
     for cell in &mut buffer.content {
         cell.fg = nearest(cell.fg);
         cell.bg = nearest(cell.bg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How far apart two colors are to the eye, as the web's rules for it
+    /// measure it: 1 for the same color, 21 for black on white.
+    fn contrast(a: Color, b: Color) -> f64 {
+        let light = |color: Color| {
+            let Color::Rgb(r, g, b) = color else { panic!("a color of the terminal's own") };
+            let [r, g, b] = [r, g, b].map(|v| f64::from(v) / 255.0).map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn what_is_quiet_or_raised_shows_on_any_window() {
+        // Konsole's, a black one, Solarized, Dracula, Gruvbox and an indigo,
+        // then white, Konsole's light one and Solarized's.
+        let dark = [[0x23, 0x26, 0x27], [0, 0, 0], [0, 0x2B, 0x36], [0x28, 0x2A, 0x36], [0x28, 0x28, 0x28], [8, 5, 43]];
+        let light = [[255, 255, 255], [0xEF, 0xF0, 0xF1], [0xFD, 0xF6, 0xE3]];
+        for (own, windows) in [(DARK, &dark[..]), (LIGHT, &light[..])] {
+            for &window in windows {
+                let on = own.on(window);
+                let window = Color::Rgb(window[0], window[1], window[2]);
+                let parts = |p: &Palette| [p.raised, p.hover, p.edge, p.faint, p.dim, p.comment, p.code_bg, p.add_bg, p.del_bg];
+                for (i, (here, there)) in parts(&own).into_iter().zip(parts(&on)).enumerate() {
+                    let (designed, got) = (contrast(here, own.ink), contrast(there, window));
+                    assert!(got > 1.0 + (designed - 1.0) * 0.75, "{i} on {window:?}: {got:.2}, and {designed:.2} on the app's");
+                }
+                // The words on a band are still words.
+                assert!(contrast(on.text, on.hover) > 7.0 && contrast(on.dim, on.raised) > 3.5, "{window:?}");
+            }
+        }
+        // The app's own window changes nothing.
+        assert_eq!(DARK.on([8, 8, 10]).hover, DARK.hover);
+        assert_eq!(DARK.on([0, 0, 0]).faint, DARK.faint, "nor does a darker one");
+        assert_eq!(LIGHT.on([255, 255, 255]).edge, LIGHT.edge);
+    }
+
+    #[test]
+    fn a_theme_that_is_not_the_terminals_brings_its_window() {
+        begin(Window { light: false, color: Some([0x23, 0x26, 0x27]) });
+        assert!(!is_light() && window() == [0x23, 0x26, 0x27]);
+        assert_ne!(p().hover, DARK.hover);
+        assert!(!choose("dark"), "it is that already");
+        assert!(choose("light"));
+        assert!(is_light() && window() == [255, 255, 255]);
+        assert_eq!(p().hover, LIGHT.hover);
+        let mut frame = Buffer::empty(ratatui::layout::Rect::new(0, 0, 1, 1));
+        paint(&mut frame);
+        assert_eq!((frame[(0, 0)].bg, frame[(0, 0)].fg), (LIGHT.ink, LIGHT.text));
+        assert!(choose("system"));
+        let mut frame = Buffer::empty(ratatui::layout::Rect::new(0, 0, 1, 1));
+        paint(&mut frame);
+        assert_eq!(frame[(0, 0)].bg, Color::Reset, "the terminal's own");
     }
 }

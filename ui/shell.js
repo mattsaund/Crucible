@@ -70,6 +70,24 @@ function expertName(id) {
   return seat ? seat.name : id;
 }
 
+/// What a model's format is called, as Crucible names them.
+const FORMAT_NAMES = { gguf: 'GGUF', mlx: 'MLX', safetensors: 'Safetensors', exl3: 'EXL3', litert: 'LiteRT',
+                       openvino: 'OpenVINO' };
+const formatName = (format) => FORMAT_NAMES[format || 'gguf'] || String(format).toUpperCase();
+const isGguf = (m) => (m.format || 'gguf') === 'gguf';
+/// Why nothing here runs that model, or nothing when something does.
+const cannotRun = (m) => (state.models && state.models.cannot && state.models.cannot[m.format || 'gguf']) || m.cannot || '';
+
+/// The model in the folder a seat names: by its name there, by its path, or
+/// by a bare file name the folder has in a subfolder, which is what the seat
+/// loads (config's resolve_model_ref looks for it).
+function inFolder(named) {
+  const files = state.models ? state.models.models : [];
+  if (!named) return null;
+  return files.find((m) => m.name === named || m.path === named)
+      || (!/[\\/]/.test(named) && files.find((m) => m.name.split('/').pop() === named)) || null;
+}
+
 /// A dropdown of everything a seat can be pointed at.
 ///
 /// The models folder, and then each provider's models. One folder on purpose:
@@ -81,30 +99,26 @@ function expertName(id) {
 /// otherwise, which `splitModel` takes apart again.
 function modelSelect(selected, provider, extra, localOnly) {
   const files = state.models ? state.models.models : [];
-  const known = new Set(files.flatMap((m) => [m.name, m.path]));
-  // A bare name the folder has in a subfolder is that file: what the seat
-  // loads (config's resolve_model_ref looks for it), so what it shows.
-  const moved = !provider && selected && !known.has(selected) && !/[\\/]/.test(selected)
-    ? files.find((m) => m.name.split('/').pop() === selected) : null;
-  const chosen = provider ? `${provider}|${selected}` : moved ? moved.name : (selected || '');
+  const here = provider ? null : inFolder(selected);
+  const chosen = provider ? `${provider}|${selected}` : here ? here.name : (selected || '');
   const option = (value, label, title) =>
     `<option value="${escape(value)}"${value === chosen ? ' selected' : ''}${
       title ? ` title="${escape(title)}"` : ''}>${escape(label)}</option>`;
 
   let html = option('', '(none)');
-  // An MLX model is offered wherever MLX runs, the delegator's menu included,
-  // since it routes in a helper of its own (src/llm/mlx_delegator.hpp). One
-  // this machine cannot run is listed all the same, so it is plain that it
-  // was found, and a Mac's folder of MLX models does not read as an empty one.
-  const mlxWhy = state.models ? state.models.mlx_unavailable || '' : '';
-  if (files.length) {
-    html += `<optgroup label="Models folder">${files.map((m) => {
-      if (m.format !== 'mlx') return option(m.name, `${m.name} (${bytes(m.bytes)})`);
-      const why = mlxWhy ? 'cannot run here' : '';
-      const usable = !why || m.name === chosen;
-      return `<option value="${escape(m.name)}"${m.name === chosen ? ' selected' : ''}${usable ? '' : ' disabled'}
-          title="${escape(mlxWhy || 'An MLX model, answered by MLX on this machine')}">${
-          escape(`${m.name} (MLX, ${bytes(m.bytes)})${why ? `, ${why}` : ''}`)}</option>`;
+  // One nothing here can run is listed all the same, so it is plain that it
+  // was found, and a folder of them does not read as an empty one. The
+  // delegator is llama.cpp's or MLX's (src/llm/mlx_delegator.hpp), and so its
+  // menu has what those read.
+  const offered = files.filter((m) => !localOnly || isGguf(m) || m.format === 'mlx' || m.name === chosen);
+  if (offered.length) {
+    html += `<optgroup label="Models folder">${offered.map((m) => {
+      if (isGguf(m)) return option(m.name, `${m.name} (${bytes(m.bytes)})`);
+      const why = cannotRun(m);
+      return `<option value="${escape(m.name)}"${m.name === chosen ? ' selected' : ''}${
+          !why || m.name === chosen ? '' : ' disabled'}${why ? ` title="${escape(why)}"` : ''}>${
+          escape(`${m.name} (${formatName(m.format)}, ${bytes(m.bytes)})${
+            why ? (m.format === 'mlx' ? ', cannot run here' : ', needs a runtime') : ''}`)}</option>`;
     }).join('')}</optgroup>`;
   }
   // `localOnly` is for the delegator, which has to be a model on this machine.
@@ -120,7 +134,7 @@ function modelSelect(selected, provider, extra, localOnly) {
   // one folder, or since moved. Still offered, so the dropdown shows what is
   // configured rather than quietly showing "(none)". Said to be missing only
   // once the folder has been read.
-  if (selected && !provider && !known.has(selected) && !moved) {
+  if (selected && !provider && !here) {
     html += option(selected, state.models ? `${fileName(selected)}  (not in the models folder)` : fileName(selected));
   }
   // The same for a provider's model while the providers are still being
@@ -170,9 +184,6 @@ function topView() {
   // so that the tabs do not move under the pointer going from one to another.
   const unseen = chat ? '' : ' unseen';
   const away = chat ? '' : ' tabindex="-1"';
-  // What the program last said, in every view. Hovered, the last few things.
-  const saying = statusLine();
-  const lately = state.error || (s.notices || []).slice(-6).join('\n') || saying;
   const tabs = TABS.map(([view, label, tip]) =>
     `<button data-act="view" data-view="${view}" title="${tip}"
              aria-current="${state.view === view}">${label}</button>`).join('');
@@ -189,9 +200,16 @@ function topView() {
   // words: the seat's, the delegator's, or turning where nothing measures it,
   // as when it waits for memory. A load chosen from the box under the
   // conversation as much as one for a reply.
-  const loading = !state.error && s.mood === 'loading';
-  const seat = loading ? (s.experts || []).find((e) => e.phase === 'loading') : null;
-  const figure = seat ? seat.progress : loading && s.delegator_progress !== undefined ? s.delegator_progress : -1;
+  const now = { text: statusLine(), loading: !state.error && s.mood === 'loading' };
+  const seat = now.loading ? (s.experts || []).find((e) => e.phase === 'loading') : null;
+  now.figure = seat ? seat.progress : now.loading && s.delegator_progress !== undefined ? s.delegator_progress : -1;
+  // What the program last said, in every view. While a prompt is worked it
+  // changes with every step, and is held still long enough to be read (see
+  // steadily). Anything else, an error above all, is said at once.
+  if (!s.busy || state.error || s.mood === 'error') sayAfresh('top');
+  const { text: saying, loading, figure } = steadily('top', now.text, now);
+  // Hovered, the last few things.
+  const lately = state.error || (s.notices || []).slice(-6).join('\n') || saying;
   return `
     <button class="icon${unseen}" data-act="fold" aria-expanded="${sideShown()}"${away}
             title="Show or hide the side menu" aria-label="Show or hide the side menu">${ICONS.fold}</button>
@@ -692,7 +710,11 @@ function firstSnapshot() {
   });
 }
 
+/// Whether the window has pushed a state yet.
+let pushed = false;
+
 window.crucibleSnapshot = (snapshot) => {
+  pushed = true;
   // The large parts the window left out as the same as last time: an edit
   // waiting, a benchmark run (api::PageParts). The page keeps the ones it has.
   for (const key of snapshot.same || []) {
@@ -767,8 +789,13 @@ function start() {
       firstSnapshot(), call('config'), call('prefs').catch(() => ({}))]);
     remember.saved = prefs && typeof prefs === 'object' ? prefs : {};
     recall();
-    state.snapshot = snapshot;
+    // Unless a push came while this was on its way: it is the newer.
+    if (!pushed) state.snapshot = snapshot;
     state.config = config;
+    // Once the window is drawn: the fonts a chat will want, and then what the
+    // menus will want to know.
+    setTimeout(warmFonts, 120);
+    setTimeout(readAheadProfiles, 1200);
     trustWatch();
     // The expert the box was left on, told to the engine now rather than
     // with the first prompt: until then it took the delegator to be wanted.

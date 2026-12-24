@@ -41,15 +41,18 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <exception>
 #include <fstream>
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <thread>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <utility>
 
 #include "crucible/tools/computer.hpp"
@@ -236,11 +239,13 @@ bool is_fence(const std::string& line) {
     return trimmed.rfind("```", 0) == 0 || trimmed.rfind("~~~", 0) == 0;
 }
 
-/// The fence a line is: its character and how many of it, and whether
-/// anything follows -- a language, "```bash" -- or it is bare.
+/// The fence a line is: its character and how many of it, how far in it
+/// starts, and whether anything follows -- a language, "```bash" -- or it is
+/// bare.
 struct Fence {
     char        mark   = '\0';
     std::size_t length = 0;
+    std::size_t indent = 0;
     bool        bare   = false;
 };
 
@@ -257,6 +262,7 @@ Fence fence_of(const std::string& line) {
     if (run >= 3) {
         fence.mark   = trimmed.front();
         fence.length = run;
+        fence.indent = line.find(trimmed.front());
         fence.bare   = run == trimmed.size();
     }
     return fence;
@@ -303,25 +309,161 @@ Marker marker_of(const std::string& line) {
         return Marker::None;
     }
     const std::string word = format::to_lower(trim(text.substr(run)));
-    if (first == '<' && (word == "search" || word == "find" || word == "original" || search_line_of(word) > 0)) {
+    if (first == '<' && (word == "search" || word == "find" || word == "original" || word == "head"
+                         || search_line_of(word) > 0)) {
         return Marker::Search;
     }
     if (first == '=' && word.empty()) {
         return Marker::Divider;
     }
-    if (first == '>' && (word == "replace" || word == "updated")) {
+    // "<<<<<<< REPLACE" over the new lines, where ======= belongs.
+    if (first == '<' && (word == "replace" || word == "updated")) {
+        return Marker::Divider;
+    }
+    // With no word after it, or another: ">>>>>>> SEARCH", and git's own, a branch.
+    if (first == '>' && word.find_first_of(" \t") == std::string::npos) {
         return Marker::Replace;
     }
     return Marker::None;
 }
 
+/// Whether what comes after the line before `next` is an edit's blocks, with or
+/// without a fence round them.
+bool opens_a_block(const std::vector<std::string>& lines, std::size_t next) {
+    const auto said = [&lines](std::size_t at) {
+        while (at < lines.size() && trim(lines[at]).empty()) {
+            ++at;
+        }
+        return at;
+    };
+    next = said(next);
+    if (next < lines.size() && is_fence(lines[next])) {
+        next = said(next + 1);
+    }
+    return next < lines.size() && marker_of(lines[next]) == Marker::Search;
+}
+
+/// Whether a line that opens with a verb only says something. "EDIT: Added a
+/// short note about the summary." is how a small model reports the edit it has
+/// made, and "STOP: Nothing further is needed." how it finishes. Taken for calls
+/// they failed, each a word off the last, fifty-seven times in one prompt.
+///
+/// `next` is the line after it. With a block or a fence there it is a call whose
+/// path went wrong, and is told so.
+bool only_says(const ToolCall& call, const std::vector<std::string>& lines, std::size_t next) {
+    std::istringstream in(call.argument);
+    std::size_t words = 0;
+    for (std::string word; in >> word;) {
+        ++words;
+    }
+    if (call.kind == ToolKind::Stop || call.kind == ToolKind::Logs) {
+        return words >= 3;   // and a process is named in one
+    }
+    if (call.kind != ToolKind::Edit && call.kind != ToolKind::Write) {
+        return false;
+    }
+    if (words < 3 || (words < 6 && std::strchr(".!?", call.argument.back()) == nullptr)) {
+        return false;
+    }
+    while (next < lines.size() && trim(lines[next]).empty()) {
+        ++next;
+    }
+    return next >= lines.size()
+        || (!is_fence(lines[next]) && trim(lines[next]) != "<<<" && marker_of(lines[next]) == Marker::None);
+}
+
+/// Whether a file called `path` has fenced blocks of its own in it as a rule:
+/// Markdown, or words with no format named.
+bool holds_fences(const std::string& path) {
+    const std::string kind = format::to_lower(std::filesystem::path(path).extension().string());
+    return kind.empty() || kind == ".md" || kind == ".markdown" || kind == ".mdx" || kind == ".rst"
+        || kind == ".txt" || kind == ".adoc";
+}
+
+/// The file a line is only the name of, as a model heads the next one:
+/// "README.md", "**README.md**", "### `README.md`:". Empty for any other line.
+std::string only_a_name(const std::string& line) {
+    std::string name = trim(line);
+    const std::size_t from = name.find_first_not_of("#*`- \t");
+    const std::size_t to   = name.find_last_not_of("*`: \t");
+    if (from == std::string::npos || to == std::string::npos || to < from) {
+        return {};
+    }
+    name = name.substr(from, to - from + 1);
+    const std::size_t dot = name.rfind('.');
+    if (dot == std::string::npos || dot == 0 || name.size() - dot < 2 || name.size() - dot > 9
+        || !plausible_path(name)) {
+        return {};
+    }
+    return std::all_of(name.begin() + static_cast<std::ptrdiff_t>(dot) + 1, name.end(),
+                       [](unsigned char c) { return std::isalnum(c) != 0; })
+                   && std::isalpha(static_cast<unsigned char>(name[dot + 1])) != 0
+               ? name
+               : std::string();
+}
+
+/// Whether `line` starts with READ's number: digits and a tab.
+bool read_numbered(std::string_view line) {
+    std::size_t at = 0;
+    while (at < line.size() && line[at] == ' ') {
+        ++at;
+    }
+    const std::size_t digits = at;
+    while (at < line.size() && std::isdigit(static_cast<unsigned char>(line[at])) != 0) {
+        ++at;
+    }
+    return at > digits && at - digits <= 6 && at < line.size() && line[at] == '\t';
+}
+
+/// The next line with anything on it, from `at`. Past the end when there is none.
+std::size_t next_said(const std::vector<std::string>& lines, std::size_t at) {
+    while (at < lines.size() && trim(lines[at]).empty()) {
+        ++at;
+    }
+    return at;
+}
+
+/// Whether what follows a closing fence is another call: the next file, or a
+/// command to try this one with. `from` is the line after that fence, and only
+/// what comes before the next one is looked at.
+bool another_call(const std::vector<std::string>& lines, std::size_t from) {
+    const std::size_t first = next_said(lines, from);
+    for (std::size_t at = first; at < lines.size() && fence_of(lines[at]).length == 0; ++at) {
+        std::string argument;
+        std::string shell;
+        switch (verb_of(lines[at], argument, shell)) {
+        case ToolKind::Write:
+        case ToolKind::Edit:
+            if (plausible_path(argument)) {
+                return true;
+            }
+            break;
+        case ToolKind::Run:
+        case ToolKind::Python:
+        case ToolKind::Read:
+        case ToolKind::List:
+        case ToolKind::Start:
+        case ToolKind::Render:
+        case ToolKind::Screenshot:
+            if (at == first) {
+                return true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
 /// Collect a verb's body, starting at `index` (the line after the verb).
+/// `blocks` says the file may have fenced blocks of its own: see holds_fences.
 ///
 /// Three shapes are accepted, because models produce all three whatever they
 /// are told: a ``` fence, an explicit `<<<`/`>>>` pair, and -- when neither is
 /// there -- everything up to the next verb or the end. The fence is first
 /// because it is what a model reaches for by reflex.
-std::string collect_body(const std::vector<std::string>& lines, std::size_t& index) {
+std::string collect_body(const std::vector<std::string>& lines, std::size_t& index, bool blocks) {
     while (index < lines.size() && trim(lines[index]).empty()) {
         ++index;
     }
@@ -348,12 +490,37 @@ std::string collect_body(const std::vector<std::string>& lines, std::size_t& ind
         // an odd one out is the body's end. With none left over the body has
         // no end of its own and runs to the end of the reply, as GPT OSS
         // writes one, leaving its last fence off.
+        //
+        // Unless another call comes after it. Two files in one reply have as
+        // many fences as one with a block inside, and the second was written
+        // into the first, call and all: LFM2 does it whenever it is asked for
+        // two, and then spent its rounds taking it out again.
+        //
+        // And code has no block of its own but in a comment, which is set in
+        // from where the code starts. A fence no further in than the one it
+        // opened with ends it, whatever the reply goes on to show.
         std::vector<std::size_t> loose;
+        std::optional<std::size_t> ended;
         int inside = 0;
         for (std::size_t at = index; at < lines.size(); ++at) {
             const Fence fence = fence_of(lines[at]);
             if (fence.length == 0 || fence.mark != open.mark) {
                 continue;
+            }
+            if (inside == 0 && loose.size() % 2 == 0) {
+                // Its own closing fence left off, and the next file's opening
+                // here: the body was over before the line that names that.
+                std::size_t before = at;
+                while (before > index && trim(lines[before - 1]).empty()) {
+                    --before;
+                }
+                std::string argument;
+                std::string shell;
+                if (before > index && verb_of(lines[before - 1], argument, shell) == ToolKind::Write
+                    && plausible_path(argument)) {
+                    ended = before - 1;
+                    break;
+                }
             }
             if (!fence.bare) {
                 ++inside;
@@ -361,13 +528,17 @@ std::string collect_body(const std::vector<std::string>& lines, std::size_t& ind
                 --inside;
             } else if (fence.length >= open.length) {
                 loose.push_back(at);
+                if (loose.size() % 2 == 1
+                    && (another_call(lines, at + 1) || (!blocks && fence.indent <= open.indent))) {
+                    break;
+                }
             }
         }
-        const std::size_t end = loose.size() % 2 == 1 ? loose.back() : lines.size();
+        const std::size_t end = ended ? *ended : loose.size() % 2 == 1 ? loose.back() : lines.size();
         for (; index < end; ++index) {
             append(lines[index]);
         }
-        if (index < lines.size()) {
+        if (!ended && index < lines.size()) {
             ++index;  // the closing fence
         }
         return body;
@@ -535,21 +706,72 @@ ToolResult failure(std::string message) {
     return result;
 }
 
-/// Why `path` cannot be used, and how to write it so it can when it was
-/// written from the top of the disk: "/index.html" is how a small model writes
-/// a file at the top of the project. Told only that it was outside the
-/// project, LFM2.5 said it had made the file anyway.
-std::string outside(const std::string& path) {
-    std::string said = path + " is outside the project";
-    if (!path.empty() && (path.front() == '/' || path.front() == '\\')) {
-        const std::size_t from = path.find_first_not_of("/\\");
-        if (from != std::string::npos) {
-            said += ". Paths are relative to the project: write " + path.substr(from) + ", not " + path;
+/// The part of `written`, a path from the top of the disk, that is a path in
+/// the project at `base`. A small model thinks of the project as the top of
+/// the disk and writes /index.html, /src/app.js or /budget/app.js for it, or
+/// makes up a place for it, /project/app.js or /home/user/app.js, every time,
+/// however often it is told. Empty when it is the project itself. `made_up`
+/// says whether the disk has no such place, and no system has it there: on
+/// Windows /etc/hosts is still not a file of the project.
+std::filesystem::path below_project(const std::filesystem::path& base, const std::filesystem::path& written,
+                                    bool& made_up) {
+    std::vector<std::filesystem::path> parts;
+    for (const std::filesystem::path& part : written.relative_path()) {
+        if (!part.empty()) {
+            parts.push_back(part);
         }
     }
-    return said;
+    const auto is_one_of = [](const std::filesystem::path& part, std::initializer_list<const char*> names) {
+        return std::find(names.begin(), names.end(), part) != names.end();
+    };
+    std::error_code   ec;
+    std::size_t       at   = 0;
+    const std::size_t home = parts.size() > 2 && is_one_of(parts[0], {"home", "Users", "mnt", "path"}) ? 2 : 0;
+    made_up                = !parts.empty()
+           && !is_one_of(parts[0], {"etc", "usr", "var", "tmp", "bin", "sbin", "lib", "lib64", "opt", "dev", "proc", "sys",
+                                    "run", "srv", "root", "boot", "private", "System", "Library", "Applications",
+                                    "Volumes", "Windows"})
+           && !std::filesystem::exists(home > 0 ? written.root_path() / parts[0] / parts[1] : written.root_path() / parts[0], ec);
+    while (at < parts.size() && !std::filesystem::is_directory(base / parts[at], ec)) {
+        if (at == 0 && home > 0) {
+            at = home;
+        } else if (parts[at] == base.filename() || is_one_of(parts[at], {"project", "workspace", "repo"})) {
+            ++at;
+        } else {
+            break;
+        }
+    }
+    std::filesystem::path below;
+    for (; at < parts.size(); ++at) {
+        below /= parts[at];
+    }
+    return below;
 }
 
+/// Why `path` cannot be used, and how to write it so it can when it was
+/// written from the top of a disk that has no such thing. Told only that it was
+/// outside the project, LFM2.5 said it had made the file anyway. `folder` says
+/// that it was to be one.
+std::string outside(const std::filesystem::path& root, const std::string& path, bool folder = false) {
+    const std::string           said = path + " is outside the project";
+    const std::filesystem::path written(path);
+    std::error_code             ec;
+    const bool                  top = written == written.root_path();
+    if (!written.has_root_directory() || (!top && std::filesystem::exists(written, ec))) {
+        return said;
+    }
+    bool                  made_up = false;
+    std::filesystem::path below   = below_project(root, written, made_up);
+    if (!below.empty() && !made_up && !std::filesystem::is_directory(root / *below.begin(), ec)) {
+        below = folder ? std::filesystem::path() : below.filename();   // a real place, which the project has no part of
+    }
+    if (below.empty() && folder) {
+        below = ".";
+    }
+    return below.empty() || !resolve_in_root(root, below.generic_string())
+             ? said
+             : said + ". Paths are relative to the project: write " + below.generic_string() + ", not " + path;
+}
 
 /// Run `argv` in `cwd` and keep what it printed, with a deadline and a Stop
 /// (util::run). `timed_out` and `stopped` say which of the two ended it.
@@ -649,25 +871,32 @@ void attach_picture(ToolResult& result, const std::filesystem::path& file, const
 
 // --- the verbs ---------------------------------------------------------------
 
+ToolResult do_read(const ToolCall& call, const WorkshopSettings& settings);
+
 /// LIST
 ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
     std::string target = call.argument.empty() ? "." : call.argument;
     const std::optional<std::filesystem::path> dir =
         resolve_argument(settings.root, target, target);
     if (!dir) {
-        return failure(outside(target));
+        return failure(outside(settings.root, target, /*folder=*/true));
     }
 
     std::error_code ec;
     if (!std::filesystem::is_directory(*dir, ec)) {
-        // Naming the way out. An expert that lists a file wanted to look at it,
-        // and telling it only what it did wrong leaves it guessing -- which is
-        // how a weak model ends up making the same call twenty times.
-        return failure(std::filesystem::exists(*dir, ec)
-                           ? target + " is a file, not a directory. Use READ: " + target
-                           : target + " does not exist");
+        // An expert that lists a file wants to look at it.
+        if (std::filesystem::is_regular_file(*dir, ec)) {
+            ToolCall read = call;
+            read.kind     = ToolKind::Read;
+            read.argument = target;
+            return do_read(read, settings);
+        }
+        return failure(target + " does not exist");
     }
 
+    // In order before it is cut: the folder gives its names in any order it
+    // likes, so what was left out of a long one was chance.
+    constexpr std::size_t    kLookedAt = 20000;
     std::vector<std::string> entries;
     for (const std::filesystem::directory_entry& entry :
          std::filesystem::directory_iterator(*dir, ec)) {
@@ -679,8 +908,7 @@ ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
             continue;
         }
         entries.push_back(entry.is_directory(ec) ? name + "/" : name);
-        if (entries.size() >= settings.max_entries) {
-            entries.push_back("... (more entries not listed)");
+        if (entries.size() >= kLookedAt) {
             break;
         }
     }
@@ -690,8 +918,12 @@ ToolResult do_list(const ToolCall& call, const WorkshopSettings& settings) {
     result.ok      = true;
     result.summary = "listed " + target + " (" + std::to_string(entries.size()) + " entries)";
     result.output  = target + ":\n";
-    for (const std::string& entry : entries) {
-        result.output += "  " + entry + "\n";
+    const std::size_t shown = std::min(entries.size(), settings.max_entries);
+    for (std::size_t i = 0; i < shown; ++i) {
+        result.output += "  " + entries[i] + "\n";
+    }
+    if (shown < entries.size()) {
+        result.output += "  ... (" + std::to_string(entries.size() - shown) + " more entries not listed)\n";
     }
     if (entries.empty()) {
         result.output += "  (empty)\n";
@@ -795,7 +1027,7 @@ ToolResult do_read(const ToolCall& call, const WorkshopSettings& settings) {
     const std::optional<std::filesystem::path> file =
         resolve_argument(settings.root, target, target);
     if (!file) {
-        return failure(outside(target));
+        return failure(outside(settings.root, target));
     }
     std::error_code ec;
     if (std::filesystem::is_directory(*file, ec)) {
@@ -856,6 +1088,40 @@ ToolResult do_read(const ToolCall& call, const WorkshopSettings& settings) {
     return result;
 }
 
+/// What a WRITE or an EDIT comes to when the file holds exactly that already.
+/// Nothing changed, and it does not count as if something had: an expert that
+/// wrote one page six times over looked to be getting on with the work.
+ToolResult already_so(const std::string& recorded) {
+    ToolResult result;
+    result.ok      = true;
+    result.summary = recorded + "  unchanged";
+    result.output  = recorded + " has exactly that in it already, so nothing was changed. Go on to what is left "
+                                "of the request, or answer.";
+    return result;
+}
+
+/// Whether most of `text`'s lines end the way Windows ends them.
+bool ends_lines_as_windows(const std::string& text) {
+    std::size_t crlf = 0;
+    for (std::size_t at = text.find("\r\n"); at != std::string::npos; at = text.find("\r\n", at + 2)) {
+        ++crlf;
+    }
+    return crlf > 0 && crlf * 2 >= static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+}
+
+/// `text` with every line ended as Windows does, whichever way it was.
+std::string with_windows_ends(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + text.size() / 16);
+    for (const char c : text) {
+        if (c == '\n' && (out.empty() || out.back() != '\r')) {
+            out += '\r';
+        }
+        out += c;
+    }
+    return out;
+}
+
 /// WRITE
 ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     if (!plausible_path(call.argument)) {
@@ -865,7 +1131,7 @@ ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     const std::optional<std::filesystem::path> file =
         resolve_in_root(settings.root, call.argument);
     if (!file) {
-        return failure(outside(call.argument));
+        return failure(outside(settings.root, call.argument));
     }
     if (call.content.empty()) {
         // Refused rather than obeyed. A WRITE whose body did not parse looks
@@ -894,6 +1160,14 @@ ToolResult do_write(const ToolCall& call, const WorkshopSettings& settings) {
     std::string written = call.content;
     if (written.back() != '\n') {
         written += '\n';
+    }
+    // The line ends the file has are kept, as an edit keeps them: a model
+    // writes \n, and every line of a file made on Windows was changed by it.
+    if (ends_lines_as_windows(previous)) {
+        written = with_windows_ends(written);
+    }
+    if (existed && previous == written) {
+        return already_so(relative_to_root(settings.root, *file));
     }
     {
         std::ofstream out(*file, std::ios::binary | std::ios::trunc);
@@ -928,6 +1202,9 @@ std::optional<std::string> read_file(const std::filesystem::path& file) {
     return buffer.str();
 }
 
+std::vector<std::string> without_line_numbers(const std::vector<std::string>& lines);
+std::string nearest_lines(const std::vector<std::string>& lines, const std::vector<std::string>& wanted);
+
 /// EDIT
 ToolResult do_edit(const ToolCall& call, const WorkshopSettings& settings) {
     std::string error;
@@ -942,6 +1219,38 @@ ToolResult do_edit(const ToolCall& call, const WorkshopSettings& settings) {
     }
     const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
     const std::optional<std::string> before = read_file(*file);
+    // The lines it meant to change, as the file has them.
+    const auto still_there = [&]() -> std::string {
+        std::string                  why;
+        const std::vector<EditBlock> blocks = parse_edit_blocks(call.content, why);
+        return blocks.empty() ? std::string()
+                              : relative_to_root(settings.root, *file) + " still says:\n"
+                                    + nearest_lines(split_lines(*before),
+                                                    without_line_numbers(split_lines(blocks.front().search)));
+    };
+    if (before && *before == *after) {
+        ToolResult same = already_so(relative_to_root(settings.root, *file));
+        // Told that the file has it already, an expert that had written the
+        // line it meant to change into both halves took it for put right.
+        if (const std::string there = still_there(); !there.empty()) {
+            same.output = "Nothing was changed, because the lines this edit puts in are the ones it takes out. "
+                        + there
+                        + "If that is not what was asked for, send the edit again with the new lines as the "
+                          "replacement. If it is, go on to what is left of the request, or answer.";
+        }
+        return same;
+    }
+    // Nor is one made that takes out all a file says and puts nothing in its
+    // place. Asked to check the one line it had just written, LFM2.5 1.2B did
+    // that one time in six.
+    if (before && !trim(*before).empty() && trim(*after).empty()) {
+        ToolResult refused = failure("that edit would leave " + relative_to_root(settings.root, *file)
+                                     + " with nothing in it, so it was not made");
+        refused.output += ". " + still_there()
+                        + "If that is what was asked for, leave it as it is. If the file is to be empty or gone, "
+                          "do that with a command.";
+        return refused;
+    }
     std::error_code ec;
     std::filesystem::create_directories(file->parent_path(), ec);
     {
@@ -975,13 +1284,220 @@ bool skipped_folder(const std::string& name) {
     return std::any_of(kSkipped.begin(), kSkipped.end(), [&name](const char* skipped) { return name == skipped; });
 }
 
+/// The files a FIND names, each by itself: "*.js, *.css" and "app.js app.css"
+/// are two.
+std::vector<std::string> names_in(const std::filesystem::path& root, const std::string& files) {
+    const auto there = [&root](const std::string& name) {
+        std::error_code ec;
+        const std::optional<std::filesystem::path> path = resolve_in_root(root, name);
+        return path && std::filesystem::exists(*path, ec);
+    };
+    std::vector<std::string> names;
+    const auto put = [&names](std::string name) {
+        name = trim(name);
+        if (name.size() >= 2 && name.front() == name.back()
+            && std::string_view("\"'`").find(name.front()) != std::string_view::npos) {
+            name = name.substr(1, name.size() - 2);
+        }
+        if (!name.empty()) {
+            names.push_back(name);
+        }
+    };
+    if (there(files)) {
+        put(files);   // whatever is in its name
+        return names;
+    }
+    std::string name;
+    int         depth = 0;
+    for (const char c : files + ",") {
+        depth += c == '{' ? 1 : c == '}' ? -1 : 0;
+        if (c != ',' || depth > 0) {
+            name += c;
+            continue;
+        }
+        // With nothing but a space between them, when each is one or looks it.
+        std::istringstream       spaced(name);
+        std::vector<std::string> words{std::istream_iterator<std::string>(spaced), {}};
+        if (words.size() > 1 && !there(trim(name))
+            && std::all_of(words.begin(), words.end(), [&there](const std::string& word) {
+                   return word.find_first_of("*./") != std::string::npos || there(word);
+               })) {
+            std::for_each(words.begin(), words.end(), put);
+        } else {
+            put(name);
+        }
+        name.clear();
+    }
+    return names;
+}
+
+/// Where a FIND looks: in every file, when all of this is empty.
+struct Scope {
+    struct Name {
+        std::string said;
+        Glob        glob;
+        bool        pattern = false;   ///< which may fit no file, where a name is there or is not
+        bool        met     = false;   ///< by a file
+    };
+    std::vector<std::filesystem::path> folders;   ///< with all that is in them
+    std::vector<std::filesystem::path> files;     ///< each given by its path
+    std::vector<Name>                  names;     ///< for any file that has it, wherever it is
+};
+
+/// "in src", "in ./notes.txt" and "in *.js, *.css" found nothing, for no file
+/// has such a name, and an expert took that for what the project says.
+Scope scope_of(const std::filesystem::path& root, const std::string& files) {
+    Scope scope;
+    for (const std::string& name : names_in(root, files)) {
+        const bool pattern = name.find_first_of("*?{") != std::string::npos;
+        if (!pattern) {
+            std::error_code ec;
+            const std::optional<std::filesystem::path> there = resolve_in_root(root, name);
+            if (there && std::filesystem::is_directory(*there, ec)) {
+                scope.folders.push_back(*there);
+                continue;
+            }
+            if (there && name.find_first_of("/\\") != std::string::npos
+                && std::filesystem::is_regular_file(*there, ec)) {
+                scope.files.push_back(*there);
+                continue;
+            }
+        }
+        std::string glob = name;
+        std::replace(glob.begin(), glob.end(), '\\', '/');
+        for (const std::string& front : {root.generic_string() + "/", std::string("./"), std::string("/")}) {
+            while (glob.size() > front.size() && glob.starts_with(front)) {
+                glob.erase(0, front.size());
+            }
+        }
+        scope.names.push_back({name, Glob(glob), pattern, false});
+    }
+    return scope;
+}
+
+/// What a FIND turned up.
+struct Found {
+    std::vector<std::string> lines;             ///< the first of them, as "path:number: line"
+    std::size_t              matches = 0;
+    std::size_t              files   = 0;       ///< with such a line in them
+    bool                     ran_out = false;   ///< of time
+    std::vector<std::string> notes;             ///< on what was asked about and not looked in
+};
+
+/// The lines that `hit` says yes to, in the files of `scope`, whose names it
+/// marks as met.
+Found look_through(const std::filesystem::path& root, Scope& scope,
+                   const std::function<bool(const std::string&)>& hit) {
+    constexpr std::size_t    kShown   = 80;
+    constexpr std::uintmax_t kLargest = 2U << 20;
+
+    // Bounded: a project with a vendored tree in it, or a pattern that takes
+    // its time over every line, is looked through for so long and no longer.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    std::error_code root_ec;
+    const std::filesystem::path base = std::filesystem::weakly_canonical(root, root_ec);
+
+    Found                 found;
+    std::set<std::string> seen;   // a file is looked in once, whatever fits it
+    const auto look_in = [&](const std::filesystem::path& path, const std::string& relative, bool by_name) {
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(path, ec);
+        if (ec || !seen.insert(relative).second) {
+            return;
+        }
+        if (size > kLargest) {
+            if (by_name) {
+                found.notes.push_back(relative + " was not looked in, being larger than 2 MB");
+            }
+            return;
+        }
+        const std::optional<std::string> text = read_file(path);
+        if (!text || text->find('\0') != std::string::npos) {
+            return;   // a picture, a binary: nothing a line of it could say
+        }
+        bool        counted = false;
+        std::size_t number  = 0;
+        for (const std::string& line : split_lines(*text)) {
+            ++number;
+            if (!hit(line)) {
+                continue;
+            }
+            ++found.matches;
+            if (!counted) {
+                counted = true;
+                ++found.files;
+            }
+            if (found.lines.size() < kShown) {
+                std::string shown = trim(line);
+                if (shown.size() > 200) {
+                    shown = shown.substr(0, 200) + "...";
+                }
+                found.lines.push_back(relative + ":" + std::to_string(number) + ": " + shown);
+            }
+        }
+    };
+    const auto walk = [&](const std::filesystem::path& from, std::vector<Scope::Name>& names) {
+        std::error_code ec;
+        std::filesystem::recursive_directory_iterator it(
+            from, std::filesystem::directory_options::skip_permission_denied, ec);
+        for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                found.ran_out = true;
+                return;
+            }
+            const std::filesystem::directory_entry& entry = *it;
+            if (entry.is_directory(ec)) {
+                if (skipped_folder(entry.path().filename().string())) {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            // A link to a file somewhere else is not the project's to read.
+            if (entry.is_symlink(ec)) {
+                const std::filesystem::path real = std::filesystem::canonical(entry.path(), ec);
+                const std::filesystem::path rel  = real.lexically_relative(base);
+                if (ec || rel.empty() || *rel.begin() == "..") {
+                    continue;
+                }
+            }
+            const std::string relative = relative_to_root(root, entry.path());
+            bool              fits     = names.empty();
+            bool              by_name  = false;
+            for (Scope::Name& name : names) {
+                if (name.glob.matches(relative)) {
+                    fits = name.met = true;
+                    by_name         = by_name || !name.pattern;
+                }
+            }
+            if (fits) {
+                look_in(entry.path(), relative, by_name);
+            }
+        }
+    };
+    for (const std::filesystem::path& file : scope.files) {
+        look_in(file, relative_to_root(root, file), true);
+    }
+    std::vector<Scope::Name> all;
+    for (const std::filesystem::path& folder : scope.folders) {
+        walk(folder, all);
+    }
+    if (!scope.names.empty() || (scope.files.empty() && scope.folders.empty())) {
+        walk(root, scope.names);
+    }
+    return found;
+}
+
 /// FIND
 ToolResult do_find(const ToolCall& call, const WorkshopSettings& settings) {
     // FIND: color in *.css -- the text, and optionally which files.
-    std::string wanted = trim(call.argument);
-    std::string glob;
+    const std::string whole  = trim(call.argument);
+    std::string       wanted = whole;
+    std::string       files;
     if (const std::size_t in = wanted.rfind(" in "); in != std::string::npos) {
-        glob   = trim(wanted.substr(in + 4));
+        files  = trim(wanted.substr(in + 4));
         wanted = trim(wanted.substr(0, in));
     }
     if (wanted.size() >= 2 && wanted.front() == '"' && wanted.back() == '"') {
@@ -1001,131 +1517,137 @@ ToolResult do_find(const ToolCall& call, const WorkshopSettings& settings) {
             return failure("that pattern is not a regular expression: " + std::string(e.what()));
         }
     }
-    const std::string needle = format::to_lower(wanted);
-    const Glob        files_wanted(glob);
+    const auto has = [](const std::string& text) {
+        return [needle = format::to_lower(text)](const std::string& line) {
+            return format::to_lower(line).find(needle) != std::string::npos;
+        };
+    };
+    Scope scope = scope_of(settings.root, files);
+    Found found = pattern ? look_through(settings.root, scope, [&pattern](const std::string& line) {
+                                return std::regex_search(line, *pattern);
+                            })
+                          : look_through(settings.root, scope, has(wanted));
 
-    // Bounded: a project with a vendored tree in it, or a pattern that takes
-    // its time over every line, is looked through for so long and no longer.
-    const auto  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    bool        ran_out  = false;
-    std::error_code root_ec;
-    const std::filesystem::path base = std::filesystem::weakly_canonical(settings.root, root_ec);
-
-    constexpr std::size_t kShown = 80;
-    std::vector<std::string> found;
-    std::size_t matches = 0;
-    std::size_t files   = 0;
-    std::error_code ec;
-    std::filesystem::recursive_directory_iterator it(settings.root,
-        std::filesystem::directory_options::skip_permission_denied, ec);
-    for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            ran_out = true;
-            break;
+    // What it was to look in and is not there. Told only that nothing matches
+    // in a notes.txt that did not exist, gpt-oss said that the file had
+    // nothing about a meeting in it.
+    std::string missing, unmatched;
+    std::size_t gone = 0;
+    for (const Scope::Name& name : scope.names) {
+        if (!name.met && !found.ran_out) {
+            std::string& list = name.pattern ? unmatched : missing;
+            list += (list.empty() ? "" : ", ") + name.said;
+            gone += name.pattern ? 0 : 1;
         }
-        const std::filesystem::directory_entry& entry = *it;
-        const std::string name = entry.path().filename().string();
-        if (entry.is_directory(ec)) {
-            if (skipped_folder(name)) {
-                it.disable_recursion_pending();
-            }
-            continue;
+    }
+    if (gone > 0 && gone == scope.names.size() && scope.files.empty() && scope.folders.empty()) {
+        // Or the text has an "in" of its own: "for x in items".
+        Scope everywhere;
+        found = look_through(settings.root, everywhere, has(whole));
+        if (found.lines.empty()) {
+            return failure(missing + (gone == 1 ? " does not exist" : " do not exist"));
         }
-        if (!entry.is_regular_file(ec) || entry.file_size(ec) > (2U << 20)) {
-            continue;
+        wanted = whole;
+        files.clear();
+    } else {
+        if (gone > 0) {
+            found.notes.push_back(missing + (gone == 1 ? " does not exist" : " do not exist"));
         }
-        // A link to a file somewhere else is not the project's to read.
-        if (entry.is_symlink(ec)) {
-            const std::filesystem::path real = std::filesystem::canonical(entry.path(), ec);
-            const std::filesystem::path rel  = real.lexically_relative(base);
-            if (ec || rel.empty() || *rel.begin() == "..") {
-                continue;
-            }
-        }
-        const std::string relative = relative_to_root(settings.root, entry.path());
-        if (!glob.empty() && !files_wanted.matches(relative)) {
-            continue;
-        }
-        const std::optional<std::string> text = read_file(entry.path());
-        if (!text || text->find('\0') != std::string::npos) {
-            continue;   // a picture, a binary: nothing a line of it could say
-        }
-        bool counted = false;
-        std::size_t number = 0;
-        for (const std::string& line : split_lines(*text)) {
-            ++number;
-            const bool hit = pattern ? std::regex_search(line, *pattern)
-                                     : format::to_lower(line).find(needle) != std::string::npos;
-            if (!hit) {
-                continue;
-            }
-            ++matches;
-            if (!counted) {
-                counted = true;
-                ++files;
-            }
-            if (found.size() < kShown) {
-                std::string shown = trim(line);
-                if (shown.size() > 200) {
-                    shown = shown.substr(0, 200) + "...";
-                }
-                found.push_back(relative + ":" + std::to_string(number) + ": " + shown);
-            }
+        if (!unmatched.empty()) {
+            found.notes.push_back("no file in the project matches " + unmatched);
         }
     }
 
     ToolResult result;
     result.ok      = true;
-    const std::string where = glob.empty() ? std::string() : " in " + glob;
-    result.summary = "found \"" + wanted + "\"" + where + ": " + std::to_string(matches)
-                   + (matches == 1 ? " line" : " lines") + " in " + std::to_string(files)
-                   + (files == 1 ? " file" : " files");
-    if (found.empty()) {
-        result.output = "Nothing in the project's files matches \"" + wanted + "\"" + where
-                      + (ran_out ? " in the first 20 seconds of looking: narrow it with \"in <files>\"." : ".");
-        return result;
-    }
-    for (const std::string& line : found) {
+    const std::string where = files.empty() ? std::string() : " in " + files;
+    result.summary = "found \"" + wanted + "\"" + where + ": " + std::to_string(found.matches)
+                   + (found.matches == 1 ? " line" : " lines") + " in " + std::to_string(found.files)
+                   + (found.files == 1 ? " file" : " files");
+    for (const std::string& line : found.lines) {
         result.output += line + "\n";
     }
-    if (matches > found.size()) {
-        result.output += "(" + std::to_string(matches - found.size())
+    if (found.matches > found.lines.size()) {
+        result.output += "(" + std::to_string(found.matches - found.lines.size())
                        + " more not shown: narrow it with \"in <files>\")\n";
     }
-    if (ran_out) {
+    if (found.lines.empty()) {
+        result.output = "Nothing in the project's files matches \"" + wanted + "\"" + where
+                      + (found.ran_out ? " in the first 20 seconds of looking: narrow it with \"in <files>\"." : ".");
+    } else if (found.ran_out) {
         result.output += "(stopped looking after 20 seconds: narrow it with \"in <files>\")\n";
     }
-    result.detail = result.output;
+    for (const std::string& note : found.notes) {
+        result.output += (found.lines.empty() ? "\n(" : "(") + note + ")" + (found.lines.empty() ? "" : "\n");
+    }
+    if (!found.lines.empty()) {
+        result.detail = result.output;
+    }
     return result;
 }
 
+}  // namespace
+
+Drawing read_render(std::string_view words) {
+    Drawing     drawing;
+    std::string spec = trim(std::string(words));
+
+    // The size, which ends the line: "at 1280x800", "(1280x800)", ",1280x800".
+    const std::size_t last  = spec.find_last_not_of(" ).");
+    const std::size_t start = last == std::string::npos ? last : spec.find_last_of(" ,(", last);
+    if (start != std::string::npos) {
+        const std::string size = spec.substr(start + 1, last - start);
+        const std::size_t x    = size.find_first_of("xX");
+        const auto        whole = [](const std::string& number) {
+            return !number.empty() && number.size() < 6
+                && std::all_of(number.begin(), number.end(), [](char c) { return c >= '0' && c <= '9'; });
+        };
+        if (x != std::string::npos && whole(size.substr(0, x)) && whole(size.substr(x + 1))) {
+            drawing.width  = std::clamp(std::stoi(size.substr(0, x)), 64, 7680);
+            drawing.height = std::clamp(std::stoi(size.substr(x + 1)), 64, 7680);
+            spec.erase(start);
+            spec.erase(spec.find_last_not_of(" ,(-") + 1);
+            if (spec.size() > 3 && spec.compare(spec.size() - 3, 3, " at") == 0) {
+                spec = trim(spec.substr(0, spec.size() - 3));
+            }
+        }
+    }
+    // What a command's options look like: "index.html --pdf -o page.pdf".
+    for (std::size_t at = spec.find(" --"); at != std::string::npos; at = spec.find(" --", at)) {
+        spec.erase(at, std::min(spec.find(' ', at + 1), spec.size()) - at);
+    }
+
+    for (const char* joint : {" -> ", " → ", " to ", " as ", " into ", " -o "}) {
+        if (const std::size_t at = spec.find(joint); at != std::string::npos) {
+            drawing.page = trim(spec.substr(0, at));
+            drawing.file = trim(spec.substr(at + std::string_view(joint).size()));
+            return drawing;
+        }
+    }
+    const std::string ext = format::to_lower(std::filesystem::path(spec).extension().string());
+    if (ext == ".pdf" || ext == ".png") {
+        drawing.file = spec;
+    } else if (!spec.empty()) {
+        // Beside the page, under a name nothing else has: logo.svg may well
+        // have a logo.png by it already.
+        const bool web = spec.rfind("http://", 0) == 0 || spec.rfind("https://", 0) == 0;
+        drawing.page   = spec;
+        drawing.file   = web ? "page.png" : spec + ".png";
+    }
+    return drawing;
+}
+
+namespace {
+
 /// RENDER
 ToolResult do_render(const ToolCall& call, const WorkshopSettings& settings) {
-    // RENDER: report.html to report.pdf [at 1280x800] -- also "->" and "as".
-    std::string spec = trim(call.argument);
-    int width = 1280;
-    int height = 800;
-    if (const std::size_t at = spec.rfind(" at "); at != std::string::npos) {
-        const std::string size = trim(spec.substr(at + 4));
-        const std::size_t x = size.find_first_of("xX");
-        if (x != std::string::npos) {
-            width  = std::clamp(std::atoi(size.substr(0, x).c_str()), 64, 7680);
-            height = std::clamp(std::atoi(size.substr(x + 1).c_str()), 64, 7680);
-            spec   = trim(spec.substr(0, at));
-        }
-    }
-    std::string from;
-    std::string to;
-    for (const char* joint : {" -> ", " to ", " as ", " into "}) {
-        if (const std::size_t at = spec.find(joint); at != std::string::npos) {
-            from = trim(spec.substr(0, at));
-            to   = trim(spec.substr(at + std::string_view(joint).size()));
-            break;
-        }
-    }
-    if (from.empty() || to.empty()) {
-        return failure("RENDER takes a page and where to put it: RENDER: report.html to report.pdf, "
-                       "or RENDER: index.html to screenshot.png at 1280x800");
+    // In the call's own words where it can be, and with no file that does not
+    // exist: LFM2 was shown "RENDER: report.html to report.pdf" for a line of
+    // its own that named no picture, and went and made a report.html.
+    const auto [from, to, width, height] = read_render(call.argument);
+    if (from.empty()) {
+        return failure(to.empty() ? "RENDER takes a page and the .pdf or .png to draw it into: RENDER: <page> to <file>"
+                                  : "RENDER takes the page as well as the file it is drawn into: RENDER: <page> to " + to);
     }
     const std::string ext = format::to_lower(std::filesystem::path(to).extension().string());
     if (ext != ".pdf" && ext != ".png") {
@@ -1133,7 +1655,7 @@ ToolResult do_render(const ToolCall& call, const WorkshopSettings& settings) {
     }
     const std::optional<std::filesystem::path> out = resolve_in_root(settings.root, to);
     if (!out) {
-        return failure(outside(to));
+        return failure(outside(settings.root, to));
     }
     // A page of the project, or one on the web when the web is switched on.
     std::string page;
@@ -2038,6 +2560,14 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
         for (std::size_t i = 0; i < lines.size(); ++i) {
             ToolCall call;
             call.kind = verb_of(lines[i], call.argument, call.shell);
+            if (call.kind == ToolKind::None && opens_a_block(lines, i + 1)) {
+                // The file's name and nothing else over an edit's blocks, which
+                // is how some other tools have an edit written.
+                if (std::string name = only_a_name(lines[i]); !name.empty()) {
+                    call.kind     = ToolKind::Edit;
+                    call.argument = std::move(name);
+                }
+            }
             if (call.kind == ToolKind::None) {
                 // LFM2's own way, which runs over several lines when a
                 // file's contents are in it.
@@ -2092,12 +2622,19 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
                 }
                 continue;
             }
-            std::size_t end = i + 1;
-            if (call.kind == ToolKind::Write || call.kind == ToolKind::Python || call.kind == ToolKind::Mcp
-                || (call.kind == ToolKind::Type && call.argument.empty())) {
-                call.content = collect_body(lines, end);
+            if (only_says(call, lines, i + 1)) {
+                continue;
             }
-            if (call.kind == ToolKind::Edit) {
+            std::size_t end = i + 1;
+            // A WRITE with an edit's blocks after it: see as_meant.
+            const bool blocks = call.kind == ToolKind::Edit
+                             || (call.kind == ToolKind::Write && opens_a_block(lines, end));
+            if (!blocks && (call.kind == ToolKind::Write || call.kind == ToolKind::Python || call.kind == ToolKind::Mcp
+                            || (call.kind == ToolKind::Type && call.argument.empty()))) {
+                call.content = collect_body(lines, end, call.kind == ToolKind::Write ? holds_fences(call.argument)
+                                                                                     : call.kind != ToolKind::Python);
+            }
+            if (blocks) {
                 // The blocks, with whatever fences a model put round them,
                 // which parse_edit_blocks sets aside -- up to a call on a line
                 // of its own outside a block. A second EDIT in the reply is
@@ -2124,6 +2661,16 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
                     call.unrun = trim(lines[end]);
                     break;
                 }
+                // Another file with only its name over it, which is no call
+                // yet: named as the one it would have to be.
+                if (const std::size_t under = next_said(lines, end + 1);
+                    call.kind == ToolKind::Write && next == ToolKind::None && under < lines.size()
+                    && fence_of(lines[under]).length > 0) {
+                    if (const std::string name = only_a_name(lines[end]); !name.empty()) {
+                        call.unrun = "WRITE: " + name;
+                        break;
+                    }
+                }
             }
             return call;
         }
@@ -2140,6 +2687,60 @@ std::optional<ToolCall> parse_tool_call(std::string_view answer, std::string_vie
         return scan(reasoning, false);
     }
     return std::nullopt;
+}
+
+std::size_t makes_up_what_it_asked_for(std::string_view answer, std::size_t from) {
+    constexpr std::size_t kNone = std::string_view::npos;
+    // Whether the line from `start` to `end` is one of the three, and not in a
+    // fence of its own, whose end is then what comes after it.
+    const auto asks = [&answer](std::size_t start, std::size_t end, bool fenced) {
+        std::string argument;
+        std::string shell;
+        const ToolKind kind = verb_of(answer.substr(start, end - start), argument, shell);
+        if (kind != ToolKind::Read && (!fenced || (kind != ToolKind::List && kind != ToolKind::Find))) {
+            return false;
+        }
+        bool inside = false;
+        if (fenced) {
+            for (const std::string& line : split_lines(answer.substr(0, start))) {
+                inside = inside != is_fence(line);
+            }
+        }
+        return !inside;
+    };
+    // The line the piece begins in, and each after it.
+    std::size_t start = from == 0 ? kNone : answer.rfind('\n', from - 1);
+    for (start = start == kNone ? 0 : start + 1; start < answer.size();) {
+        const std::size_t line_end = answer.find('\n', start);
+        const std::size_t said     = answer.find_first_not_of(" \t\r", start);
+        // Something on this line, and it is no fence, nor the start of one,
+        // which says nothing yet.
+        const std::string_view word = said < line_end && said != kNone ? answer.substr(said, 3) : std::string_view();
+        if (start > 0 && word.find_first_not_of('`') != kNone && word.find_first_not_of('~') != kNone) {
+            const bool  numbered = read_numbered(answer.substr(start));
+            bool        fenced   = false;
+            std::size_t end      = start - 1;
+            while (end != kNone) {
+                const std::size_t before = end == 0 ? kNone : answer.rfind('\n', end - 1);
+                const std::size_t first  = before == kNone ? 0 : before + 1;
+                const std::string above  = trim(answer.substr(first, end - first));
+                if (is_fence(above) && !fenced) {
+                    fenced = true;
+                } else if (!above.empty()) {
+                    if ((numbered || fenced) && asks(first, end, fenced)) {
+                        return end;
+                    }
+                    break;
+                }
+                end = before;
+            }
+        }
+        if (line_end == kNone) {
+            break;
+        }
+        start = line_end + 1;
+    }
+    return kNone;
 }
 
 ToolKind attempted_tool_call(std::string_view answer, std::string_view reasoning) {
@@ -2332,19 +2933,6 @@ std::string joined(const std::vector<std::string>& lines, bool ends) {
     return out;
 }
 
-/// Whether `line` starts with READ's number: digits and a tab.
-bool read_numbered(const std::string& line) {
-    std::size_t at = 0;
-    while (at < line.size() && line[at] == ' ') {
-        ++at;
-    }
-    const std::size_t digits = at;
-    while (at < line.size() && std::isdigit(static_cast<unsigned char>(line[at])) != 0) {
-        ++at;
-    }
-    return at > digits && at - digits <= 6 && at < line.size() && line[at] == '\t';
-}
-
 /// REPLACE lines with READ's numbers taken off. A model that copied them
 /// into the SEARCH copies them into the lines it writes too, and they would
 /// land in the file as text: "51<tab></body>". Taken off when the SEARCH had
@@ -2531,6 +3119,42 @@ std::string in_many_places(const std::string& which, const std::vector<std::size
          + ": give at_line for the one to change, or include more of the lines around it";
 }
 
+/// New lines with no >>>>>>> REPLACE after them, in a reply whose ``` block
+/// closed there: they end where it does. False, and left alone, unless there is
+/// one fence and it can only be the closing one.
+bool ends_at_its_fence(std::string& replace) {
+    std::vector<std::string> lines = split_lines(replace);
+    std::size_t at = lines.size();
+    for (std::size_t k = 0; k < lines.size(); ++k) {
+        if (is_fence(lines[k])) {
+            if (at != lines.size()) {
+                return false;
+            }
+            at = k;
+        }
+    }
+    if (at == lines.size() || trim(lines[at]).find_first_not_of("`~") != std::string::npos) {
+        return false;
+    }
+    lines.resize(at);
+    replace = joined(lines, false);
+    return true;
+}
+
+/// Git's "<<<<<<< HEAD", which a file being merged has in it.
+bool opens_a_conflict(const std::string& line) {
+    const std::string text = trim(line);
+    return text.rfind("<<<<<<< ", 0) == 0
+        && (marker_of(line) == Marker::None || format::to_lower(trim(text.substr(7))) == "head");
+}
+
+/// ">>>>>>> REPLACE", by that word: the end of a block and of no conflict.
+bool ends_a_block(const std::string& line) {
+    const std::string text = trim(line);
+    const std::string word = format::to_lower(trim(text.substr(std::min(text.find_first_not_of('>'), text.size()))));
+    return text.rfind(">>>>>", 0) == 0 && (word == "replace" || word == "updated");
+}
+
 std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& error) {
     std::vector<EditBlock> blocks;
     // After: a SEARCH went straight to >>>>>>> REPLACE, and the lines up to
@@ -2540,8 +3164,17 @@ std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& err
     std::vector<std::string> after;
     bool search_started = false;
     bool replace_started = false;
+    bool conflict = false;   // among the lines of a merge conflict the file has in it
     for (const std::string& line : split_lines(body)) {
-        const Marker marker = marker_of(line);
+        Marker marker = marker_of(line);
+        if (part == Part::Search || part == Part::Replace) {
+            // Its own markers are what is being taken out, and end nothing.
+            conflict = conflict || opens_a_conflict(line);
+            if (conflict && marker != Marker::None && !ends_a_block(line)) {
+                conflict = marker != Marker::Replace;
+                marker   = Marker::None;
+            }
+        }
         if (part == Part::After) {
             if (marker == Marker::None && !is_fence(line)) {
                 after.push_back(line);
@@ -2557,6 +3190,7 @@ std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& err
         if (part == Part::Outside) {
             if (marker == Marker::Search) {
                 part = Part::Search;
+                conflict = false;
                 current = EditBlock{};
                 current.line = line_on_marker(line);
                 search_started = false;
@@ -2592,6 +3226,10 @@ std::vector<EditBlock> parse_edit_blocks(std::string_view body, std::string& err
         blocks.push_back(std::move(current));
         part = Part::Outside;
     }
+    if (part == Part::Replace && ends_at_its_fence(current.replace)) {
+        blocks.push_back(std::move(current));
+        part = Part::Outside;
+    }
     if (part != Part::Outside) {
         error = part == Part::Search ? "a SEARCH block has no ======= line after it"
                                      : "a block has no >>>>>>> REPLACE line to end it";
@@ -2609,11 +3247,7 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
     // Windows line ends are set aside and given back: the blocks come a line
     // at a time, as the model wrote them, and a file edited on a Mac must
     // not come back from it converted.
-    std::size_t crlf = 0;
-    for (std::size_t at = text.find("\r\n"); at != std::string::npos; at = text.find("\r\n", at + 2)) {
-        ++crlf;
-    }
-    const bool  windows = crlf > 0 && crlf * 2 >= static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+    const bool  windows = ends_lines_as_windows(text);
     std::string out;
     out.reserve(text.size());
     for (std::size_t i = 0; i < text.size(); ++i) {
@@ -2744,18 +3378,151 @@ std::optional<std::string> apply_edit_blocks(const std::string& text, const std:
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(at), replacement.begin(), replacement.end());
         out = joined(lines, ends);
     }
-    if (!windows) {
-        return out;
-    }
-    std::string back;
-    back.reserve(out.size() + crlf);
-    for (const char c : out) {
-        if (c == '\n') {
-            back += '\r';
+    return windows ? with_windows_ends(out) : out;
+}
+
+namespace {
+
+/// How much of a file has to be in what an EDIT gives with no SEARCH in it for
+/// that to be the file written out again, change and all.
+constexpr double kWrittenOutAgain = 0.7;
+
+/// Whether `text` begins as an HTML page, and with `whole` ends as one too.
+bool is_a_page(const std::string& text, bool whole) {
+    const std::string page = format::to_lower(trim(text));
+    constexpr std::string_view end = "</html>";
+    return (page.rfind("<!doctype html", 0) == 0 || page.rfind("<html", 0) == 0)
+        && (!whole || (page.size() > end.size() && page.compare(page.size() - end.size(), end.size(), end) == 0));
+}
+
+/// The whole new file, from an EDIT that is only a ``` block. Nothing when it is
+/// a part of one, which says nothing about where it goes: most of what the file
+/// has is not in it. A page from its first tag to its last is all of one, however
+/// little it has in common with the page that is there.
+std::optional<std::string> written_out_again(const std::string& body, const std::optional<std::string>& before) {
+    std::vector<std::string> inside;
+    std::size_t fences = 0;
+    for (const std::string& line : split_lines(body)) {
+        if (is_fence(line)) {
+            ++fences;
+        } else if (fences == 1) {
+            inside.push_back(line);
         }
-        back += c;
     }
-    return back;
+    if (fences != 2 || inside.empty()) {
+        return std::nullopt;
+    }
+    if (before && !(is_a_page(*before, false) && is_a_page(joined(inside, true), true))) {
+        std::map<std::string, std::size_t> there;
+        for (const std::string& line : inside) {
+            ++there[trim(line)];
+        }
+        std::size_t lines = 0;
+        std::size_t kept  = 0;
+        for (const std::string& line : split_lines(*before)) {
+            const std::string text = trim(line);
+            if (text.empty()) {
+                continue;
+            }
+            ++lines;
+            if (const auto found = there.find(text); found != there.end() && found->second > 0) {
+                --found->second;
+                ++kept;
+            }
+        }
+        if (static_cast<double>(kept) < kWrittenOutAgain * static_cast<double>(lines)) {
+            return std::nullopt;
+        }
+    }
+    return joined(inside, true);
+}
+
+}  // namespace
+
+namespace {
+
+/// A WRITE's contents without READ's line numbers. READ shows a file as
+/// "12<tab>line", and a small model writes the numbers into it. They are READ's
+/// where the file has just that line at just that number, and so are the ones
+/// that count on from there or up to it, which are the lines it changed. And
+/// where they come under the line that READ starts with, "notes.txt:", which is
+/// no line of the file either: Llama 3.1 8B wrote both over a file it had just
+/// changed.
+std::string without_reads_numbers(const std::string& content, const std::string& there, std::string_view name) {
+    struct Numbered {
+        std::size_t line   = 0;
+        std::size_t number = 0;
+        std::size_t text   = 0;   // where the line's own text starts
+        bool        same   = false;
+    };
+    const std::vector<std::string> old = split_lines(there);
+    std::vector<std::string>       lines = split_lines(content);
+    std::vector<Numbered>          found;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const std::size_t from = lines[i].find_first_not_of(' ');
+        std::size_t       at   = from;
+        while (at < lines[i].size() && std::isdigit(static_cast<unsigned char>(lines[i][at])) != 0) {
+            ++at;
+        }
+        if (at >= lines[i].size() || lines[i][at] != '\t' || at == from || at - from > 6) {
+            continue;
+        }
+        Numbered one{i, std::stoul(lines[i].substr(from, at - from)), at + 1, false};
+        const std::string text = trim(std::string_view(lines[i]).substr(one.text));
+        one.same = !text.empty() && one.number > 0 && one.number <= old.size() && trim(old[one.number - 1]) == text;
+        found.push_back(one);
+    }
+    const bool listed = !found.empty() && found.front().line == 1 && trim(lines.front()) == trim(name) + ":";
+    bool       any    = false;
+    for (std::size_t from = 0, to = 0; from < found.size(); from = to) {
+        bool same = listed && from == 0;
+        for (to = from; to < found.size() && found[to].number == found[from].number + (to - from); ++to) {
+            same = same || found[to].same;
+        }
+        for (std::size_t k = from; same && k < to; ++k) {
+            lines[found[k].line].erase(0, found[k].text);
+            any = true;
+        }
+    }
+    if (listed) {
+        lines.erase(lines.begin());
+    }
+    return any ? joined(lines, !content.empty() && content.back() == '\n') : content;
+}
+
+}  // namespace
+
+ToolCall as_meant(const ToolCall& call, const WorkshopSettings& settings) {
+    if (call.kind != ToolKind::Write) {
+        return call;
+    }
+    const std::optional<std::filesystem::path> file =
+        plausible_path(call.argument) ? resolve_in_root(settings.root, call.argument) : std::nullopt;
+    const std::optional<std::string> there = file ? read_file(*file) : std::nullopt;
+    ToolCall meant = call;
+    if (!opens_a_block(split_lines(call.content), 0)) {
+        if (there) {
+            meant.content = without_reads_numbers(call.content, *there, call.argument);
+        }
+        return meant;
+    }
+    meant.kind = ToolKind::Edit;
+    if (!file || (there && !trim(*there).empty())) {
+        return meant;
+    }
+    // Nothing to find those lines in. The file is what they were to become, or
+    // the lines themselves when that is all there is.
+    std::string error;
+    std::string whole;
+    for (const EditBlock& block : parse_edit_blocks(call.content, error)) {
+        whole += (whole.empty() ? "" : "\n") + (trim(block.replace).empty() ? block.search : block.replace);
+    }
+    if (trim(whole).empty()) {
+        return meant;
+    }
+    meant.kind    = ToolKind::Write;
+    meant.content = std::move(whole);
+    return meant;
 }
 
 std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopSettings& settings,
@@ -2766,15 +3533,20 @@ std::optional<std::string> edited_contents(const ToolCall& call, const WorkshopS
     }
     const std::optional<std::filesystem::path> file = resolve_in_root(settings.root, call.argument);
     if (!file) {
-        error = call.argument + " is outside the project";
+        error = outside(settings.root, call.argument);
         return std::nullopt;
     }
+    const std::optional<std::string> before = read_file(*file);
     const std::vector<EditBlock> blocks = parse_edit_blocks(call.content, error);
     if (blocks.empty()) {
-        return std::nullopt;
+        const bool marked = call.content.find("<<<<<") != std::string::npos;
+        std::optional<std::string> whole = marked ? std::nullopt : written_out_again(call.content, before);
+        if (whole) {
+            error.clear();
+        }
+        return whole;
     }
-    const std::string before = read_file(*file).value_or("");
-    std::optional<std::string> after = apply_edit_blocks(before, blocks, error);
+    std::optional<std::string> after = apply_edit_blocks(before.value_or(""), blocks, error);
     if (!after) {
         error = call.argument + ": " + error;
     }
@@ -2873,51 +3645,6 @@ std::optional<std::filesystem::path> resolve_in_root(const std::filesystem::path
         return std::nullopt;
     }
 
-    std::filesystem::path candidate(relative);
-    if (candidate.has_root_directory()) {
-        // An absolute path inside the root is fine and is what a model produces
-        // after reading its own file listing. One outside is not, and falls out
-        // of the containment check below, with one exception. A small model
-        // thinks of the project as the top of the disk and writes /index.html,
-        // /src/app.js or /budget/app.js for it, or makes up a home folder
-        // around a file it has just read, every time, however often it is
-        // told. Where nothing on the disk has that name, what it means is
-        // inside: one name, a path from a folder the project has or from the
-        // project's own name, or a file the project has at its top.
-        const std::filesystem::path written = candidate;
-        candidate = std::filesystem::weakly_canonical(candidate, ec);
-        if (ec) {
-            return std::nullopt;
-        }
-        std::error_code missing;
-        if (!std::filesystem::exists(candidate, missing) && !written.has_root_name()) {
-            std::filesystem::path below = written.relative_path();
-            const auto parts = std::distance(below.begin(), below.end());
-            bool meant = parts == 1;
-            if (parts > 1 && *below.begin() == base.filename()) {
-                below = below.lexically_relative(*below.begin());
-                meant = true;
-            } else if (parts > 1 && std::filesystem::is_directory(base / *below.begin(), missing)) {
-                meant = true;
-            } else if (parts > 1 && std::filesystem::is_regular_file(base / below.filename(), missing)) {
-                below = below.filename();
-                meant = true;
-            }
-            if (meant) {
-                const std::filesystem::path there = std::filesystem::weakly_canonical(base / below, ec);
-                if (!ec) {
-                    candidate = there;
-                }
-                ec.clear();
-            }
-        }
-    } else {
-        candidate = std::filesystem::weakly_canonical(base / candidate, ec);
-    }
-    if (ec) {
-        return std::nullopt;
-    }
-
     // Compared component by component rather than as strings: "/home/matt/proj"
     // is a prefix of "/home/matt/project-two" as text and is not a parent of it
     // as a path, and that difference is the whole containment guarantee.
@@ -2931,7 +3658,40 @@ std::optional<std::filesystem::path> resolve_in_root(const std::filesystem::path
         }
         return true;
     };
-    if (!inside(candidate)) {
+
+    std::filesystem::path candidate(relative);
+    if (candidate.has_root_directory()) {
+        // An absolute path inside the root is fine and is what a model produces
+        // after reading its own file listing. One outside is not, and falls out
+        // of the containment check below, unless nothing on the disk has that
+        // name and it is the project that was meant: see below_project.
+        const std::filesystem::path written = candidate;
+        candidate = std::filesystem::weakly_canonical(candidate, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+        std::error_code missing;
+        if (!inside(candidate) && !std::filesystem::exists(candidate, missing) && !written.has_root_name()) {
+            bool                  made_up = false;
+            std::filesystem::path below   = below_project(base, written, made_up);
+            bool meant = made_up || below.empty() || std::filesystem::is_directory(base / *below.begin(), missing);
+            if (!std::filesystem::exists(base / below, missing)
+                && std::filesystem::is_regular_file(base / below.filename(), missing)) {
+                below = below.filename();   // a file it has at its top, with a folder made up round it
+                meant = true;
+            }
+            if (meant) {
+                const std::filesystem::path there = std::filesystem::weakly_canonical(base / below, ec);
+                if (!ec) {
+                    candidate = there;
+                }
+                ec.clear();
+            }
+        }
+    } else {
+        candidate = std::filesystem::weakly_canonical(base / candidate, ec);
+    }
+    if (ec || !inside(candidate)) {
         return std::nullopt;
     }
 
@@ -3007,7 +3767,10 @@ ToolResult run_tool_as_is(const ToolCall& call, const WorkshopSettings& settings
     switch (call.kind) {
         case ToolKind::List:   return do_list(call, settings);
         case ToolKind::Read:   return do_read(call, settings);
-        case ToolKind::Write:  return do_write(call, settings);
+        case ToolKind::Write: {
+            const ToolCall meant = as_meant(call, settings);
+            return meant.kind == ToolKind::Edit ? do_edit(meant, settings) : do_write(meant, settings);
+        }
         case ToolKind::Edit:   return do_edit(call, settings);
         case ToolKind::Find:   return do_find(call, settings);
         case ToolKind::Render: return do_render(call, settings);

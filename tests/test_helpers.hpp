@@ -117,17 +117,58 @@ private:
     bool        had_ = false;
 };
 
+/// An environment variable set to something for as long as this lives.
+class ScopedSetting {
+public:
+    ScopedSetting(const char* name, const std::string& value) : name_(name) {
+        if (const char* before = std::getenv(name); before != nullptr) {
+            before_ = before;
+            had_    = true;
+        }
+        set_env(name, value);
+    }
+    ~ScopedSetting() {
+        if (had_) {
+            set_env(name_, before_);
+        } else {
+            unset_env(name_);
+        }
+    }
+    ScopedSetting(const ScopedSetting&)            = delete;
+    ScopedSetting& operator=(const ScopedSetting&) = delete;
+
+private:
+    const char* name_;
+    std::string before_;
+    bool        had_ = false;
+};
+
 /// `runtimes`, the runtimes of whoever runs this, brought into the data
-/// folder a case has made its own (see ScopedDataHome): linked, or copied
-/// where this user cannot make a link, as on a Windows without developer
-/// mode. False, and said, when neither can be done.
+/// folder a case has made its own (see ScopedDataHome): each folder in it
+/// linked, or copied where this user cannot make a link, as on a Windows
+/// without developer mode. Not the folder itself, or what a case installs
+/// would land in theirs. False, and said, when neither can be done.
 inline bool bring_runtimes(const std::filesystem::path& runtimes) {
     std::error_code ec;
-    std::filesystem::create_directories(paths::data_dir(), ec);
-    std::filesystem::create_directory_symlink(runtimes, paths::runtimes_dir(), ec);
-    if (ec) {
-        ec.clear();
-        std::filesystem::copy(runtimes, paths::runtimes_dir(), std::filesystem::copy_options::recursive, ec);
+    std::filesystem::create_directories(paths::runtimes_dir(), ec);
+    for (std::filesystem::directory_iterator it(runtimes, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::filesystem::path name = it->path().filename();
+        if (name == "runners") {
+            continue;   // the other runtimes: a case brings its own
+        }
+        std::error_code failed;
+        if (it->is_directory(failed)) {
+            std::filesystem::create_directory_symlink(it->path(), paths::runtimes_dir() / name, failed);
+        } else {
+            failed = std::make_error_code(std::errc::not_a_directory);
+        }
+        if (failed) {
+            failed.clear();
+            std::filesystem::copy(it->path(), paths::runtimes_dir() / name, std::filesystem::copy_options::recursive, failed);
+        }
+        if (failed) {
+            ec = failed;
+        }
     }
     if (ec) {
         std::printf("      skipped: the runtimes could not be brought in (%s)\n", ec.message().c_str());

@@ -11,6 +11,15 @@
 //   out:  {"id": 7, "ok": true, "result": ...}
 //   out:  {"push": <the state, as the page is pushed it>}
 //
+// One request is this file's own, being about the pushes and nothing else:
+//
+//   in:   {"id": 1, "method": "push.grown", "params": {"on": true}}
+//
+// After it a turn still arriving is pushed as what it adds to the push
+// before (see PageTurns in api/surface.hpp) and not whole. It is asked for
+// rather than always done, so that a terminal program from before it, which
+// cannot put one back together, goes on being sent turns it can read.
+//
 // When stdin ends the program it belongs to has gone, so this ends too: no
 // engine is left holding a model on a card after a terminal is closed.
 #include "app.hpp"
@@ -48,6 +57,7 @@
 #include "crucible/tools/terminal.hpp"
 #include "crucible/api/surface.hpp"
 #include "crucible/app/starter.hpp"
+#include "crucible/util/log.hpp"
 #include "crucible/util/resources.hpp"
 
 namespace crucible::gui {
@@ -60,6 +70,13 @@ struct Bus {
     std::deque<std::string> requests;
     bool                    dirty   = true;    ///< the state has moved since it was last sent
     bool                    closing = false;
+
+    /// Whether the state last handed over has been written. The next is not
+    /// made before then: each is said in terms of the one before it, a turn as
+    /// a stub or as what it adds, so one made and never written would leave the
+    /// other end with a turn it was not sent. A terminal slow to read is sent
+    /// fewer of them, each as new as it can be, rather than every one late.
+    bool                    room = true;
 };
 
 /// The one running, for App::quit.
@@ -74,8 +91,8 @@ void close_bus(Bus& bus) {
 }
 
 /// Everything that goes out, on a thread of its own, so a terminal that is
-/// slow to read never holds the session up. Replies are all sent, in order.
-/// Of the state only the newest waiting is: an older one has nothing to add.
+/// slow to read never holds the session up. Replies are all sent, in order,
+/// and before a state that is waiting. Of those there is one at most (Bus::room).
 class Writer {
 public:
     Writer(int fd, std::shared_ptr<Bus> bus) : fd_(fd), bus_(std::move(bus)) {
@@ -139,7 +156,8 @@ private:
                 return;   // closing, with everything said
             }
             std::string next;
-            if (!replies_.empty()) {
+            const bool  state = replies_.empty();
+            if (!state) {
                 next = std::move(replies_.front());
                 replies_.pop_front();
             } else {
@@ -149,6 +167,13 @@ private:
             lock.unlock();
             next += '\n';
             const bool sent = write_all(next);
+            if (state) {
+                {
+                    const std::lock_guard<std::mutex> room(bus_->mutex);
+                    bus_->room = true;
+                }
+                bus_->changed.notify_one();
+            }
             lock.lock();
             if (!sent) {
                 // Nobody is reading. Whatever is left has nowhere to go.
@@ -255,6 +280,28 @@ void read_requests(int fd, Bus& bus) {
 /// As often as the state is sent: faster than text can be read as it streams.
 constexpr std::chrono::milliseconds kInterval{33};
 
+/// What answers "push.grown", with `on` set to what it asked for. Empty for
+/// any other request, which is the surface's to read.
+std::string about_pushes(const std::string& request, bool& on) {
+    if (request.find("\"push.grown\"") == std::string::npos) {
+        return {};
+    }
+    const nlohmann::json asked = nlohmann::json::parse(request, nullptr, /*allow_exceptions=*/false);
+    if (!asked.is_object() || !asked.contains("method") || asked["method"] != "push.grown") {
+        return {};
+    }
+    on = true;
+    if (const auto params = asked.find("params"); params != asked.end() && params->is_object()) {
+        if (const auto wanted = params->find("on"); wanted != params->end() && wanted->is_boolean()) {
+            on = wanted->get<bool>();
+        }
+    }
+    return nlohmann::json{{"id", asked.contains("id") ? asked["id"] : nlohmann::json(nullptr)},
+                          {"ok", true},
+                          {"result", {{"on", on}}}}
+        .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 }  // namespace
 
 int App::run() {
@@ -292,6 +339,7 @@ int App::run() {
 
     using Clock = std::chrono::steady_clock;
     Clock::time_point next_state = Clock::now();
+    bool              grown      = false;   // whether a turn may be sent as what it adds
     for (;;) {
         std::deque<std::string> requests;
         bool send_state = false;
@@ -299,27 +347,44 @@ int App::run() {
         {
             std::unique_lock<std::mutex> lock(bus->mutex);
             const auto woken = [&] { return bus->closing || !bus->requests.empty(); };
-            if (bus->dirty) {
+            const auto due   = [&] { return bus->dirty && bus->room; };
+            if (due()) {
                 bus->changed.wait_until(lock, next_state, woken);
             } else {
-                bus->changed.wait(lock, [&] { return woken() || bus->dirty; });
+                bus->changed.wait(lock, [&] { return woken() || due(); });
             }
             requests.swap(bus->requests);
             closing = bus->closing;
-            if (bus->dirty && Clock::now() >= next_state) {
+            if (due() && Clock::now() >= next_state) {
                 bus->dirty = false;
+                bus->room  = false;
                 send_state = true;
             }
         }
 
         for (const std::string& request : requests) {
+            if (std::string answer = about_pushes(request, grown); !answer.empty()) {
+                writer->reply(std::move(answer));
+                continue;
+            }
             api::Prepared call = surface->prepare(request);
             if (call.background) {
                 // A lookup: slow, and touching nothing of the session's.
                 workers_.post([surface, writer, call = std::move(call)] { writer->reply(surface->run(call)); });
                 continue;
             }
-            writer->reply(surface->run(call));
+            {
+                // As in the window: what is slow about an action is done on a
+                // worker, and answered from there, so that the requests after
+                // it and the state are not held up behind it.
+                const log::Watch      watch(call.name);
+                api::Surface::Started started = surface->start(call);
+                if (started.rest) {
+                    workers_.post([writer, rest = std::move(started.rest)] { writer->reply(rest()); });
+                } else {
+                    writer->reply(std::move(started.text));
+                }
+            }
             // Something only the session knows may have changed with it.
             const std::lock_guard<std::mutex> lock(bus->mutex);
             bus->dirty = true;
@@ -341,14 +406,24 @@ int App::run() {
             std::fprintf(stderr, "housekeeping failed\n");
         }
         try {
-            writer->state("{\"push\":" + surface->page_snapshot() + "}");
+            writer->state("{\"push\":" + surface->page_snapshot(grown) + "}");
         } catch (const std::exception& e) {
             std::fprintf(stderr, "snapshot failed: %s\n", e.what());
+            const std::lock_guard<std::mutex> lock(bus->mutex);
+            bus->room = true;
         }
         next_state = Clock::now() + kInterval;
     }
 
     running.store(nullptr);
+    // A prompt still running is kept as far as it got, as the window keeps it.
+    try {
+        persist_at_close();
+    } catch (const std::exception& e) {
+        // Nobody is left to tell, so the log is told as well.
+        std::fprintf(stderr, "saving failed: %s\n", e.what());
+        log::note(std::string("saving at the end failed: ") + e.what());
+    }
     engine_->stop();
     // No shell outlives the program it was opened in.
     tools::terminal::close_all();

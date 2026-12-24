@@ -77,6 +77,14 @@ struct OpenChat {
     /// model's own default. Only where the template can switch it.
     std::string thinking;
 
+    /// Asked in passing: see ChatRequest::passing.
+    bool passing = false;
+
+    /// Whoever asks also reads the lines of Crucible's own protocol, so a call
+    /// to a tool the model was never offered may come as the line that means
+    /// the same. See harmony.hpp. Not for a client, who offered the tools.
+    bool reads_lines = false;
+
     ModelParams params;
 };
 
@@ -124,6 +132,12 @@ struct OpenChatResult {
     /// still be put to it the way the chat puts one (LoadedModel::chat).
     bool untemplated = false;
 
+    /// The server could not read what the model wrote as its format, a call it
+    /// got wrong or only what looked like one, and gave up on it: what was
+    /// handed on is the start of an answer that nobody has. The next may be
+    /// one it can read.
+    bool unread = false;
+
     /// The prompt, as this model reads it, is this many tokens and does not
     /// fit its context. Zero when it fits.
     int too_long = 0;
@@ -143,6 +157,10 @@ struct Embedded {
 
 namespace detail {
 
+/// What is said of a prompt of `asked` tokens that a context of `context`
+/// does not hold.
+std::string does_not_fit(int context, int asked);
+
 /// An error from a chat template in the template's own words. The Jinja
 /// engine quotes the template around the place it stopped, which means
 /// nothing to whoever sent the request, since they did not write it. Empty
@@ -159,12 +177,60 @@ std::string why_unreadable(const std::string& source);
 /// and none of the tags in `closes` after it.
 bool inside_thinking(const std::string& opening, const std::string& open, const std::vector<std::string>& closes);
 
-/// `messages` as the chat template `source` writes them for a reply without
-/// thinking, which is how LoadedModel::chat asks a model whose thinking
-/// switches when thinking is off. Empty when the template will not render
-/// them.
-std::string unthinking_prompt(const std::string& source, const std::vector<ChatMessage>& messages);
+/// Whether a model with the chat template `source` is asked for everything
+/// through it: see LoadedModel::by_its_template. False for a template that
+/// cannot be read.
+bool goes_by_its_template(const std::string& source);
+
+/// Whether a model with the chat template `source` can be offered tools in its
+/// own format: the template writes them into the prompt, and the calls made to
+/// them. False for a template that cannot be read.
+bool speaks_tools(const std::string& source);
+
+/// Whether the calls a model with the chat template `source` makes have no
+/// mark, as Llama 3's have none: see bare_calls.hpp.
+bool calls_are_bare(std::string_view source);
+
+/// Whether a model with the chat template `source` turns down what none of
+/// its tools is for. LFM2.5's do, with either of the templates they come with.
+/// Offered functions, the 1.2B answered 46 of 120 everyday questions, "I can't
+/// tell jokes, my functions are about files" being the rest. Told the lines
+/// to write it answered 119.
+bool turns_questions_down(std::string_view source);
+
+/// Whether the chat template `source` tells the model of its tools and leaves
+/// the calls it made out of the conversation, so that all it sees of them is
+/// the answers. The one in LiquidAI's own files of LFM2.5 1.2B and 350M does,
+/// and the one they put beside the weights since does not. Not said of LFM2's,
+/// which has its list of tools between marks: offered them that way LFM2 8B
+/// said it had made a file and called nothing, where told the lines it did.
+bool leaves_calls_out(std::string_view source);
+
+/// `messages` for such a template: the calls in each written into its words,
+/// as that model writes them and as the newer template does.
+nlohmann::json with_calls_in_words(nlohmann::json messages);
+
+/// A tool call's id as OpenAI writes them: "call_" and 24 letters.
+std::string new_call_id();
+
+/// The setting of Llama 3's chat templates that, when it is false, has the
+/// tools described in the system message. Left alone they stand in the first
+/// question, under a request for "a JSON for a function call ... that best
+/// answers the given prompt", and the model calls one to say hello.
+inline constexpr const char* kToolsInQuestion = "tools_in_user_message";
+
+/// `messages` as the chat template `source` writes them when it is told how
+/// hard to think, by an effort and by thinking switched on or off as
+/// ChatRequest has them. `opened`, when given, is the start tag of a thinking
+/// block that leaves the reply inside of. Empty when the template will not
+/// render them.
+std::string told_prompt(const std::string& source, const std::vector<ChatMessage>& messages, std::string_view effort,
+                        std::string_view thinking, std::string* opened = nullptr);
 
 }  // namespace detail
+
+/// `message` as OpenChat::messages has one: each picture's place ahead of the
+/// words it came with, and its bytes added to `images`.
+nlohmann::json open_message(const ChatMessage& message, std::vector<ChatImage>& images);
 
 }  // namespace crucible

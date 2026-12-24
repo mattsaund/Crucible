@@ -92,10 +92,11 @@ std::string nearest(const std::vector<std::string>& levels, std::string_view wan
 Profile from_template(const std::string& source, bool shut_here = true);
 
 /// What a model on this machine takes, from its chat template: a GGUF's own,
-/// or an MLX folder's (chat_template.jinja, or tokenizer_config.json's), which
-/// MLX's server renders rather than Crucible. Read once for as long as the
-/// file is the same. Empty for a model with no template to read.
-Profile of_local_model(const std::filesystem::path& path);
+/// a LiteRT file's, or a folder's (chat_template.jinja, or
+/// tokenizer_config.json's), which is never rendered here. For `shut_here` see
+/// from_template: false for a file another runtime serves. Read once for as
+/// long as the file is the same. Empty for a model with no template to read.
+Profile of_local_model(const std::filesystem::path& path, bool shut_here = true);
 
 /// What Anthropic's Models API says about a model: the levels its
 /// `capabilities.effort` marks as supported, and whether its thinking can be

@@ -9,21 +9,32 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace harness {
 
+/// What a case needs to run at all.
+enum class Needs {
+    Nothing,
+    Model,          ///< the GGUF CRUCIBLE_TEST_MODEL names, and a runtime to load it with
+    KnowingModel,   ///< and one that can answer a question: not CI's, which tells stories
+};
+
 struct TestCase {
     std::string           name;
     std::function<void()> body;
+    Needs                 needs = Needs::Nothing;
 };
 
 inline std::vector<TestCase>& registry() {
@@ -45,10 +56,28 @@ inline std::string& current_test() {
 }
 
 struct Registrar {
-    Registrar(const char* name, std::function<void()> body) {
-        registry().push_back({name, std::move(body)});
+    Registrar(const char* name, std::function<void()> body, Needs needs = Needs::Nothing) {
+        registry().push_back({name, std::move(body), needs});
     }
 };
+
+/// The GGUF a case that needs a model loads: a small one, named in
+/// CRUCIBLE_TEST_MODEL. Empty when none is.
+inline std::string test_model() {
+    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
+    return named == nullptr || *named == '\0' ? std::string() : std::filesystem::absolute(named).string();
+}
+
+/// Whether what a case needs is here.
+inline bool has(Needs needs) {
+    if (needs == Needs::Nothing) {
+        return true;
+    }
+    const std::string model = test_model();
+    std::error_code   ec;
+    return !model.empty()
+           && (needs == Needs::Model || std::filesystem::file_size(model, ec) >= std::uintmax_t{100} * 1000 * 1000);
+}
 
 /// A failure as GitHub Actions' own error command, for a run there.
 ///
@@ -90,11 +119,26 @@ inline void report_failure(const char* file, int line, const std::string& messag
     }
 }
 
-/// Every case, or only those named in `only`: CI runs a case that needs a
-/// model on its own, once a runtime is in place to load one with. A name no
-/// case has is a failure, so that a case renamed is not quietly skipped.
-inline int run_all(const std::vector<std::string>& only = {}) {
+/// Every case, or only those named in `only`, where "--models" is every one
+/// that needs a model: CI runs those on their own, once a runtime is in place
+/// to load one with. A name no case has is a failure, so that a case renamed
+/// is not quietly skipped, and so is asking for the cases that need a model
+/// with none named.
+inline int run_all(std::vector<std::string> only = {}) {
     int failed_cases = 0;
+    int skipped      = 0;
+    if (const auto all = std::find(only.begin(), only.end(), "--models"); all != only.end()) {
+        only.erase(all);
+        for (const TestCase& test : registry()) {
+            if (test.needs != Needs::Nothing) {
+                only.push_back(test.name);
+            }
+        }
+        if (test_model().empty()) {
+            std::cout << "  CRUCIBLE_TEST_MODEL names no model" << std::endl;
+            ++failed_cases;
+        }
+    }
     for (const std::string& name : only) {
         if (std::none_of(registry().begin(), registry().end(),
                          [&name](const TestCase& test) { return test.name == name; })) {
@@ -108,6 +152,10 @@ inline int run_all(const std::vector<std::string>& only = {}) {
     std::vector<std::pair<double, std::string>> took;
     for (const TestCase& test : registry()) {
         if (!only.empty() && std::find(only.begin(), only.end(), test.name) == only.end()) {
+            continue;
+        }
+        if (!has(test.needs)) {
+            ++skipped;
             continue;
         }
         const int before = failure_count();
@@ -142,8 +190,11 @@ inline int run_all(const std::vector<std::string>& only = {}) {
         std::cout << seconds << took[i].second << "\n";
     }
 
-    std::cout << "\n"
-              << took.size() << " cases, " << failed_cases << " failed, "
+    std::cout << "\n";
+    if (skipped > 0) {
+        std::cout << skipped << " skipped, for a model CRUCIBLE_TEST_MODEL does not name\n";
+    }
+    std::cout << took.size() << " cases, " << failed_cases << " failed, "
               << failure_count() << " assertions failed\n";
     return failed_cases == 0 ? 0 : 1;
 }
@@ -153,6 +204,19 @@ inline int run_all(const std::vector<std::string>& only = {}) {
 #define TEST(name)                                                            \
     static void name();                                                       \
     static const harness::Registrar registrar_##name(#name, name);            \
+    static void name()
+
+/// A case that loads a model, harness::test_model(). Skipped, and counted,
+/// where none is named.
+#define MODEL_TEST(name)                                                      \
+    static void name();                                                       \
+    static const harness::Registrar registrar_##name(#name, name, harness::Needs::Model); \
+    static void name()
+
+/// One whose model has to know the answer.
+#define KNOWING_MODEL_TEST(name)                                              \
+    static void name();                                                       \
+    static const harness::Registrar registrar_##name(#name, name, harness::Needs::KnowingModel); \
     static void name()
 
 /// Compare with operator==, printing both sides when they differ.

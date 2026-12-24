@@ -15,8 +15,10 @@
 //
 // A model on this machine answers in OpenAI's own shape -- tools, calls and
 // their results, a schema for the answer, pictures -- through its own chat
-// template (see LoadedModel::open_chat). A provider's model and an MLX one
-// are asked as the chat asks them: text and pictures.
+// template (see LoadedModel::open_chat). One on another runtime takes tools
+// too, where the runtime reads its calls, and is otherwise asked as the chat
+// asks it, as a provider's is: text and pictures. A GGUF with another runtime
+// chosen for it is still llama.cpp's for the rest.
 //
 // The chat goes on all the while. A request waits for whoever has the model,
 // and says what it waits for; nothing the app is doing waits on a request
@@ -28,25 +30,14 @@
 #include <thread>
 
 #include "crucible/config/paths.hpp"
+#include "crucible/llm/mlx_model.hpp"
 #include "crucible/llm/model_catalog.hpp"
 #include "crucible/llm/response_filter.hpp"
+#include "crucible/runner/catalog.hpp"
+#include "crucible/runner/format.hpp"
 
 namespace crucible {
 namespace {
-
-/// `messages` with the line a reasoning model reads its effort from, which
-/// gpt-oss takes from the system message (see Config::reasoning_effort).
-std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& effort) {
-    const std::string line = "Reasoning: " + effort;
-    for (ChatMessage& message : messages) {
-        if (message.role == "system") {
-            message.content += "\n" + line;
-            return messages;
-        }
-    }
-    messages.insert(messages.begin(), ChatMessage{"system", line});
-    return messages;
-}
 
 /// Whether the conversation has a call in it, or a call's result: a turn
 /// only a chat template can write.
@@ -60,6 +51,17 @@ bool has_tool_turns(const nlohmann::json& chat) {
         }
     }
     return false;
+}
+
+/// Whether what is asked takes the model's own chat template: tools it may
+/// call, the calls and results of a conversation, an answer held to a schema.
+bool wants_template(const serve::Ask& ask) {
+    return (!ask.tools.is_null() && ask.tool_choice != "none") || has_tool_turns(ask.chat) || !ask.schema.empty();
+}
+
+bool has_pictures(const serve::Ask& ask) {
+    return std::any_of(ask.messages.begin(), ask.messages.end(),
+                       [](const ChatMessage& message) { return !message.images.empty(); });
 }
 
 }  // namespace
@@ -187,6 +189,20 @@ std::string Engine::serve_blocker() const {
 }
 
 serve::Answer Engine::serve_request(const serve::Ask& ask, const serve::Sink& sink) {
+    // The delegator reads ahead for nobody meanwhile (see warm_delegator),
+    // and goes on when this is answered.
+    struct Serving {
+        explicit Serving(Engine& of) : engine(of) { engine.serving_.fetch_add(1); }
+        ~Serving() {
+            if (engine.serving_.fetch_sub(1) == 1) {
+                engine.want_warm();
+            }
+        }
+        Serving(const Serving&)            = delete;
+        Serving& operator=(const Serving&) = delete;
+        Engine& engine;
+    } const serving{*this};
+
     serve::Answer out;
     const CancelCallback cancel = [this, &sink] {
         return sink.cancel() || !running_.load(std::memory_order_relaxed);
@@ -289,13 +305,29 @@ serve::Answer Engine::serve_request(const serve::Ask& ask, const serve::Sink& si
     // Held under the seat that has the same file, when one does: the chat and
     // the server then share one copy, and the chat answering with it while a
     // request comes is a wait for the model, not a swap.
-    ExpertId          holder;
-    const ModelParams params = served_params(config, &holder);
-    HeldModel         held   = hold_served(params, holder, sink, cancel, out);
+    ExpertId    holder;
+    ModelParams params = served_params(config, &holder);
+    const bool  gguf   = runner::format_of(params.path) == runner::Format::Gguf;
+    if (gguf && (ask.raw || !ask.schema.empty() || (wants_template(ask) && has_pictures(ask)))) {
+        params.runtime = runner::kLlama;   // the one here that can, whichever runs the rest
+    }
+    HeldModel held = hold_served(params, holder, sink, cancel, out);
     if (held.model == nullptr) {
         return out;
     }
-    return serve_with(*held.model, dynamic_cast<LoadedModel*>(held.model), params, ask, sink, cancel);
+    const auto          local  = [&held] { return dynamic_cast<LoadedModel*>(held.model); };
+    const serve::Answer answer = serve_with(*held.model, local(), params, ask, sink, cancel);
+    if (gguf && answer.refused && local() == nullptr) {
+        // A runtime that reads none of this model's calls, or will not have
+        // the tools once it is asked, leaves them to llama.cpp, which may.
+        held           = {};
+        params.runtime = runner::kLlama;
+        held           = hold_served(params, holder, sink, cancel, out);
+        if (held.model != nullptr) {
+            return serve_with(*held.model, local(), params, ask, sink, cancel);
+        }
+    }
+    return answer;
 }
 
 Engine::HeldModel Engine::hold_served(const ModelParams& params, const ExpertId& holder, const serve::Sink& sink,
@@ -318,10 +350,14 @@ Engine::HeldModel Engine::hold_served(const ModelParams& params, const ExpertId&
             sink.waiting(serve_blocker());
             host.lock();
         }
-        for (const ModelHost::Held& held : host_->held()) {
-            resident = resident || held.model->path() == params.path;
+        const runner::Runner* runner = runner_of(params);
+        if (runner != nullptr && runner->source != runner::Source::BuiltIn) {
+            resident = runner_.runner() == runner && runner_.served() == params.path;
+        } else {
+            for (const ModelHost::Held& held : host_->held()) {
+                resident = resident || held.model->path() == params.path;
+            }
         }
-        resident = resident || mlx_.serving(params.path);
     }
     if (cancel()) {
         out.status = 503;
@@ -372,16 +408,11 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
     const auto too_long = [&out, context](int asked) {
         out.status = 400;
         out.code   = "context_length_exceeded";
-        out.error  = "This model's context is " + std::to_string(context) + " tokens, and the request is "
-                   + std::to_string(asked);
+        out.error  = crucible::detail::does_not_fit(context, asked);
         return out;
     };
-    const bool pictures = std::any_of(ask.messages.begin(), ask.messages.end(),
-                                      [](const ChatMessage& message) { return !message.images.empty(); });
-    // What only a chat template can write: tools the model may call, the
-    // calls and results of a conversation, an answer held to a schema.
-    const bool offered  = !ask.tools.is_null() && ask.tool_choice != "none";
-    const bool templated = offered || has_tool_turns(ask.chat) || !ask.schema.empty();
+    const bool      pictures  = has_pictures(ask);
+    const bool      templated = wants_template(ask);
     GenerationStats stats;
     bool            answered = false;   ///< by the model's own template
 
@@ -400,10 +431,11 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         sink.waiting("");
         stats    = local->generate(ask.prompt, params, [&sink](std::string_view text) { sink.answer(text); }, cancel);
         answered = true;
-    } else if (local != nullptr) {
+    } else if (local != nullptr || (templated && ask.schema.empty() && !pictures && model.speaks_tools())) {
         // OpenAI's shape, through the model's own template: the tools and the
         // calls in it written as the model was trained to read them, and the
-        // answer read back into its reasoning, its content and its calls.
+        // answer read back into its reasoning, its content and its calls. By
+        // the runtime that has it, for a model on another.
         OpenChat chat;
         chat.messages = ask.chat;
         for (const ChatMessage& message : ask.messages) {
@@ -430,7 +462,7 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
                 sink.call(serve::CallPiece{delta.call, delta.tool.id, delta.tool.name, delta.tool.arguments});
             }
         };
-        const OpenChatResult result = local->open_chat(chat, open);
+        const OpenChatResult result = model.open_chat(chat, open);
         if (result.too_long > 0) {
             return too_long(result.too_long);
         }
@@ -440,21 +472,29 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         // is how every request was put to it before there were tools.
         answered = !(result.untemplated && !templated);
         if (answered && !result.error.empty()) {
-            out.status = result.refused ? 400 : 500;
-            out.error  = result.error;
+            out.status  = result.refused ? 400 : 500;
+            out.error   = result.error;
+            out.refused = result.refused;
         }
         stats = result.stats;
     }
     if (!answered) {
-        // A provider's model, an MLX one, or one whose template would not
-        // render the conversation, asked as the chat asks it: what only a
-        // chat template can write is refused rather than dropped, for an
-        // answer to a question it never saw is no answer.
+        // A provider's model, one on another runtime, or one whose template
+        // would not render the conversation, asked as the chat asks it: what
+        // only a chat template can write is refused rather than dropped, for
+        // an answer to a question it never saw is no answer.
         if (templated) {
-            out.status = 400;
-            out.error  = std::string(offered || has_tool_turns(ask.chat) ? "Tools need" : "A JSON response_format needs")
-                       + " a GGUF model on this machine, and this server's is "
-                       + (params.remote() ? "a provider's" : "an MLX model");
+            out.status  = 400;
+            out.refused = true;
+            const bool        tools  = (!ask.tools.is_null() && ask.tool_choice != "none") || has_tool_turns(ask.chat);
+            const std::string format = std::string(runner::format_name(runner::format_of(params.path)));
+            if (tools && !params.remote() && !pictures && ask.schema.empty()) {
+                const runner::Runner* const runner = runner_of(params);
+                out.error = "This model takes no tools on " + (runner != nullptr ? std::string(runner->name) : format);
+            } else {
+                out.error = std::string(tools ? "Tools need" : "A JSON response_format needs")
+                          + " a GGUF model on this machine, and this server's is " + (params.remote() ? "a provider's" : format);
+            }
             return out;
         }
         if (pictures && !model.sees_images()) {
@@ -462,20 +502,18 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
             out.error  = "This model reads no pictures";
             return out;
         }
-        // A model here reads its effort from the system message, as the level
-        // nearest the one asked that it takes; a provider's is sent it as a
-        // field of the request.
-        const std::string level = ask.effort == "none" || params.remote()
-                                      ? std::string()
-                                      : reasoning::nearest(model.reasoning().levels, ask.effort);
-        const std::vector<ChatMessage> messages = !level.empty() ? with_effort(ask.messages, level) : ask.messages;
         // Measured before it is sent rather than cut to fit: a model that
         // silently loses the start of a conversation, its instructions with
         // it, answers some other question. This waits for whoever is
-        // answering with the model, since it reads the model's template.
-        const int asked = model.prompt_tokens(messages);
-        if (asked >= context) {
-            return too_long(asked);
+        // answering with the model, since it reads the model's template. Of
+        // one that is asked over a connection there is only an estimate here,
+        // and it says itself when a prompt is too long. All but MLX, whose
+        // context has no end, and which is held to the one that is set.
+        const runner::Runner* const runner = params.remote() ? nullptr : runner_of(params);
+        if (local != nullptr || (runner != nullptr && runner->source == runner::Source::Trainer)) {
+            if (const int asked = model.prompt_tokens(ask.messages); asked >= context) {
+                return too_long(asked);
+            }
         }
         sink.waiting("");
 
@@ -521,8 +559,11 @@ serve::Answer Engine::serve_with(ChatModel& model, LoadedModel* local, ModelPara
         const bool             none     = ask.effort == "none";
         const std::string_view effort   = none ? std::string_view() : std::string_view(ask.effort);
         const std::string_view thinking = none ? "off" : effort.empty() ? "" : "on";
-        const ChatResult result = model.chat(ChatRequest{messages, params, effort, thinking}, chat_sink);
+        const ChatResult result = model.chat(ChatRequest{ask.messages, params, effort, thinking}, chat_sink);
         sort(filter.flush());
+        if (result.too_long > 0) {
+            return too_long(result.too_long);
+        }
         if (!result.error.empty()) {
             out.status = 502;
             out.error  = result.error;
@@ -567,22 +608,25 @@ serve::Answer Engine::serve_embeddings(const serve::Ask& ask, const serve::Sink&
         return out;
     };
 
+    // llama.cpp makes them, whatever runs the model's answers.
+    const auto embed_on = [&](ModelParams params, const ExpertId& holder) {
+        if (std::filesystem::is_directory(params.path)) {
+            out.status = 400;
+            out.error  = "Only a GGUF makes embeddings here: choose one for them in Settings, Server";
+            return out;
+        }
+        params.runtime       = runner::kLlama;
+        const HeldModel held = hold_served(params, holder, sink, cancel, out);
+        auto* const     here = dynamic_cast<LoadedModel*>(held.model);
+        return here == nullptr ? out : embed_with(*here);
+    };
+
     // The model chosen for embeddings, when one is and it is the one asked.
     const std::string apart = embedder_file(config);
     if (!apart.empty() && ask.model == std::filesystem::path(apart).filename().string()) {
         ExpertId          holder;
         const ModelParams params = file_params(config, apart, &holder);
-        HeldModel         held   = hold_served(params, holder, sink, cancel, out);
-        if (held.model == nullptr) {
-            return out;
-        }
-        auto* local = dynamic_cast<LoadedModel*>(held.model);
-        if (local == nullptr) {
-            out.status = 400;
-            out.error  = "An MLX model makes no embeddings here: choose a GGUF for them";
-            return out;
-        }
-        return embed_with(*local);
+        return embed_on(params, holder);
     }
     if (ask.model != served_id(config)) {
         out.status = 404;
@@ -619,17 +663,7 @@ serve::Answer Engine::serve_embeddings(const serve::Ask& ask, const serve::Sink&
     }
     ExpertId          holder;
     const ModelParams params = served_params(config, &holder);
-    HeldModel         held   = hold_served(params, holder, sink, cancel, out);
-    if (held.model == nullptr) {
-        return out;
-    }
-    auto* local = dynamic_cast<LoadedModel*>(held.model);
-    if (local == nullptr) {
-        out.status = 400;
-        out.error  = "An MLX model makes no embeddings here: choose a GGUF for them in Settings, Server";
-        return out;
-    }
-    return embed_with(*local);
+    return embed_on(params, holder);
 }
 
 }  // namespace crucible

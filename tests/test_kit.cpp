@@ -148,13 +148,15 @@ TEST(a_starter_is_fetched_only_for_a_machine_with_nothing_to_build_with) {
 TEST(a_starter_is_seated_as_programming_and_everything_falls_back_to_it) {
     TempDir dir;
     Config config;
-    config.models_dir = dir.path().string();
+    config.models_dir     = dir.path().string();
+    config.defaults.n_ctx = 16384;
     std::ofstream(dir.path() / "coder.gguf") << "GGUF";
     starter::seat(config, "coder.gguf");
     CHECK_EQ(config.roster.size(), std::size_t{1});
     const ExpertId id = config.roster.experts().front().id;
     CHECK_EQ(config.roster.experts().front().name, std::string("Programming"));
     CHECK(config.has_expert(id));
+    CHECK_EQ(config.expert(id).n_ctx, 16384);   // as Settings has it for everybody
     CHECK_EQ(config.routing.default_expert, id);
 
     // Seats that were there keep their models; only the empty ones are filled.

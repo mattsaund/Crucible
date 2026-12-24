@@ -564,27 +564,131 @@ TEST(every_route_source_survives_a_round_trip_through_its_name) {
              static_cast<int>(RouteSource::Fallback));
 }
 
-TEST(a_reply_still_streaming_is_not_written) {
+TEST(a_prompt_still_running_is_kept_as_one_that_was_cut_off) {
     TempDir temp;
     const ScopedDataHome scoped(temp.path());
 
     SessionStore store(Project::current());
     std::vector<Turn> turns{finished_turn("done", "an answer", 10)};
     Turn in_flight;
-    in_flight.prompt    = "still going";
+    in_flight.prompt    = "build me a site";
     in_flight.reply     = "half an ans";
     in_flight.streaming = true;
+    in_flight.actions.push_back({"wrote index.html  +40", "", "", ""});
+    in_flight.actions.push_back({"ran npm install", "", "", ""});
     turns.push_back(in_flight);
 
     std::string error;
     CHECK(store.save(turns, TokenUsage{}, error));
 
+    // Crucible went away there: what it had done is not lost with it.
     std::vector<Turn> loaded;
     TokenUsage usage;
     CHECK(store.load(store.session_id(), loaded, usage, error));
-    // A half-finished reply is not something to resume into.
-    CHECK_EQ(loaded.size(), std::size_t{1});
-    CHECK_EQ(loaded[0].prompt, std::string("done"));
+    CHECK_EQ(loaded.size(), std::size_t{2});
+    CHECK(!loaded[0].interrupted);
+    CHECK(loaded[1].interrupted);
+    CHECK(loaded[1].canceled);
+    CHECK(!loaded[1].streaming);
+    CHECK_EQ(loaded[1].prompt, std::string("build me a site"));
+    CHECK_EQ(loaded[1].reply, std::string("half an ans"));
+    CHECK_EQ(loaded[1].actions.size(), std::size_t{2});
+
+    // The expert is told what was asked and done, and what it had said.
+    TurnList list;
+    for (const Turn& turn : loaded) {
+        list.push_back(turn);
+    }
+    const std::vector<ChatMessage> history = history_of(list);
+    CHECK_EQ(history.size(), std::size_t{4});
+    CHECK_EQ(history[2].content, std::string("build me a site"));
+    CHECK_EQ(history[3].content, std::string("(Cut off before it was finished. Done by then:"
+                                             "\n- wrote index.html  +40\n- ran npm install)\n\nhalf an ans"));
+
+    // Saved again with more after it, it is still what it was.
+    loaded.push_back(finished_turn("go on", "finished it", 4));
+    CHECK(store.save(loaded, TokenUsage{}, error));
+    CHECK(store.load(store.session_id(), loaded, usage, error));
+    CHECK_EQ(loaded.size(), std::size_t{3});
+    CHECK(loaded[1].interrupted);
+
+    // And one that goes on to finish is written over as what it came to.
+    turns[1].streaming = false;
+    turns[1].reply     = "the whole answer";
+    CHECK(store.save(turns, TokenUsage{}, error));
+    CHECK(store.load(store.session_id(), loaded, usage, error));
+    CHECK_EQ(loaded.size(), std::size_t{2});
+    CHECK(!loaded[1].interrupted);
+    CHECK(!loaded[1].canceled);
+    CHECK_EQ(loaded[1].reply, std::string("the whole answer"));
+}
+
+TEST(an_expert_is_told_what_it_had_said_when_it_was_cut_off) {
+    const auto told = [](const std::string& reply, bool acted = false) {
+        Turn turn;
+        turn.prompt      = "a long story about the sea";
+        turn.reply       = reply;
+        turn.canceled    = true;
+        turn.interrupted = true;
+        if (acted) {
+            turn.actions.push_back({"wrote sea.md  +9", "", "", ""});
+        }
+        TurnList list;
+        list.push_back(turn);
+        const std::vector<ChatMessage> history = history_of(list);
+        CHECK_EQ(history.size(), std::size_t{2});
+        CHECK_EQ(history[0].content, turn.prompt);
+        return history[1].content;
+    };
+    const std::string cut = "(Cut off before it was finished.)\n\n";
+    CHECK_EQ(told("The sea was wide.\n\nIt was also deep, and"), cut + "The sea was wide.\n\nIt was also deep, and");
+    CHECK_EQ(told(""), std::string("(Cut off before it was answered.)"));
+    CHECK_EQ(told("", true), std::string("(Cut off before it was finished. Done by then:\n- wrote sea.md  +9)"));
+    // A call it was still writing was never made, and is not told as if it had been.
+    CHECK_EQ(told("I will start with the page.\n\nWRITE: index.html\n```html\n<!DOCTYPE html>\n<html>"),
+             cut + "I will start with the page.");
+    CHECK_EQ(told("WRITE: index.html\n```html\n<!DOCTYPE html>", true),
+             std::string("(Cut off before it was finished. Done by then:\n- wrote sea.md  +9)"));
+}
+
+TEST(what_a_turn_did_is_kept_however_it_ended) {
+    TempDir temp;
+    const ScopedDataHome scoped(temp.path());
+    SessionStore store(Project::current());
+
+    // Stopped before it said a word, after it had written a file.
+    Turn stopped;
+    stopped.prompt   = "write a page";
+    stopped.canceled = true;
+    stopped.actions.push_back({"wrote page.html  +12", "", "", ""});
+    // Failed the same way.
+    Turn failed;
+    failed.prompt = "and another";
+    failed.failed = true;
+    failed.reply  = "the model could not be loaded";
+    failed.actions.push_back({"wrote other.html  +3", "", "", ""});
+    // Failed having done nothing: its reply is the error, and no history.
+    Turn nothing;
+    nothing.prompt = "hello";
+    nothing.failed = true;
+    nothing.reply  = "no expert is configured";
+
+    std::string error;
+    CHECK(store.save({stopped, failed, nothing}, TokenUsage{}, error));
+    std::vector<Turn> loaded;
+    TokenUsage usage;
+    CHECK(store.load(store.session_id(), loaded, usage, error));
+    CHECK_EQ(loaded.size(), std::size_t{2});
+    CHECK(loaded[0].canceled);
+    CHECK(!loaded[0].interrupted);
+    CHECK(loaded[1].failed);
+    CHECK_EQ(loaded[1].actions.size(), std::size_t{1});
+    // Neither is an answer, so neither is given back to an expert.
+    TurnList list;
+    for (const Turn& turn : loaded) {
+        list.push_back(turn);
+    }
+    CHECK(history_of(list).empty());
 }
 
 TEST(sessions_are_listed_newest_first_with_the_first_prompt_as_the_title) {

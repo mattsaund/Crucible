@@ -38,6 +38,7 @@
 #include "crucible/serve/tls.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/http.hpp"
+#include "scripted_model.hpp"
 
 namespace {
 
@@ -1814,14 +1815,10 @@ TEST(the_engine_keeps_its_certificate_with_its_data) {
 
 namespace {
 
-/// The model named for the cases below, whole, or empty when none is named
-/// or there is no curl to ask with.
+/// The model named for the cases below, or empty where there is no curl to
+/// ask with.
 std::filesystem::path test_model() {
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    if (named == nullptr || *named == '\0' || !curl_here()) {
-        return {};
-    }
-    return std::filesystem::absolute(named);
+    return curl_here() ? std::filesystem::path(harness::test_model()) : std::filesystem::path();
 }
 
 /// What a request to a real model came to: its status, and its body as an
@@ -2174,13 +2171,12 @@ TEST(a_level_asked_of_the_server_reaches_a_model_that_thinks_only_when_asked) {
     }
 }
 
-TEST(a_chat_template_that_will_not_write_a_conversation_still_answers_it_and_refuses_tools_in_its_words) {
-    // Only where a model is named. Copies of it with a template that refuses
-    // two user turns in a row, and with one llama.cpp cannot read: a plain
-    // chat either will not write is answered all the same, the chat's way,
-    // as every request was before there were tools. Tools and a JSON
-    // answer, which only the template can write, are refused, saying why in
-    // the template's own words.
+MODEL_TEST(a_chat_template_that_will_not_write_a_conversation_still_answers_it_and_refuses_tools_in_its_words) {
+    // Copies of the model with a template that refuses two user turns in a
+    // row, and with one llama.cpp cannot read: a plain chat either will not
+    // write is answered all the same, the chat's way, as every request was
+    // before there were tools. Tools and a JSON answer, which only the
+    // template can write, are refused, saying why in the template's own words.
     const std::filesystem::path model = model_to_copy();
     if (model.empty()) {
         return;
@@ -2233,12 +2229,12 @@ TEST(a_chat_template_that_will_not_write_a_conversation_still_answers_it_and_ref
     }
 }
 
-TEST(a_reply_its_template_opens_with_thinking_is_answered_at_once_when_none_is_asked) {
-    // Only where a model is named. A copy of it with a template shaped as
-    // LFM2.5's, which opens every reply with a thinking block whatever it is
-    // told: asked to think not at all, the block is shut before the model
-    // writes, and what it writes is the answer, from its first word, whole
-    // and streamed. Before, everything it wrote was read as thinking.
+MODEL_TEST(a_reply_its_template_opens_with_thinking_is_answered_at_once_when_none_is_asked) {
+    // A copy of the model with a template shaped as LFM2.5's, which opens
+    // every reply with a thinking block whatever it is told: asked to think
+    // not at all, the block is shut before the model writes, and what it
+    // writes is the answer, from its first word, whole and streamed. Before,
+    // everything it wrote was read as thinking.
     const std::filesystem::path model = model_to_copy();
     if (model.empty()) {
         return;
@@ -2276,12 +2272,49 @@ TEST(a_reply_its_template_opens_with_thinking_is_answered_at_once_when_none_is_a
     CHECK_EQ(told.content, content);
 }
 
-TEST(the_engine_serves_a_real_model) {
-    // Only where a model is named. The same requests, answered by the engine
-    // from the model held as a seat holds one. A model that thinks is asked
-    // not to, which a template that can be told so is told, and has tokens
-    // enough to think in where it cannot be: the answer is looked for in the
-    // content, which has nothing of the thinking in it.
+MODEL_TEST(a_reply_that_writes_its_end_of_turn_out_ends_there_for_a_client_too) {
+    // The one answering is a script (scripted_model.hpp): it ends its turn
+    // with a marker its vocabulary has no token for, as BharatGPT does, and
+    // goes on to ask itself the next question. A client is sent the answer,
+    // and no part of the marker, whole or a piece at a time.
+    if (test_model().empty()) {
+        return;
+    }
+    const std::filesystem::path runtimes = paths::runtimes_dir();
+    TempDir                     made;
+    const std::filesystem::path file = made.path() / "scripted.gguf";
+    ScriptedModel               script;
+    script.says          = {"Paris", ".", "<end", "_of", "_turn", ">\n", "And", " of", " Spain", "?"};
+    script.chat_template = kGemma2Template;
+    CHECK(script.write(file));
+    const Serving serving(runtimes, file);
+    if (!serving.ready) {
+        return;
+    }
+    const std::string url = serving.base + "/v1/chat/completions";
+    json asked{{"messages", json::array({json{{"role", "user"}, {"content", "The capital of France?"}}})},
+               {"temperature", 0},
+               {"max_tokens", 64}};
+    const Reply reply = answered(url, asked);
+    CHECK_EQ(message_of(reply).value("content", ""), "Paris.");
+    CHECK_EQ(finish_of(reply), "stop");
+
+    asked["stream"] = true;
+    const Events events = stream(url, asked);
+    const Told   told   = told_by(events);
+    CHECK_EQ(told.content, "Paris.");
+    CHECK_EQ(told.finish, "stop");
+    for (const json& event : events.data) {
+        CHECK(event.dump().find("<end") == std::string::npos);
+    }
+}
+
+KNOWING_MODEL_TEST(the_engine_serves_a_real_model) {
+    // The same requests, answered by the engine from the model held as a seat
+    // holds one. A model that thinks is asked not to, which a template that
+    // can be told so is told, and has tokens enough to think in where it
+    // cannot be: the answer is looked for in the content, which has nothing of
+    // the thinking in it.
     const std::filesystem::path model = test_model();
     if (model.empty()) {
         return;
@@ -2412,13 +2445,13 @@ TEST(the_engine_serves_a_real_model) {
     CHECK(!engine.server_status().listening);
 }
 
-TEST(crucible_closing_mid_answer_frees_the_model_only_once_the_request_is_done) {
-    // Only where a model is named, as above. A request answered by a model
-    // from the folder holds it with a lease, not the models' lock, and the
-    // engine's own thread freed every model as soon as it was told to stop,
-    // while stop() was still waiting for the server: the request went on
-    // reading from a context that was gone, and Crucible crashed as it
-    // closed. The server's thread is done with the model before it is freed.
+MODEL_TEST(crucible_closing_mid_answer_frees_the_model_only_once_the_request_is_done) {
+    // A request answered by a model from the folder holds it with a lease, not
+    // the models' lock, and the engine's own thread freed every model as soon
+    // as it was told to stop, while stop() was still waiting for the server:
+    // the request went on reading from a context that was gone, and Crucible
+    // crashed as it closed. The server's thread is done with the model before
+    // it is freed.
     const std::filesystem::path file = test_model();
     if (file.empty()) {
         return;
@@ -2466,7 +2499,9 @@ TEST(crucible_closing_mid_answer_frees_the_model_only_once_the_request_is_done) 
         }
     }
     CHECK(answering);
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    // Into the prompt, which a small model on a fast card still has read in a
+    // fifth of a second, and its whole answer written soon after.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     const auto began = std::chrono::steady_clock::now();
     engine.stop();

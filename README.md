@@ -115,6 +115,8 @@ ___
 - **A change is a sentence.** "Make the button blue" is made and shown.
 - Every prompt is a turn of the conversation, so "now add dark mode" knows the
   project.
+- A prompt cut off by closing Crucible is kept with all that was done, and the
+  expert goes on from there when you ask.
 
 ### Code
 
@@ -192,10 +194,10 @@ Every model, local or not, gets the same tools in a trusted folder:
 ### Models
 
 - **Download from Hugging Face** in **Models**. Search, sort by best match,
-  downloads, likes or recently updated, pick GGUF or MLX and a quantization,
-  and see whether it fits on the cards, runs partly on the CPU, or is too
-  large. Downloads carry on after a dropped line or a restart and are checked
-  against Hugging Face's checksum.
+  downloads, likes or recently updated, pick GGUF, MLX, Safetensors, EXL3,
+  LiteRT or OpenVINO and a quantization, and see whether it fits on the cards,
+  runs partly on the CPU, or is too large. Downloads carry on after a dropped
+  line or a restart and are checked against Hugging Face's checksum.
 - Each result shows its own picture when its card names one, and otherwise
   its maker's logo, the original maker's for a repack.
 - GGUF everywhere, MLX on Apple Silicon, where an MLX model can be the
@@ -261,20 +263,46 @@ Every model, local or not, gets the same tools in a trusted folder:
 
 ![The local server over HTTPS: its certificate's SHA-256, its addresses on this machine and the network, and the last requests](docs/images/server.png)
 
+### Runtimes
+
+- **Your models run on what you choose.** llama.cpp comes with Crucible and MLX
+  is there on Apple silicon. Settings, Runtimes has fourteen more.
+
+| Runtime | Models | Runs on |
+|---|---|---|
+| [SmaLLM](https://github.com/mattsaund/SmaLLM) | GGUF | any graphics card, or the processor |
+| [llama.cpp's own server](https://github.com/ggml-org/llama.cpp) | GGUF | any graphics card, or the processor |
+| [KoboldCpp](https://github.com/LostRuins/koboldcpp) | GGUF | any graphics card, or the processor |
+| [llamafile](https://github.com/mozilla-ai/llamafile) | GGUF | any graphics card, or the processor |
+| [Ollama](https://github.com/ollama/ollama) | GGUF | any graphics card, or the processor |
+| [mistral.rs](https://github.com/EricLBuehler/mistral.rs) | GGUF, Safetensors | NVIDIA on Linux, Apple silicon, or the processor |
+| [Transformers](https://github.com/huggingface/transformers) | Safetensors | NVIDIA, Apple silicon, or the processor |
+| [vLLM](https://github.com/vllm-project/vllm) | Safetensors | NVIDIA on Linux, with gcc |
+| [SGLang](https://github.com/sgl-project/sglang) | Safetensors | NVIDIA on Linux, with g++ 15 or older |
+| [LMDeploy](https://github.com/InternLM/lmdeploy) | Safetensors | NVIDIA on Linux, with gcc |
+| [MAX](https://github.com/modular/modular) | Safetensors | NVIDIA on Linux |
+| [ExLlamaV3](https://github.com/theroyallab/tabbyAPI) | EXL3 | NVIDIA on Windows, or on Linux with gcc |
+| [LiteRT-LM](https://github.com/google-ai-edge/LiteRT-LM) | LiteRT | any graphics card, Apple silicon, or the processor |
+| [OpenVINO](https://github.com/openvinotoolkit/openvino.genai) | OpenVINO | Intel graphics or the processor, on Linux and Windows |
+
+- **Each updates on its own**, without a new Crucible. Install, update and
+  delete them one by one, or turn on Auto-update and Crucible keeps the ones you
+  have current, once a day.
+- One runtime runs every model of a format, and any expert can have another.
+  A quantized model that it cannot read goes to one that can.
+- A new version that does not start gives its place back to the one before.
+- llama.cpp and MLX update from the same page. A newer llama.cpp takes over at
+  the next start, the way LM Studio keeps its runtimes current.
+
+![Runtimes: llama.cpp and its version, and fourteen more, each with its own install, update or delete](docs/images/runtimes.png)
+
 ### Hardware
 
-- Runtimes (CPU, CUDA, Metal, Vulkan) install from Settings, downloaded or
-  compiled. A downloaded CUDA runtime needs only the NVIDIA driver, 580 or
-  newer.
-- **A newer llama.cpp without a new Crucible.** Settings, Runtimes lists the
-  versions published for this Crucible, and Use restarts on one. With
-  Auto-update on, Crucible fetches the newest once a day and runs on it from
-  the next start, the way LM Studio keeps its runtimes current.
-- MLX, on Apple silicon, updates from the same page.
+- llama.cpp runs on the processor, CUDA, Metal and Vulkan. Settings installs
+  what it needs for each, downloaded or compiled. A downloaded CUDA needs only
+  the NVIDIA driver, 580 or newer.
 - Several GPUs work as one, split automatically, evenly, by priority, or kept
   to a single card.
-
-![Runtimes: llama.cpp's version, kept up to date, and CPU, CUDA and Vulkan, all three active](docs/images/runtimes.png)
 
 ### History
 
@@ -291,12 +319,17 @@ Every model, local or not, gets the same tools in a trusted folder:
   the app does, over SSH too.
 - A box at the bottom, with what it is doing in one line right above it and the
   expert that has the prompt right below it.
-- Code changes are drawn as diffs and commands as they run, with their output.
-  The thinking sits among them, collapsed until you type `/showthinking`.
+- Code changes are drawn as diffs and commands as they run, with the last lines
+  of what they write while they write it. The thinking sits among them,
+  collapsed until you type `/showthinking`.
+- `/shelf` lists what the experts made in the chat, to read there or to
+  download, and the whole build as a zip.
+- `/expert` picks who answers and loads it right away. `/effort` has the levels
+  its model takes.
 - `/settings` has every page the app has, and `/models` searches Hugging Face
   and downloads what fits your cards.
-- `/effort`, `/expert`, `/resume`, `/files`, `/git`, `/preview`, `/create`,
-  `/bench`, `/server` and the rest. `/help` lists them.
+- `/resume`, `/files`, `/git`, `/preview`, `/create`, `/bench`, `/server` and
+  the rest. `/help` lists them.
 - `!command` runs a command, `@file` attaches a file, and `/name prompt` sends
   a prompt straight to one expert.
 - `cruciblecli -p "prompt"` answers once and exits, for scripts.

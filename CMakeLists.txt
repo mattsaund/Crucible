@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 project(crucible
-    VERSION     1.7.1
+    VERSION     1.8.0
     DESCRIPTION "An all in one local AI workshop: build software and chat with experts, and get, make and measure local models"
     LANGUAGES   C CXX)
 
@@ -121,9 +121,12 @@ endif()
 add_library(crucible_core STATIC
     # util: small standalone helpers with no Crucible dependencies
     src/util/text.cpp
+    src/util/log.cpp
+    src/util/file_lock.cpp
     src/util/format.cpp
     src/util/gguf.cpp
     src/util/diff.cpp
+    src/util/model_name.cpp
     src/util/platform.cpp
     src/util/fonts.cpp
     src/market/hub.cpp
@@ -150,6 +153,7 @@ add_library(crucible_core STATIC
     src/runtime/backend.cpp
     src/runtime/prebuilt.cpp
     src/runtime/llama_versions.cpp
+    src/runtime/trial.cpp
     src/runtime/cuda_libraries.cpp
     src/runtime/registry.cpp
     src/runtime/builder.cpp
@@ -180,6 +184,9 @@ add_library(crucible_core STATIC
     src/llm/model_shape.cpp
     src/llm/reasoning.cpp
     src/llm/response_filter.cpp
+    src/llm/harmony.cpp
+    src/llm/bare_calls.cpp
+    src/llm/turn_end.cpp
     src/tools/web_search.cpp
     src/tools/attachments.cpp
     src/tools/pdf_text.cpp
@@ -201,6 +208,7 @@ add_library(crucible_core STATIC
     src/app/self_source.cpp
     src/app/relocate.cpp
     src/llm/sampling.cpp
+    src/llm/decode.cpp
     src/llm/loaded_model.cpp
     src/llm/open_chat.cpp
     src/llm/batch_chat.cpp
@@ -208,8 +216,18 @@ add_library(crucible_core STATIC
     src/llm/spend.cpp
     src/llm/prices.cpp
     src/llm/mlx_delegator.cpp
-    src/llm/mlx_server.cpp
+    src/llm/mlx_model.cpp
     src/llm/model_host.cpp
+    src/llm/weights.cpp
+
+    # runner: the runtimes there are besides llama.cpp, fetched and started
+    src/runner/format.cpp
+    src/runner/machine.cpp
+    src/runner/cards.cpp
+    src/runner/catalog.cpp
+    src/runner/ollama.cpp
+    src/runner/installs.cpp
+    src/runner/server.cpp
 
     # engine: the delegation loop and the state the UI reads
     src/engine/overflow.cpp
@@ -235,6 +253,7 @@ add_library(crucible_core STATIC
     src/api/methods_market.cpp
     src/api/methods_bench.cpp
     src/api/methods_install.cpp
+    src/api/methods_runners.cpp
     src/api/methods_lab.cpp
     src/api/methods_source.cpp
 
@@ -256,11 +275,19 @@ target_link_libraries(crucible_core
 # llama-ext.h, llama.cpp's staging header: the only place it says what a load
 # would put on each card. See measured_need in src/llm/model_host.cpp.
 target_include_directories(crucible_core SYSTEM PRIVATE "${llama_SOURCE_DIR}/src")
+# ggml-backend-impl.h, ggml's own: how large a block of a card's kind of memory
+# is asked for. See PinnedInPieces in src/llm/weights.cpp.
+target_include_directories(crucible_core SYSTEM PRIVATE "${llama_SOURCE_DIR}/ggml/src")
 # Pictures, for a model on this machine that has a projector beside it. See
 # LoadedModel::chat_with_pictures.
 if(TARGET mtmd)
     target_link_libraries(crucible_core PRIVATE mtmd)
     target_compile_definitions(crucible_core PRIVATE CRUCIBLE_HAS_MTMD)
+endif()
+# Every card is loaded at once, where the llama.cpp fetched could be told to
+# hand its weights over. See cmake/CrucibleLlama.cmake.
+if(CRUCIBLE_OWN_WEIGHTS)
+    target_compile_definitions(crucible_core PRIVATE CRUCIBLE_OWN_WEIGHTS)
 endif()
 # ShellExecuteW: opening a program Crucible made as the person's own, not as
 # a child of Crucible's. See src/tools/apps.cpp. GDI and CoreText: the fonts
@@ -280,7 +307,7 @@ target_sources(crucible_core PRIVATE ${CRUCIBLE_ORCHESTRATOR_CPP})
 # The MLX delegator's helper, compiled in like the orchestrator, and written
 # out beside the training environment when an MLX model is the delegator. See
 # src/llm/mlx_delegator.cpp.
-target_sources(crucible_core PRIVATE ${CRUCIBLE_MLX_DELEGATOR_CPP})
+target_sources(crucible_core PRIVATE ${CRUCIBLE_MLX_DELEGATOR_CPP} ${CRUCIBLE_OPENVINO_SERVE_CPP})
 
 # The fine-tuning script, compiled in. Absent only if someone deleted it from
 # the source tree; the trainer then reports that rather than writing a file
@@ -379,10 +406,11 @@ set_target_properties(crucible_program PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-# The launcher: the runtime's file name and this Crucible's version, and the
-# data folder's rules (src/config/paths.cpp) to find a chosen runtime in.
+# The launcher: the runtime's file name and this Crucible's version, the data
+# folder's rules (src/config/paths.cpp) to find a chosen runtime in, and
+# whether the last start on it went well (src/runtime/trial.cpp).
 function(crucible_launcher target module)
-    add_executable(${target} src/launcher/launcher.cpp src/config/paths.cpp)
+    add_executable(${target} src/launcher/launcher.cpp src/config/paths.cpp src/runtime/trial.cpp)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(${target} PRIVATE
         CRUCIBLE_MODULE_FILE="$<TARGET_FILE_NAME:${module}>"
@@ -511,6 +539,9 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_config.cpp
         tests/test_devices.cpp
         tests/test_runtime.cpp
+        tests/test_trial.cpp
+        tests/test_model_fit.cpp
+        tests/test_weights.cpp
         tests/test_session.cpp
         tests/test_transcript_edits.cpp
         tests/test_overflow.cpp
@@ -518,6 +549,9 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_http.cpp
         tests/test_remote.cpp
         tests/test_reasoning.cpp
+        tests/test_harmony.cpp
+        tests/test_bare_calls.cpp
+        tests/test_turn_end.cpp
         tests/test_terminal.cpp
         tests/test_lab.cpp
         tests/test_mlx_delegator.cpp
@@ -535,8 +569,15 @@ if(CRUCIBLE_BUILD_TESTS)
         tests/test_market.cpp
         tests/test_mcp.cpp
         tests/test_server.cpp
-        tests/test_bench.cpp)
+        tests/test_bench.cpp
+        tests/test_runners.cpp)
     target_link_libraries(crucible_tests PRIVATE crucible::core)
+    # What the tests run models on in place of another runtime: a program that
+    # is started as one is, and has no model in it.
+    add_executable(crucible_stand_in tests/stand_in_runtime.cpp)
+    target_link_libraries(crucible_stand_in PRIVATE crucible_httplib nlohmann_json::nlohmann_json Threads::Threads)
+    add_dependencies(crucible_tests crucible_stand_in)
+    target_compile_definitions(crucible_tests PRIVATE CRUCIBLE_STAND_IN="$<TARGET_FILE:crucible_stand_in>")
     # An archive the shelf writes is read back with miniz, as strict a
     # reader as any.
     target_link_libraries(crucible_tests PRIVATE crucible_miniz)
@@ -555,6 +596,12 @@ if(CRUCIBLE_BUILD_TESTS)
         target_include_directories(crucible_tests PRIVATE ${JSC_INCLUDE_DIRS})
         target_link_libraries(crucible_tests PRIVATE ${JSC_LIBRARIES})
         target_link_directories(crucible_tests PRIVATE ${JSC_LIBRARY_DIRS})
+        # The webview library's own script is read out of its header, to be
+        # run with what replaces part of it (crucible/tools/page_calls.hpp).
+        if(CRUCIBLE_HAS_WEBVIEW)
+            target_compile_definitions(crucible_tests PRIVATE
+                CRUCIBLE_WEBVIEW_HEADER="${webview_SOURCE_DIR}/core/include/webview/webview.h")
+        endif()
     endif()
     # dbghelp turns a crash address into a function name, for the report
     # tests/test_main.cpp prints on Windows -- where a crash otherwise reaches
@@ -716,7 +763,8 @@ if(CRUCIBLE_HAS_WEBVIEW)
     add_executable(crucible-app tools/app_runner.cpp)
     target_link_libraries(crucible-app PRIVATE webview::core_static nlohmann_json::nlohmann_json)
     # webkit_env.hpp, which it shares with Crucible's own window, and
-    # crucible/tools/page_storage.hpp, which it shares with the preview.
+    # crucible/tools/page_storage.hpp and page_calls.hpp, which it shares
+    # with the preview and the window.
     target_include_directories(crucible-app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/gui
                                                     ${CMAKE_CURRENT_SOURCE_DIR}/include)
     if(WIN32)

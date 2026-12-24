@@ -10,7 +10,7 @@
 // helper of its own instead, scripts/mlx/delegator.py, which loads the model
 // with mlx-lm and answers format, score and generate.
 //
-// It runs the way MLX's server does (mlx_server.hpp), on Crucible's Python,
+// It runs the way MLX's server does (mlx_model.hpp), on Crucible's Python,
 // which has mlx-lm on a Mac, in a process the core starts when the delegator
 // is an MLX folder and stops when it changes or is let go. The two speak one
 // JSON object a line over its standard input and output, and it keeps the
@@ -76,8 +76,10 @@ public:
 
     /// `messages` in the model's own chat template, with the turn it answers
     /// opened at the end, as LoadedModel::format_chat renders them. Empty, with
-    /// `error`, when it could not.
-    std::string format(const std::vector<ChatMessage>& messages, std::string& error);
+    /// `error`, when it could not, or when `cancel` stopped it: it is no work,
+    /// and waits for whatever the helper is at, a score given up on included.
+    std::string format(const std::vector<ChatMessage>& messages, std::string& error,
+                       const std::function<bool()>& cancel = {});
 
     /// What LoadedModel::score_labels says of `labels` after `prompt`, a
     /// natural log-probability each, or kUnscored for one that could not be

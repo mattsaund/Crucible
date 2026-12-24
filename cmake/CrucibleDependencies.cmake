@@ -251,6 +251,11 @@ endforeach()
 crucible_embed(CRUCIBLE_MLX_DELEGATOR_CPP ${CMAKE_CURRENT_LIST_DIR}/../scripts/mlx/delegator.py
                kMlxDelegatorPy crucible::mlx::embedded mlx_delegator)
 
+# OpenVINO is a library, and this is the server Crucible puts around it, on the
+# Python it was installed into: see command_openvino in src/runner/catalog.cpp.
+crucible_embed(CRUCIBLE_OPENVINO_SERVE_CPP ${CMAKE_CURRENT_LIST_DIR}/../scripts/openvino/serve.py
+               kOpenVinoServePy crucible::runner::embedded openvino_serve)
+
 set(CRUCIBLE_TRAINER_PY  ${CMAKE_CURRENT_LIST_DIR}/../scripts/trainer/finetune.py)
 set(CRUCIBLE_TRAINER_CPP "")
 if(EXISTS ${CRUCIBLE_TRAINER_PY})
@@ -590,6 +595,12 @@ FetchContent_Declare(llama
     GIT_PROGRESS   TRUE)
 
 FetchContent_MakeAvailable(llama)
+
+# Weights are read by a loader of Crucible's own, where this llama.cpp lets it.
+include(${CMAKE_CURRENT_LIST_DIR}/CrucibleLlama.cmake)
+crucible_take_weight_loading("${llama_SOURCE_DIR}" CRUCIBLE_OWN_WEIGHTS)
+# And one kept on the processor is mapped without holding the window still.
+crucible_map_in_pieces("${llama_SOURCE_DIR}")
 
 # llama, ggml, ggml-base and every backend module, stripped of their version
 # suffixes. Safe in the monolithic build too, where all of them are static

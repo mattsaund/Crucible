@@ -27,6 +27,7 @@ const FITS = {
   cpu: ['CPU only', 'fit-some'],
   large: ['Too large', 'fit-bad'],
   mac: ['Mac only', 'fit-bad'],
+  none: ['Not here', 'fit-bad'],
 };
 
 /// "5.8M", "5.3k": a count read at a glance.
@@ -40,6 +41,7 @@ function shortCount(n) {
 /// "27B", "600M", "2.4T".
 function paramsLabel(b) {
   if (!b || b <= 0) return '';
+  if (b < 0.0005) return `${Math.round(b * 1e6)}K`;
   // Under a billion by more than rounding: 999,885,952 weights are "1B".
   if (b < 0.9995) return `${Math.round(b * 1000)}M`;
   if (b >= 1000) return `${Number((b / 1000).toFixed(1))}T`;
@@ -106,6 +108,12 @@ function market() {
     query: '', format: 'gguf', sort: 'best', results: null, next: '', loading: false, more: false,
     error: '', selected: '', detail: null, readme: null, option: '', asked: 0,
   });
+}
+
+/// The formats there are to search in, each with what it still takes to run
+/// one here, when nothing does.
+function marketFormats() {
+  return (state.marketFormats || { formats: [{ id: 'gguf', name: 'GGUF' }] }).formats;
 }
 
 /// The downloads, as pushed.
@@ -276,7 +284,7 @@ function optionLine(o, format, withFit) {
   const going = downloadsNow().some((d) => d.repo === o.repo && d.option === o.name
                                          && (d.state === 'running' || d.state === 'starting'));
   const [fitWords, fitClass] = FITS[o.fit] || FITS.large;
-  return `<span class="tag">${format === 'mlx' ? 'MLX' : 'GGUF'}</span>
+  return `<span class="tag">${escape(formatName(format))}</span>
       <strong>${escape(o.name)}</strong>
       ${o.recommended ? `<span class="pick-mark" title="Suggested">${MARKET_ICONS.pick}</span>` : ''}
       <span class="spacer"></span>
@@ -308,7 +316,7 @@ function detailView() {
                                                      && (x.state === 'running' || x.state === 'starting'));
   const facts = [['PARAMS', paramsLabel(d.params_b)], ['ARCH', d.architecture],
                  ['CONTEXT', d.context ? `${Math.round(d.context / 1000)}K` : ''],
-                 ['FORMAT', d.format === 'mlx' ? 'MLX' : 'GGUF'], ['LICENSE', d.license]]
+                 ['FORMAT', formatName(d.format)], ['LICENSE', d.license]]
     .filter(([, v]) => v)
     .map(([k, v]) => `<span class="fact"><span class="caption">${k}</span> ${escape(v)}</span>`).join('');
   const caps = [d.vision ? 'Vision' : '', d.tools ? 'Tool use' : '', d.reasoning ? 'Reasoning' : '']
@@ -324,6 +332,10 @@ function detailView() {
     action = `<button class="action primary" data-act="market-download">Download ${bytes(option.bytes)}</button>`;
   }
   const [fitWords, fitClass] = option ? (FITS[option.fit] || FITS.large) : ['', ''];
+  // What it takes to run it here, where nothing does yet: a model can be
+  // downloaded before what runs it.
+  const lacks = option && option.lacks ? `<div class="row market-go"><span class="status">${escape(option.lacks)}</span>${option.installable
+    ? '<span class="spacer"></span><button class="action" data-act="settings-page" data-page="runtimes">Runtimes</button>' : ''}</div>` : '';
   // The README and the list are regions (see region): a download's bar moves
   // beside them on every push, and they do not.
   const readme = m.readme === null ? '<div class="status">Reading...</div>'
@@ -341,11 +353,24 @@ function detailView() {
     <h2>DOWNLOAD</h2>
     ${d.options.length ? `${optionPicker(d, option)}
       <div class="row market-go">${option ? `<span class="fit ${fitClass}">${fitWords}</span>` : ''}
-        <span class="spacer"></span>${action}</div>`
+        <span class="spacer"></span>${action}</div>${lacks}`
       : '<p class="lede">Nothing to download here.</p>'}
     ${going ? downloadBar(going) : ''}
     <h2>README</h2>
     ${readme}`;
+}
+
+/// What the models are kept as: each format has runtimes of its own, and one
+/// that nothing here runs says what it takes.
+function formatPicker() {
+  const m = market();
+  const open = state.menu === 'market-format';
+  const menu = open ? `<div class="popmenu picks below start" role="menu">
+      <div class="mi-caption">FORMAT</div>
+      ${marketFormats().map((f) => menuItem('market-format', f.id, f.name, f.lacks, f.id === m.format)).join('')}
+    </div>` : '';
+  return `<div class="menu-wrap"><button type="button" class="picker" data-act="market-format-menu" aria-haspopup="menu"
+      aria-expanded="${open}"><span class="label">${escape(formatName(m.format))}</span>${PICK.chevron}</button>${menu}</div>`;
 }
 
 /// How the list is ordered: a menu like the box's, hanging down.
@@ -363,22 +388,19 @@ function sortPicker() {
 
 views.models = () => {
   const m = market();
+  // A page can have nothing on it to run, and the next one something.
+  const further = m.next ? `<button class="action wide" data-act="market-more" ${m.more ? 'disabled' : ''}>${
+    m.more ? 'Reading...' : 'More'}</button>` : '';
   const results = m.results === null
     ? `<div class="status">${m.loading ? 'Searching...' : ''}</div>`
-    : m.results.length ? m.results.map(resultRow).join('')
-                       + (m.next ? `<button class="action wide" data-act="market-more" ${m.more ? 'disabled' : ''}>${
-                           m.more ? 'Reading...' : 'More'}</button>` : '')
-    : '<div class="status">Nothing found.</div>';
+    : m.results.map(resultRow).join('') + further || '<div class="status">Nothing found.</div>';
   const downloads = downloadsNow();
   return sideView() + `<div class="pane"><div class="market">
       <div class="market-list">
         <input id="market-query" class="market-search" data-draft data-input="market-type" data-key="market-key"
                placeholder="Search Hugging Face" spellcheck="false" autocomplete="off" value="${escape(m.query)}">
         <div class="row market-controls">
-          <div class="segmented">
-            <button class="action toggle" data-act="market-format" data-format="gguf" aria-pressed="${m.format === 'gguf'}">GGUF</button>
-            <button class="action toggle" data-act="market-format" data-format="mlx" aria-pressed="${m.format === 'mlx'}">MLX</button>
-          </div>
+          ${formatPicker()}
           <span class="spacer"></span>
           ${sortPicker()}
         </div>
@@ -417,10 +439,16 @@ actions['market-type'] = (box) => {
 actions['market-key'] = (box, event) => {
   if (event.key === 'Enter') { clearTimeout(marketTyping); market().query = box.value; marketSearch(); }
 };
-actions['market-format'] = (button) => {
+actions['market-format-menu'] = () => {
+  state.menu = state.menu === 'market-format' ? null : 'market-format';
+  render();
+};
+actions['market-format'] = (item) => {
   const m = market();
-  if (m.format === button.dataset.format) return;
-  m.format = button.dataset.format;
+  state.menu = null;
+  if (m.format === item.dataset.value) { render(); return; }
+  m.format = item.dataset.value;
+  m.results = null;
   m.selected = '';
   m.detail = null;
   marketSearch();
@@ -441,14 +469,14 @@ actions['market-more'] = () => {
   const asked = m.asked;
   m.more = true;
   render();
-  call('market.search', { next: m.next, sort: m.sort })
+  call('market.search', { next: m.next, format: m.format, sort: m.sort })
     .then((page) => {
       if (asked !== m.asked) return;
       m.results = m.results.concat(page.listings);
       m.next = page.next;
       askLogos(page.listings);
     })
-    .catch((error) => { m.error = error.message; })
+    .catch((error) => { if (asked === m.asked) m.error = error.message; })
     .finally(() => { m.more = false; render(); });
 };
 
@@ -530,6 +558,7 @@ actions['market-cancel'] = (button) => guard(() => call('market.cancel', { id: b
 actions['market-dismiss'] = (button) => guard(() => call('market.dismiss', { id: button.dataset.id }));
 
 entering.models = () => {
+  need('marketFormats', 'market.formats', true);   // a runtime may have come since
   if (market().results === null) marketSearch();
 };
 

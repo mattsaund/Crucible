@@ -3,7 +3,7 @@
 // Talking to something over HTTP.
 //
 // Everything in Crucible that leaves the machine comes through here: the
-// update check, the Huggingface browser, web search, a prebuilt runtime
+// update check, the Hugging Face browser, web search, a prebuilt runtime
 // download, and a model that lives at a provider instead of on a card. There
 // were five copies of the same forty lines before this file existed, and one of
 // them handed an API key to the process list.

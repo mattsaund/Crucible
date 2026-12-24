@@ -10,6 +10,14 @@ the commands, and all of them must pass. CI runs them on Linux, macOS and
 Windows for every push. A failed C++ test shows on the commit as an annotation
 (case, file, line).
 
+Some tests need a model to answer them, and are skipped without one. Any small
+chat model will do, on a machine with a runtime in place, and `--models` runs
+just those:
+
+```sh
+CRUCIBLE_TEST_MODEL=/path/to/LFM2.5-350M-Q4_K_M.gguf build/bin/crucible_tests --models
+```
+
 Optional, with a vision model and its `mmproj` file in the same folder:
 
 ```sh
@@ -24,6 +32,7 @@ Four tools build beside the app, for timing it without a window:
 build/bin/crucible-loadbench load delegator --cold         # one model in: where it went, how long
 build/bin/crucible-loadbench chat "a question" "@seat more" # prompts through the whole engine
 build/bin/crucible-smoke --bench model.gguf quick          # a Bench run, timed
+build/bin/crucible-smoke --speed model.gguf                # its load, how fast it reads and writes
 build/bin/crucible-soak --model a.gguf --minutes 30        # many turns, and what each leaves held
 ```
 
@@ -32,7 +41,23 @@ copy of somebody else's) and leaves Crucible's own timings in crucible.log:
 each load's planning, weights, context and projector. `--cold` drops the file
 from the page cache first, on Linux. crucible-soak is Linux only and prints a
 line per turn with the memory, threads and files the process holds after it,
-so a leak is a column that climbs and a hang a turn that never ends.
+so a leak is a column that climbs and a hang a turn that never ends. When
+`heap_mib` climbs and `in_use_mib` does not, nothing is leaked: the memory was
+freed, and the C library keeps it.
+
+The window writes its own times to `crucible.log` too. It says how long each
+part of the start took, how each model loaded (how much went to which card, and
+how fast), and what held the window up: anything on its thread for more than
+80 ms is a line that starts with `slow:`. `CRUCIBLE_SLOW_MS=16` sets another
+limit. `CRUCIBLE_PLAIN_LOADS=1` loads models the way llama.cpp does by itself,
+to compare the two.
+
+`crucible-smoke --weigh model.gguf 8192 65536` loads nothing. It says what the
+model would take of the cards at each context by llama.cpp's own dry run, and
+what the file's header makes of it, which is asked first and has to be right
+wherever it is sure. A line that ends in `WRONG` is one where it is not. Run it
+over a folder of models after a change to `model_shape.cpp` or
+`model_host.cpp`, and for a new llama.cpp.
 
 Time a model on the cards it would really use, and the before and after in
 the same conditions: the same card, the same temperature, nothing else on
@@ -144,13 +169,50 @@ on a data folder the way the last release left it:
 
 `crucible --install-runtimes` does the same without a window.
 
+## Before a release: the other runtimes
+
+Settings, Runtimes, on a machine with a card. SmaLLM is 5 MB and up in seconds,
+so it stands for the ones that are a program. Transformers stands for the ones
+that are Python, and takes a few gigabytes.
+
+1. **Install** SmaLLM. Its row counts up and then says its version. "Models run
+   on" appears with GGUF on llama.cpp.
+2. **Choose it** for GGUF and ask something. The seat says it is loading, the
+   answer comes, and `nvidia-smi` shows `smallm` with the model on the card.
+3. **One expert back** on llama.cpp, from Settings, Experts. Each answers on its
+   own runtime, one after the other.
+4. **Tools and embeddings** through the API server still answer: llama.cpp does
+   those.
+5. **Install Transformers** with a folder of Safetensors in the models folder.
+   Its experts can be chosen now, where they were gray before.
+6. **Download for it.** Models, format Safetensors, `Qwen/Qwen3-0.6B`: FP8 and
+   GPTQ-Int8 stand beside BF16, and GPTQ-Int8 names the runtimes that read it,
+   which Transformers is not one of. Format EXL3, `turboderp/Qwen3-0.6B-exl3`:
+   one option for each size, and 4.0bpw goes to
+   `turboderp/Qwen3-0.6B-exl3-4.0bpw` in the models folder. Format LiteRT,
+   `litert-community/Qwen3-0.6B`: only the files a computer runs, none made for
+   one phone's chip.
+7. **Delete** one while its model is loaded. The answer that is being written
+   is finished first, the model goes back to llama.cpp, and the folder under
+   `runtimes/runners` is gone.
+8. **An update.** `CRUCIBLE_RUNNERS_URL=file:///a/folder` reads releases from a
+   folder in place of GitHub and PyPI, laid out as `tests/test_runners.cpp`
+   does it.
+
+The ones that compile for the card (KoboldCpp, llamafile, Ollama, vLLM, SGLang,
+MAX) take one to two and a half minutes the first time, and say so. MAX compiles
+for the first card in the machine whichever it is given, and its row says so
+where the cards are of different kinds.
+
 ## Where to look when something goes wrong
 
 | what | where |
 |---|---|
 | a conversation, turn by turn | `~/.local/share/crucible/projects/<project>/sessions/*.json` |
 | what a failed EDIT tried | its action above the reply, opened |
-| logs | `~/.local/share/crucible/crucible.log`, `crash.log` |
+| logs | `~/.local/share/crucible/crucible.log`, `crucible.previous.log` (the run before), `crash.log` |
+| what another runtime printed | `~/.local/share/crucible/runtimes/runners/<runtime>/server.log` |
+| what each round of a prompt was sent and said | the file `CRUCIBLE_TRACE` names, a line of JSON a round |
 | chats' folders | `~/.crucible/Scratchpad` |
 | settings | `~/.config/crucible/config.json` |
 
@@ -158,9 +220,13 @@ on a data folder the way the last release left it:
 
 ```sh
 build/bin/crucible-smoke - model.gguf "a question"
+build/bin/crucible-smoke --tasks config.json tasks.json    # prompts in projects of their own, one after another
 ```
 
-Exits non-zero when the turn failed.
+Exits non-zero when the turn failed. `tasks.json` is a list of objects with an
+`id`, the `project` folder, the `prompt` and how many `minutes` it may take, and
+each is answered with a line of JSON. Read the replies as well as the files: a
+job can leave the right files and end without a word.
 
 ## Releasing
 

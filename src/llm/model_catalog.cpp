@@ -16,8 +16,9 @@
 #include <utility>
 
 #include "crucible/config/paths.hpp"
-#include "crucible/llm/mlx_server.hpp"
+#include "crucible/runner/catalog.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/model_name.hpp"
 
 namespace crucible {
 namespace {
@@ -37,7 +38,55 @@ bool has_gguf_extension(const std::filesystem::path& path) {
     return name.find("mmproj") == std::string::npos;
 }
 
+/// The longest run of characters both have.
+std::size_t shared(const std::string& a, const std::string& b) {
+    std::size_t best = 0;
+    for (std::size_t from = 0; from < a.size(); ++from) {
+        while (from + best + 1 <= a.size() && b.find(a.substr(from, best + 1)) != std::string::npos) {
+            ++best;
+        }
+    }
+    return best;
+}
+
 }  // namespace
+
+std::string projector_of(const std::string& model, const std::vector<std::string>& files) {
+    const std::string        mine = model_name::base_of(model);
+    std::vector<std::string> others;   ///< the other models in the folder
+    std::vector<std::string> projectors;
+    for (const std::string& file : files) {
+        const std::string lowered = format::to_lower(file);
+        if (lowered.size() < 5 || lowered.compare(lowered.size() - 5, 5, ".gguf") != 0) {
+            continue;
+        }
+        if (lowered.find("mmproj") != std::string::npos) {
+            projectors.push_back(file);
+        } else if (std::string base = model_name::base_of(file); base != mine) {
+            others.push_back(std::move(base));
+        }
+    }
+    std::string best;
+    std::size_t best_shared = 0;
+    for (const std::string& projector : projectors) {
+        const std::string whose = model_name::base_of(projector);
+        const std::size_t match = shared(mine, whose);
+        // One that says only that it is a projector could be anyone's.
+        if (!whose.empty() && !others.empty()) {
+            const bool anothers = std::any_of(others.begin(), others.end(), [&](const std::string& other) {
+                return shared(other, whose) > match;
+            });
+            if (anothers || 2 * match < std::min(mine.size(), whose.size())) {
+                continue;
+            }
+        }
+        if (best.empty() || match > best_shared) {
+            best        = projector;
+            best_shared = match;
+        }
+    }
+    return best;
+}
 
 std::string ModelFile::size_label() const {
     return format::bytes(bytes);
@@ -88,8 +137,8 @@ namespace {
 /// How far down a model is looked for. Four levels: a folder of models, a
 /// publisher's folder of them (LM Studio's layout), a folder of those, and
 /// Hugging Face's own cache -- models--org--name/snapshots/<hash>/ -- which
-/// is where an MLX model fetched by mlx_lm lands. An MLX model is a folder,
-/// and is listed whole, never looked inside.
+/// is where an MLX model fetched by mlx_lm lands. A model that is a folder is
+/// listed whole, never looked inside.
 constexpr int kDeepest = 3;
 
 /// For part `n` of a split GGUF -- "x-00002-of-00003.gguf" -- its number and
@@ -132,6 +181,7 @@ void scan_into(const std::filesystem::path& root, const std::filesystem::path& r
         // drive is a perfectly reasonable way to organize this.
         std::error_code entry_ec;
         const std::filesystem::path inside = relative / leaf;
+        const runner::Format format = runner::format_of(it->path());
         if (it->is_regular_file(entry_ec) && !entry_ec && has_gguf_extension(it->path())) {
             // A model split in parts is one model, named by its first part,
             // which is the one llama.cpp is given: it finds the rest beside it.
@@ -148,17 +198,19 @@ void scan_into(const std::filesystem::path& root, const std::filesystem::path& r
                 file.bytes = 0;
             }
             found.push_back(std::move(file));
-        } else if (it->is_directory(entry_ec) && !entry_ec) {
-            if (mlx::is_model_dir(it->path())) {
+        } else if (format != runner::Format::None && format != runner::Format::Gguf) {
+            // One of the other runtimes' models, a folder or a file: listed
+            // whole, when there is a runtime that reads it.
+            if (runner::any_reads(format)) {
                 ModelFile model;
                 model.name   = inside.generic_string();
                 model.path   = it->path();
-                model.bytes  = mlx::model_bytes(it->path());
-                model.format = "mlx";
+                model.bytes  = runner::model_bytes(it->path());
+                model.format = runner::format_id(format);
                 found.push_back(std::move(model));
-            } else if (depth < kDeepest) {
-                scan_into(root, inside, depth + 1, found);
             }
+        } else if (it->is_directory(entry_ec) && !entry_ec && depth < kDeepest) {
+            scan_into(root, inside, depth + 1, found);
         }
     }
 }
@@ -171,15 +223,15 @@ std::vector<ModelFile> scan_models(const std::filesystem::path& dir) {
     if (!std::filesystem::is_directory(dir, ec)) {
         return found;
     }
-    // The folder chosen may itself be one MLX model rather than a folder of
+    // The folder chosen may itself be one model rather than a folder of
     // them. It is listed by its whole path, which is what a seat names to
     // reach it: a name is otherwise read as relative to this folder.
-    if (mlx::is_model_dir(dir)) {
+    if (const runner::Format format = runner::format_of(dir); runner::any_reads(format)) {
         ModelFile model;
         model.name   = dir.string();
         model.path   = dir;
-        model.bytes  = mlx::model_bytes(dir);
-        model.format = "mlx";
+        model.bytes  = runner::model_bytes(dir);
+        model.format = runner::format_id(format);
         found.push_back(std::move(model));
         return found;
     }

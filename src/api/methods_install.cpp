@@ -143,7 +143,7 @@ json llama_listing(bool automatic) {
         versions.push_back(json{{"tag", one.tag}, {"running", one.running}, {"bundled", one.bundled},
                                 {"chosen", one.chosen}, {"installed", one.installed},
                                 {"published", !one.url.empty()}, {"bytes", one.bytes}, {"disk", one.disk},
-                                {"lacking", one.lacking}});
+                                {"lacking", one.lacking}, {"stopped", one.stopped}});
     }
     const llama_versions::Fetching fetch = llama_versions::fetching();
     const char*                    passed = std::getenv("CRUCIBLE_RUNTIME_PASSED_OVER");
@@ -165,13 +165,14 @@ Reply llama_list(const json&, const Scene& scene) {
     return good(llama_listing(scene.config.ui.runtime_updates));
 }
 
-/// Ask GitHub what is published now.
-Reply llama_check(const json&, Host& host) {
+/// Ask GitHub what is published now. A lookup: it waits on the network, which
+/// held the window still for a second on a good day.
+Reply llama_check(const json&, const Scene& scene) {
     std::string error;
     if (!llama_versions::refresh_releases(error)) {
         return bad(error);
     }
-    return good(llama_listing(host.config().ui.runtime_updates));
+    return good(llama_listing(scene.config.ui.runtime_updates));
 }
 
 /// Fetch a version and its backends, on a thread of its own.
@@ -206,7 +207,7 @@ Reply llama_use(const json& params, Host& host) {
     return good(json{{"restarting", why.empty()}, {"next_start", !why.empty()}});
 }
 
-Reply llama_remove(const json& params, Host&) {
+Reply llama_remove(const json& params, const Scene&) {
     std::string error;
     if (!llama_versions::remove(params.value("tag", std::string{}), error)) {
         return bad(error);
@@ -232,7 +233,7 @@ json mlx_listing() {
 
 Reply mlx_versions(const json&, const Scene&) { return good(mlx_listing()); }
 
-Reply mlx_check(const json&, Host&) {
+Reply mlx_check(const json&, const Scene&) {
     std::string error;
     if (!lab::mlx::check(error)) {
         return bad(error);
@@ -436,12 +437,15 @@ Reply trainer_remove(const json&, Host& host) {
         && host.trainer_installer()->progress().running()) {
         return bad("it is being installed: cancel that first");
     }
-    std::string error;
-    if (!lab::pyenv::remove(error)) {
-        return bad(error.empty() ? "could not remove it" : error);
-    }
-    host.say("the training environment was removed");
-    return good(json{{"removed", true}});
+    // Tens of thousands of files, which take seconds to go.
+    return later([&host] {
+        std::string error;
+        if (!lab::pyenv::remove(error)) {
+            return bad(error.empty() ? "could not remove it" : error);
+        }
+        host.say("the training environment was removed");
+        return good(json{{"removed", true}});
+    });
 }
 
 /// Try again whatever Crucible could not fetch for itself.
@@ -470,12 +474,12 @@ void install_methods(std::vector<Method>& table) {
     table.push_back({"setup.stop",       nullptr, setup_stop});
     table.push_back({"runtimes",         runtimes, nullptr});
     table.push_back({"llama.versions",   llama_list, nullptr});
-    table.push_back({"llama.check",      nullptr, llama_check});
+    table.push_back({"llama.check",      llama_check, nullptr});
     table.push_back({"llama.install",    nullptr, llama_install});
     table.push_back({"llama.use",        nullptr, llama_use});
-    table.push_back({"llama.remove",     nullptr, llama_remove});
+    table.push_back({"llama.remove",     llama_remove, nullptr});
     table.push_back({"mlx.versions",     mlx_versions, nullptr});
-    table.push_back({"mlx.check",        nullptr, mlx_check});
+    table.push_back({"mlx.check",        mlx_check, nullptr});
     table.push_back({"mlx.update",       nullptr, mlx_update});
     table.push_back({"runtime.build",    nullptr, runtime_build});
     table.push_back({"runtime.cancel",   nullptr, runtime_cancel});

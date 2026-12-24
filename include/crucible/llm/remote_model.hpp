@@ -85,6 +85,12 @@ struct Quirks {
                                      ///< a server whose own default is short
     bool local_sampling    = false;  ///< a server on this machine, given top_k,
                                      ///< min_p and the repetition penalty too
+    bool one_penalty       = false;  ///< takes that penalty by one of its names
+                                     ///< and refuses the rest: MAX
+    bool effort_switches   = false;  ///< hears no switch for thinking but the
+                                     ///< effort "none": Ollama
+    bool same_lots         = false;  ///< writes the same reply to the same prompt
+                                     ///< unless told where to start: LiteRT-LM
 
     // The Messages shape, through a gateway that is not Anthropic's own.
     bool no_fallbacks     = false;
@@ -107,6 +113,19 @@ struct Quirks {
     /// The provider refused the field that switches thinking on or off:
     /// DeepSeek's `thinking`, a local server's `chat_template_kwargs`.
     bool no_think_switch  = false;
+
+    // A server on this machine, asked with tools on offer (Client::open_chat).
+    bool no_tools         = false;  ///< refused them: Ollama, of a model it
+                                    ///< knows no tools for
+    bool bare_calls       = false;  ///< is told of none: the model is, and its
+                                    ///< calls are read here. See bare_calls.hpp
+    bool calls_in_words   = false;  ///< its template leaves out the calls the
+                                    ///< model made: see leaves_calls_out
+    bool for_work_only    = false;  ///< its model turns a question down when it
+                                    ///< has tools: see turns_questions_down
+    bool no_named_tool    = false;  ///< refused to be held to one of them
+    bool tools_apart      = false;  ///< its template is told to keep them out
+                                    ///< of the question: see kToolsInQuestion
 };
 
 /// Hands out the model behind a seat, and stops the requests that should stop.
@@ -131,14 +150,30 @@ public:
     /// a turn may be halfway through a request on one.
     ChatModel* model(const ModelParams& params, std::string& error);
 
-    /// A model served on this machine by something that speaks the
-    /// chat-completions API at `base_url` -- MLX's server, see
-    /// mlx_server.hpp. Text only, with the context `context_tokens` it was
+    /// A model served on this machine by one of the runtimes in
+    /// runner/catalog.hpp, which all speak the chat-completions API.
+    struct LocalServer {
+        std::string           base_url;                      ///< "http://127.0.0.1:1234/v1"
+        std::string           id         = "mlx";            ///< the runtime, and what it is
+        std::string           name       = "MLX";            ///< called when something fails
+        std::string           model_name = "default_model";  ///< what a request calls the model
+        std::filesystem::path model;             ///< the file or folder it serves
+        int                   context_tokens = 0;            ///< what it was given
+        bool                  wants_limit    = true;    ///< see runner::Runner, for these five
+        bool                  plain_sampling = false;
+        bool                  off_is_none    = false;
+        bool                  same_lots      = false;
+        std::string           counts;
+        bool                  tools          = false;   ///< see runner::Command, for these two
+        bool                  lines          = false;
+    };
+
+    /// The model such a server serves. Text only, with the context it was
     /// given rather than the 128k assumed of a provider that will not say,
-    /// and asked one request at a time: it is one model in one memory.
-    /// `model` is the folder it serves, whose template says what effort and
-    /// thinking it takes (reasoning::of_local_model).
-    ChatModel* local_server(const std::string& base_url, int context_tokens, const std::filesystem::path& model);
+    /// and asked one request at a time: it is one model in one memory. The
+    /// model's own template says what effort and thinking it takes
+    /// (reasoning::of_local_model), and whether it speaks_tools.
+    ChatModel* local_server(const LocalServer& server);
 
     /// Take the provider list from `config`. What was learned about their
     /// models is kept unless the providers themselves changed.
@@ -215,9 +250,11 @@ std::string anthropic_body(std::string_view model, const ChatRequest& request,
 /// The body of a chat-completions request. `endpoint` is where it goes,
 /// which decides how thinking is switched there: DeepSeek and OpenRouter
 /// each have a field of their own, and a server on your own network is told
-/// through the model's template.
+/// through the model's template. `offered`, when given, has the messages in
+/// place of the request's, and the tools.
 std::string openai_body(std::string_view model, const ChatRequest& request,
-                        const ModelFacts& facts, const Quirks& quirks, std::string_view endpoint = {});
+                        const ModelFacts& facts, const Quirks& quirks, std::string_view endpoint = {},
+                        const OpenChat* offered = nullptr);
 
 /// What a model at a provider takes, as the request would be shaped: what
 /// the Models API said of a Claude, what is known of the rest by name, and
@@ -241,10 +278,20 @@ struct Attempt {
     int  cache_write   = 0;
 };
 
+/// A call to a tool, or the next piece of one: which of the reply's it is,
+/// and what more there is of it.
+struct CallPiece {
+    int         index = 0;
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
 /// One event out of a stream, reduced to what the caller does with it.
 struct Event {
     std::string text;        ///< more of the answer
     std::string reasoning;   ///< more of the reasoning
+    std::vector<CallPiece> calls;   ///< more of the calls it makes
     std::string stop;        ///< why it stopped, in the provider's own word
     std::string detail;      ///< what it said about stopping, when it said anything
     std::string error;       ///< the stream reported a failure
@@ -268,6 +315,7 @@ struct Event {
 
     int  input_tokens  = -1; ///< the whole prompt, cached or not; -1 when this event did not say
     int  output_tokens = -1;
+    int  thought       = -1; ///< of output_tokens, the ones it thought with
     int  cache_read    = -1; ///< of input_tokens, read from the provider's cache
     int  cache_write   = -1; ///< of input_tokens, written to it
     bool done          = false;
@@ -293,6 +341,41 @@ std::vector<Event> parse_reply(std::string_view kind, std::string_view body);
 /// the model, or a filter in front of it, declined.
 bool withheld(std::string_view stop);
 
+/// Whether a refusal says the prompt, or the prompt and the longest reply
+/// allowed together, do not fit the model's context.
+bool over_context(std::string_view message);
+
+/// Whether a refusal says that the model, or the server as it was started,
+/// takes no tools at all, rather than what was wrong with the ones offered.
+bool takes_no_tools(std::string_view message);
+
+/// The function whose call a server found cut off when it came to read what
+/// the call was given, by what it said of that, or empty. Ollama says so
+/// rather than that the reply was cut short.
+std::string unfinished_call(std::string_view message);
+
+/// Whether an error in the middle of a reply is of what the model wrote, which
+/// the server could not read as a call, and not of the request.
+bool gave_up_on_reply(std::string_view message);
+
+/// The function that a call names `name`, as the tools of `asked` have it.
+/// gpt-oss writes a call's header as `to=functions.write_file <|constrain|>json`
+/// and sometimes without the space, and a server can leave what stands around
+/// the name on it, as "write_filejson". Any other name is left as it is.
+std::string function_called(std::string_view name, const OpenChat& asked);
+
+/// The largest number in `message`. In a refusal that says a prompt does not
+/// fit that is how long it is: the other one said is the context's.
+int largest_number(std::string_view message);
+
+/// How much of a reply's time went into writing it. `whole` is from the
+/// question to the end, and `seen` from the first of it that was shown. Of its
+/// `tokens`, `hidden` were thought before that by a model that does not show
+/// its thinking and counts it: as fast as the rest, as far as can be told. One
+/// that came in a few large `pieces` was written before any of it was seen.
+/// 0 for a reply too short to say.
+double writing_ms(double whole, double seen, int tokens, int hidden, int pieces);
+
 /// Learn from a refused request. True when `quirks` changed, which is the
 /// signal that sending it again is worth doing.
 bool adapt(Quirks& quirks, std::string_view kind, std::string_view message);
@@ -307,9 +390,15 @@ ModelFacts facts_from_model(std::string_view body);
 /// The ids out of a model listing, either provider's.
 std::vector<std::string> model_ids(std::string_view body);
 
-/// A token count for a model whose tokenizer is somewhere else. High rather
-/// than low; see ChatModel::prompt_tokens.
+/// About how many tokens a tokenizer that is somewhere else makes of `text`.
+/// High rather than low; see ChatModel::prompt_tokens.
+int estimate_text(std::string_view text);
+
+/// The same for a prompt.
 int estimate_tokens(const std::vector<ChatMessage>& messages);
+
+/// The same for a prompt with tools on offer, which are in none of its messages.
+int estimate_offered(const OpenChat& asked);
 
 }  // namespace detail
 

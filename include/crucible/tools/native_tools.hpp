@@ -54,9 +54,20 @@ struct CallInText {
 /// spells its tool-call tag in ordinary tokens rather than the special one,
 /// and llama.cpp's parser rightly takes that for words, so the call would end
 /// the turn as what the expert said. Only a whole call, of a tool that exists,
-/// with nothing after it: a reply that shows one in the middle of explaining
-/// something is still a reply.
+/// with nothing after it but more calls: a reply that shows one in the middle
+/// of explaining something is still a reply. The first is the one, and the
+/// next is named in its `unrun`.
+///
+/// What is in the tags may be a line of the workshop's own, as in flint's
+/// `<tool_call>READ: index.html</arg_value>`, closed with the wrong tag, or
+/// twice, or not at all. That is a call wherever the tag starts a line or
+/// follows a sentence, much as the line is one without them.
 std::optional<CallInText> call_in_text(std::string_view answer);
+
+/// Where `answer` starts a call, in any of those formats, or npos. Where
+/// call_in_text finds none it is one that could not be read, and it is never
+/// what an expert has to say. What is before it is.
+std::size_t start_of_a_call(std::string_view answer);
 
 /// The value of `key` in a call's arguments as far as the model has written
 /// them: a JSON object cut off anywhere, and a string's text decoded as far

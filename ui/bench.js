@@ -153,7 +153,9 @@ function radarSvg(series) {
     }).join('');
     return `<g class="radar-series">${dots}</g>`;
   }).join('');
-  return `<svg class="radar" viewBox="0 0 ${size} ${size}" role="img" aria-label="Skills, compared">
+  // Cut to what is drawn: "Commonsense" reaches past the square on the left,
+  // and there is nothing above the first name or below the last.
+  return `<svg class="radar" viewBox="-26 38 ${size + 52} 328" role="img" aria-label="Skills, compared">
       ${grid}${ticks}${labels}${shapes}${marks}</svg>`;
 }
 

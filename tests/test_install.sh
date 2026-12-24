@@ -1534,7 +1534,100 @@ check     "the release finds installers by the files as well as the commit" \
 check     "runtimes build on next when llama.cpp moves" \
           grep -q "      - cmake/CrucibleDependencies.cmake" "$WF/runtimes.yml"
 check     "into the staging draft" grep -q "gh release create runtimes-staging --repo \"\$GITHUB_REPOSITORY\" --draft" "$WF/runtimes.yml"
-check     "which the release takes from first" grep -q "for tag in runtimes-staging " "$WF/runtimes.yml"
+check     "which the release takes from first" \
+          grep -qF 'sort_by(.tag_name != "runtimes-staging")' "$ROOT/.github/scripts/runtime-have.sh"
+# GitHub is short of Macs, and a job it has none for is canceled. A module that
+# is there already is only copied, which takes no Mac.
+check     "a runtime built already is copied by whatever machine there is" \
+          grep -qF "&& 'ubuntu-latest' || matrix.runs-on" "$WF/runtimes.yml"
+check_eq  "each run of the checks asks for three Macs and no more" \
+          "$(grep -v '^ *#' "$WF/build.yml" | grep -c 'macos-latest')" "3"
+check     "with the terminal program's tests on one of them" \
+          awk '/^  dmg:/ { on = 1 } /^  setup:/ { on = 0 } on && /cargo test --locked/ { found = 1 } END { exit !found }' "$WF/build.yml"
+
+echo "  a job GitHub had no machine for is asked for again"
+for _wf in build release runtimes llama; do
+    _name="$(sed -n 's/^name: //p' "$WF/$_wf.yml")"
+    check "in the runs of $_name" \
+          bash -c 'sed -n "s/^ *workflows: \[\(.*\)\]$/, \1,/p" "$1" | grep -qF ", $2,"' _ "$WF/again.yml" "$_name"
+done
+check     "and a release asked for again keeps the notes written for it" \
+          grep -q 'generate_release_notes: ${{ github.run_attempt == 1 }}' "$WF/release.yml"
+check     "and a night without one is not a llama.cpp that failed" \
+          grep -qF 'select(.steps | length > 0)' "$ROOT/.github/scripts/llama-which.sh"
+# What the scripts decide, with a gh that answers from files.
+if command -v jq > /dev/null 2>&1; then
+    _gh="$TMP/gh"
+    mkdir -p "$_gh/bin"
+    cat > "$_gh/bin/gh" <<'FAKE'
+#!/bin/bash
+if [ "$1" = run ]; then echo "$*" >> "$SAID/asked"; exit 0; fi
+filter="" path=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --jq)     filter="$2"; shift ;;
+        -X|-f|-H) shift ;;
+        repos/*)  path="$1" ;;
+    esac
+    shift
+done
+case "$path" in
+    */releases/assets/*) cat "$SAID/note-${path##*/}" ;;
+    */releases*)         jq -r "$filter" "$SAID/releases.json" ;;
+    */attempts/*)        jq -r "$filter" "$SAID/jobs.json" ;;
+    */workflows/*)       jq -r "$filter" "$SAID/runs.json" ;;
+    *)                   jq -r "$filter" "$SAID/run.json" ;;
+esac
+FAKE
+    chmod +x "$_gh/bin/gh"
+
+    # How run 11 ended, the newest run on its branch, and its jobs.
+    asked_again() {
+        rm -f "$_gh/asked"
+        printf '{"conclusion":"%s","run_attempt":2,"workflow_id":7,"event":"push","head_branch":"next"}' "$1" > "$_gh/run.json"
+        printf '{"workflow_runs":[{"id":%s}]}' "$2" > "$_gh/runs.json"
+        printf '{"jobs":[%s]}' "$3" > "$_gh/jobs.json"
+        PATH="$_gh/bin:$PATH" SAID="$_gh" GITHUB_REPOSITORY=o/r \
+            bash "$ROOT/.github/scripts/again.sh" 11 "${4:-2}" > /dev/null
+        [ -f "$_gh/asked" ]
+    }
+    _ran='{"name":"Linux","conclusion":"success","runner_id":5,"steps":[{}]}'
+    _none='{"name":"Mac","conclusion":"cancelled","runner_id":0,"steps":[]}'
+    _hung='{"name":"Mac","conclusion":"cancelled","runner_id":8,"steps":[{}]}'
+    _bad='{"name":"Windows","conclusion":"failure","runner_id":6,"steps":[{}]}'
+    check     "a run that only wanted for a machine is asked for again" asked_again failure 11 "$_ran,$_none"
+    check_eq  "for what did not run, and what waits on it" \
+              "$(cat "$_gh/asked" 2> /dev/null)" "run rerun 11 --repo o/r --failed"
+    check_not "one with a job that failed is left for somebody to look at" asked_again failure 11 "$_ran,$_none,$_bad"
+    check_not "and one with a job that hung" asked_again failure 11 "$_ran,$_none,$_hung"
+    check_not "one with a later push after it is left alone" asked_again failure 12 "$_ran,$_none"
+    check_not "as is one that was stopped" asked_again "cancelled" 11 "$_ran,$_none"
+    check_not "and one that was asked for again already" asked_again failure 11 "$_ran,$_none" 1
+
+    # Two modules on a release and one in the staging draft, where one of the
+    # two has another recipe's note.
+    recipe_of() { (cd "$_gh" && bash "$ROOT/.github/scripts/runtime-recipe.sh" "$@" | sed -n 's/^RECIPE=//p'); }
+    name_of()   { (cd "$_gh" && bash "$ROOT/.github/scripts/runtime-recipe.sh" "$@" | sed -n 's/^ASSET=//p'); }
+    on_release() {
+        printf '{"name":"%s","id":%s,"state":"uploaded"},{"name":"%s.recipe","id":%s,"state":"uploaded"}' "$1" "$2" "$1" "$3"
+    }
+    _cpu="$(name_of cpu linux-x64 ubuntu-22.04)"
+    _metal="$(name_of metal macos-arm64 macos-latest)"
+    _vulkan="$(name_of vulkan linux-x64 ubuntu-22.04)"
+    recipe_of cpu linux-x64 ubuntu-22.04 > "$_gh/note-2"
+    recipe_of metal macos-arm64 macos-latest > "$_gh/note-4"
+    echo "made some other way" > "$_gh/note-6"
+    printf '[{"tag_name":"v9.9.9","draft":false,"assets":[%s,%s]},{"tag_name":"runtimes-staging","draft":true,"assets":[%s]},{"tag_name":"v9.9.8","draft":true,"assets":[%s]}]' \
+           "$(on_release "$_cpu" 1 2)" "$(on_release "$_vulkan" 5 6)" "$(on_release "$_metal" 3 4)" \
+           "$(on_release "$(name_of cpu macos-arm64 macos-latest)" 7 8)" > "$_gh/releases.json"
+    recipe_of cpu macos-arm64 macos-latest > "$_gh/note-8"
+    check_eq  "a runtime with the same recipe is found where it is, and no other" \
+              "$(PATH="$_gh/bin:$PATH" SAID="$_gh" GITHUB_REPOSITORY=o/r GITHUB_OUTPUT=/dev/stdout \
+                 bash "$ROOT/.github/scripts/runtime-have.sh" 2> /dev/null)" \
+              'at={"cpu-linux-x64":"v9.9.9","metal-macos-arm64":"runtimes-staging"}'
+else
+    echo "    (no jq here: what the scripts decide is not checked)"
+fi
 
 echo "  a runtime can arrive already built"
 # Compiling a backend on the machine that runs it is right and slow, and for
@@ -1598,11 +1691,13 @@ check     "on a draft, before anything is published" \
           awk '/^  runtimes-attach:/ { on = 1 } /^  release:/ { on = 0 } on && /draft: true/ { found = 1 }
                END { exit !found }' "$REL"
 check     "the release waits for the checks, the installers and the runtimes" \
-          grep -q 'needs: \[checked, checks, runtimes-attach, llama-floor\]' "$REL"
+          grep -q 'needs: \[checked, checks, runtimes-attach\]' "$REL"
 # A llama.cpp published as a runtime of its own is what people on the last
-# release may run: a release bundling an older one would take them back.
-check     "and never bundles an older llama.cpp than a runtime of its own" \
-          grep -q "needs.llama-floor.result == 'success'" "$REL"
+# release may run: a release bundling an older one takes them back until there
+# is one for this release too, so it is asked for as the release goes out.
+check     "and asks for the newer llama.cpp that is out already" \
+          awk '/^  newer-llama:/ { on = 1 } on && /needs: release/ { after = 1 } on && /gh workflow run llama.yml/ { asked = 1 }
+               END { exit !(after && asked) }' "$REL"
 check     "and publishes all three installers or nothing" \
           grep -q 'test -s artifacts/Crucible-Windows/Crucible-Setup.exe' "$REL"
 for _asset in Crucible-CLI-Linux/cruciblecli-linux-x86_64.tar.gz Crucible-CLI-macOS/cruciblecli-macos-arm64.tar.gz \
@@ -1668,11 +1763,38 @@ check     "a model answers on it before it goes out" \
 check     "as a pre-release that is never Latest" \
           grep -q -- '--prerelease --latest=false' "$LL"
 check     "and its backends are built for that llama.cpp" \
-          grep -q 'llama_tag: ${{ inputs.llama_tag }}' "$LL"
+          grep -q 'llama_tag: ${{ needs.which.outputs.llama_tag }}' "$LL"
+check     "every night looks for one, and by hand asks for any" \
+          awk '/^  schedule:/ { night = 1 } /cron: / { at = 1 } /^  workflow_dispatch:/ { hand = 1 }
+               END { exit !(night && at && hand) }' "$LL"
+check     "what decides is a script that can be run here" \
+          test -f "$ROOT/.github/scripts/llama-which.sh"
+# Nobody looks at what a night built before the app takes it.
+check     "it passes Crucible's own tests before it goes out" \
+          grep -q 'ctest --test-dir build' "$LL"
+check     "and the ones that ask a model" \
+          grep -q 'crucible_tests --models' "$LL"
+check     "with the changes this llama.cpp needs in the release's source" \
+          grep -q 'packaging/runtime/patch.sh' "$LL"
+# With no Mac for the processor's backend there is nothing to ask a model on.
+# The job that waits on it stops there and does not fail, or again.yml would
+# leave the night alone.
+check_eq  "a system whose backend is not there is passed over, and has not failed" \
+          "$(awk '/^  publish:/ { on = 0 }
+                  /^        id: backend$/ { on = 1; next }
+                  on && /^        continue-on-error: true$/ { goes_on = 1 }
+                  on && /^      - / { steps++ }
+                  on && /^        if: steps.backend.outcome == .success./ { held++ }
+                  END { print (goes_on + 0), (steps > 5), (steps - held) }' "$LL")" "1 1 0"
 check     "the backends' recipe takes the tag it is given" \
           grep -q 'tag="${LLAMA_TAG:-}"' "$ROOT/.github/scripts/runtime-recipe.sh"
 check     "every installer's run packs one and loads it" \
           test "$(grep -c 'bash packaging/runtime/core.sh build dist-runtime' "$ROOT/.github/workflows/build.yml")" = 3
+# What is in a download and is not Crucible's says whose it is.
+check     "a runtime and the terminal's download say whose libgomp is" \
+          test "$(grep -lE '^ *(if ! )?carry_libgomp ' "$ROOT/packaging/runtime/core.sh" "$ROOT/packaging/cli/package.sh" | wc -l)" -eq 2
+check     "and the terminal's carries its crates' notices on every system" \
+          test "$(grep -l 'cli[/\\]NOTICES.txt' "$ROOT/packaging/cli/package.sh" "$ROOT/.github/workflows/build.yml" | wc -l)" -eq 2
 check     "the update check passes over a runtime's release" \
           grep -q "name\[0\] != 'v'" "$ROOT/src/app/update.cpp"
 

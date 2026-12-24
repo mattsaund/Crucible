@@ -15,20 +15,27 @@
 // round (see scripted_provider.py), so every way a turn can go is one a test
 // can walk, in a second. The orchestrator runs as it does under the window,
 // on a Python from CRUCIBLE_PYTHON or PATH; with neither, these are skipped.
+#include "runner_stand_in.hpp"
 #include "test_helpers.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include "crucible/engine/engine.hpp"
+#include "crucible/lab/pyenv.hpp"
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/llm/spend.hpp"
+#include "crucible/runner/ollama.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/http.hpp"
 #include "crucible/util/subprocess.hpp"
+#include "scripted_model.hpp"
 
 namespace {
 
@@ -133,6 +140,20 @@ private:
     std::string previous_;
     bool        had_ = false;
 };
+
+#if !defined(_WIN32)   // MLX does not run there, and is not asked for
+/// Crucible's own Python in the data folder in use, with
+/// scripted_mlx_server.py in it for MLX.
+void bring_mlx_stand_in(const std::string& python) {
+    const std::filesystem::path package = lab::pyenv::root() / "stand-in" / "mlx_lm";
+    write_file(package / "__init__.py", "");
+    write_file(package / "server.py",
+               read_file(std::filesystem::path(CRUCIBLE_SOURCE_DIR) / "tests" / "scripted_mlx_server.py"));
+    write_file(lab::pyenv::python(), "#!/bin/sh\nPYTHONPATH='" + package.parent_path().string() + "' exec '" + python
+                                         + "' \"$@\"\n");
+    std::filesystem::permissions(lab::pyenv::python(), std::filesystem::perms::owner_all);
+}
+#endif
 
 /// scripted_provider.py, running for as long as this lives.
 class ScriptedServer {
@@ -334,10 +355,35 @@ public:
         return lingered_;
     }
 
+    /// Throw from the next wake that finds the engine as `when` says, in the
+    /// middle of whatever it was doing: what llama.cpp does at a file it
+    /// cannot make sense of, with no file that does it on every machine.
+    /// `when` is asked on the engine's own threads, which wait for it.
+    void throw_when(std::function<bool(const Snapshot&)> when) {
+        const std::lock_guard<std::mutex> lock(seen_mutex_);
+        throw_when_ = std::move(when);
+    }
+
+    /// Whether that has happened.
+    bool threw() const {
+        const std::lock_guard<std::mutex> lock(seen_mutex_);
+        return !throw_when_;
+    }
+
 private:
     void woken() {
-        const Snapshot now = state_.snapshot();
+        const Snapshot                       now = state_.snapshot();
+        std::function<bool(const Snapshot&)> when;
+        {
+            const std::lock_guard<std::mutex> lock(seen_mutex_);
+            when = throw_when_;
+        }
+        const bool throwing = when && when(now);
         const std::lock_guard<std::mutex> lock(seen_mutex_);
+        if (throwing) {
+            throw_when_ = {};
+            throw std::runtime_error("missing tensor");
+        }
         ++wakes_;
         if (seen_.empty() || seen_.back() != now.status) {
             seen_.push_back(now.status);
@@ -360,6 +406,7 @@ private:
     std::vector<std::string>        doing_;
     std::size_t                     wakes_    = 0;
     bool                            lingered_ = false;
+    std::function<bool(const Snapshot&)> throw_when_;
     std::unique_ptr<Engine>         engine_;
 };
 
@@ -385,6 +432,15 @@ json script(std::initializer_list<json> replies) {
         out.push_back(one);
     }
     return json{{"replies", out}};
+}
+
+/// So many words, which is about as many tokens to any tokenizer.
+std::string so_many_words(int count) {
+    std::string out;
+    for (int i = 0; i < count; ++i) {
+        out += "word ";
+    }
+    return out;
 }
 
 /// The text of a message as a request carried it: its content, or the text
@@ -423,13 +479,6 @@ bool in_order(const std::vector<std::string>& seen, const std::vector<std::strin
         }
     }
     return at == wanted.size();
-}
-
-/// The small GGUF CRUCIBLE_TEST_MODEL names, whole, or empty. The cases that
-/// load a model on this machine run only where one is named.
-std::filesystem::path test_model() {
-    const char* named = std::getenv("CRUCIBLE_TEST_MODEL");
-    return named == nullptr || *named == '\0' ? std::filesystem::path() : std::filesystem::absolute(named);
 }
 
 /// Whether `done` comes true within `seconds`, looked at every few
@@ -592,7 +641,7 @@ TEST(a_turn_reads_a_file_and_answers_from_what_it_read) {
         return;
     }
     write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
-    const Turn turn = rig.ask("What is the code word in notes.txt?");
+    const Turn turn = rig.ask("What is the code word?");
 
     // The protocol line comes off; the prose before it stays, a paragraph
     // above the answer.
@@ -618,6 +667,87 @@ TEST(a_turn_reads_a_file_and_answers_from_what_it_read) {
                                     "read notes.txt", "Programming is answering", ""}));
 }
 
+TEST(a_reply_that_writes_out_the_file_it_asked_for_is_stopped_and_given_it) {
+    // Phi 4 Mini wrote the file out after its READ, and then again, until its
+    // time ran out. A short one: what it made up is off the turn as well.
+    std::string made_up = "Let me look.\nREAD: notes.txt\n1\tThe code word is MAUVE.\n";
+    for (int line = 2; line < 400; ++line) {
+        made_up += std::to_string(line) + "\tAnd line " + std::to_string(line) + " says something else.\n";
+    }
+    Rig rig(script({reply(made_up), reply("It is PERIWINKLE.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
+    const Turn turn = rig.ask("What is the code word?");
+    CHECK_EQ(turn.reply, std::string("Let me look.\n\nIt is PERIWINKLE."));
+    CHECK(!turn.canceled);
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+
+    const std::vector<json> requests = rig.requests();
+    CHECK_EQ(requests.size(), std::size_t{2});
+    const json& second = requests.at(1)["messages"];
+    CHECK_EQ(text_of(second[2]), std::string("Let me look.\nREAD: notes.txt"));
+    CHECK(has(text_of(second[3]), "The code word is PERIWINKLE."));
+}
+
+TEST(a_file_the_prompt_names_is_read_before_the_expert_is_asked) {
+    Rig rig(script({reply("It is PERIWINKLE.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
+    const Turn turn = rig.ask("What is the code word in notes.txt?");
+    CHECK_EQ(turn.reply, std::string("It is PERIWINKLE."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    if (!turn.actions.empty()) {
+        CHECK(turn.actions[0].summary.rfind("read notes.txt", 0) == 0);
+    }
+    const std::vector<json> requests = rig.requests();
+    CHECK_EQ(requests.size(), std::size_t{1});
+    const json& messages = requests.at(0)["messages"];
+    CHECK_EQ(messages.size(), std::size_t{4});
+    CHECK_EQ(text_of(messages[1]), std::string("What is the code word in notes.txt?"));
+    CHECK_EQ(text_of(messages[2]), std::string("READ: notes.txt"));
+    CHECK(has(text_of(messages[3]), "The code word is PERIWINKLE."));
+}
+
+TEST(a_turn_runs_the_line_a_model_wrote_inside_its_own_tags) {
+    // As flint wrote it: every turn of a build ended here with nothing read.
+    // Then with the tags on lines of their own, where the closing one was
+    // taken for part of the file's name, and two in a reply.
+    Rig rig(script({reply("Let me look.\n\n<tool_call>READ: notes.txt</arg_value>"), reply("It is PERIWINKLE."),
+                    reply("<tool_call>\nREAD: notes.txt</tool_call>"), reply("Still PERIWINKLE."),
+                    reply("<tool_call>READ: notes.txt</arg_value>\n<tool_call>LIST: .</arg_value>"), reply("PERIWINKLE."),
+                    reply("READ: notes.txt\n<tool_call>LIST: .</arg_value>"), reply("As it was."),
+                    json{{"reasoning", "I will read it.\n<tool_call>READ: notes.txt</arg_value>"}, {"content", ""}},
+                    reply("Thought of.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    write_file(rig.project() / "notes.txt", "The code word is PERIWINKLE.\n");
+    const auto read = [&rig](const std::string& said) {
+        const Turn turn = rig.ask("What is the code word in my notes?");
+        CHECK_EQ(turn.reply, said);
+        CHECK_EQ(turn.actions.size(), std::size_t{1});
+        CHECK(!turn.actions.empty() && has(turn.actions[0].summary, "read notes.txt"));
+        const std::string result = text_of(rig.requests().back()["messages"].back());
+        CHECK(has(result, "The code word is PERIWINKLE."));
+        return result;
+    };
+    CHECK(!has(read("Let me look.\n\nIt is PERIWINKLE."), "was not run"));
+    CHECK(!has(read("Still PERIWINKLE."), "was not run"));
+    CHECK(has(read("PERIWINKLE."), "\"LIST: .\" after it was not run"));
+    // A line before the tags is the first call.
+    read("As it was.");
+    // At the end of the thinking, with nothing said.
+    read("Thought of.");
+}
+
 TEST(a_turn_is_not_run_the_same_call_again_and_a_second_time_answers_with_no_tools_offered) {
     Rig rig(script({reply("READ: notes.txt"), reply("READ: notes.txt"), reply("READ: notes.txt"),
                     reply("Done.")}));
@@ -626,7 +756,7 @@ TEST(a_turn_is_not_run_the_same_call_again_and_a_second_time_answers_with_no_too
         return;
     }
     write_file(rig.project() / "notes.txt", "one line\n");
-    const Turn turn = rig.ask("Read notes.txt.");
+    const Turn turn = rig.ask("Read the notes.");
     CHECK_EQ(turn.actions.size(), std::size_t{1});
     CHECK_EQ(turn.reply, std::string("Done."));
     const std::vector<json> requests = rig.requests();
@@ -773,7 +903,8 @@ TEST(an_edit_that_would_not_apply_is_run_rather_than_asked_about) {
                               [&](const Snapshot& now) { asked = asked || now.pending_edit != nullptr; });
     CHECK(!asked);
     CHECK_EQ(read_file(rig.project() / "notes.txt"), std::string("one line\n"));
-    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    // The file it names, read first, and the edit.
+    CHECK_EQ(turn.actions.size(), std::size_t{2});
     CHECK_EQ(turn.reply, std::string("The line was not in notes.txt, so nothing changed."));
 }
 
@@ -998,7 +1129,7 @@ TEST(a_provider_that_fails_fails_the_turn_and_it_is_not_remembered) {
         skipped();
         return;
     }
-    const Turn failed = rig.ask("Hello.");
+    const Turn failed = rig.ask("Hello.", "programming");
     CHECK(failed.failed);
     CHECK(has(failed.reply, "the scripted server fell over"));
     CHECK(has(failed.reply, "Scripted is having trouble (HTTP 500)"));
@@ -1008,6 +1139,23 @@ TEST(a_provider_that_fails_fails_the_turn_and_it_is_not_remembered) {
     const Turn next = rig.ask("Hello again.");
     CHECK_EQ(next.reply, std::string("Fine now."));
     CHECK_EQ(rig.requests().at(1)["messages"].size(), std::size_t{2});
+}
+
+TEST(a_provider_that_fails_hands_a_prompt_sent_to_nobody_by_name_to_the_next_expert) {
+    Rig rig(script({json{{"status", 500}, {"error", "the scripted server fell over"}},
+                    reply("Fine now.")}));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("Hello.");
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Fine now."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    if (!turn.actions.empty()) {
+        CHECK(has(turn.actions[0].summary, " could not answer, so "));
+        CHECK(has(turn.actions[0].body, "the scripted server fell over"));
+    }
 }
 
 TEST(an_answer_cut_short_keeps_what_came_and_says_why) {
@@ -1288,7 +1436,11 @@ TEST(an_mlx_model_is_told_the_effort_and_thinking_its_own_template_takes) {
         return;
     }
     remote::Hub hub;
-    ChatModel*  model = hub.local_server(server.url() + "/v1", 4096, folder);
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    ChatModel* model      = hub.local_server(served);
     // What the box offers for it, and what the turn's instructions say.
     CHECK(model->reasoning().can_switch());
     CHECK(model->takes_effort());
@@ -1306,6 +1458,434 @@ TEST(an_mlx_model_is_told_the_effort_and_thinking_its_own_template_takes) {
         CHECK(!asked[1]["chat_template_kwargs"].value("enable_thinking", true));
         CHECK(!asked[1].contains("reasoning_effort"));
     }
+}
+
+TEST(a_model_on_another_runtime_is_offered_tools_as_its_template_writes_them) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir dir;
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    const json     refused{{"status", 400}, {"error", "This model does not support tools"}};
+    ScriptedServer server(
+        dir.path(),
+        script({json{{"reasoning", "\n\n"},
+                     {"content", "\n\nHere it is."},
+                     {"calls", json::array({json{{"name", "write_file"}, {"arguments", {{"path", "a"}, {"content", "b"}}}}})},
+                     {"pieces", 7},
+                     {"finish", "tool_calls"}},
+                json{{"status", 400}, {"error", "a function cannot be asked for by name"}}, reply("One."), reply("Two."),
+                json{{"status", 400}, {"error", "Prompt length 9000 exceeds the available context size of 4096 tokens "
+                                                "(this model's maximum context length)"}},
+                json{{"status", 400}, {"error", "the chat template refuses a tool result with no call before it"}}, refused}),
+        python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    ChatModel* model      = hub.local_server(served);
+    CHECK(model->speaks_tools());
+
+    OpenChat open;
+    open.messages          = json::array({json{{"role", "user"}, {"content", "Make a file"}}});
+    open.tools_text        = R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{}}}}])";
+    open.params.max_tokens = -1;
+    std::string  shown;
+    std::string  thought;
+    std::string  written;
+    int          named = 0;
+    OpenChatSink sink;
+    sink.on_delta = [&](const OpenChatDelta& delta) {
+        shown += delta.content;
+        thought += delta.reasoning;
+        written += delta.tool.arguments;
+        named += delta.tool.name == "write_file" ? 1 : 0;
+    };
+    // The calls come back whole, and as they were written on the way. The
+    // blank lines around thinking there was none of are nobody's.
+    OpenChatResult result = model->open_chat(open, sink);
+    CHECK_EQ(result.error, std::string());
+    CHECK_EQ(shown, std::string("Here it is."));
+    CHECK_EQ(thought, std::string());
+    CHECK_EQ(named, 1);
+    CHECK_EQ(result.calls.size(), std::size_t{1});
+    if (!result.calls.empty()) {
+        CHECK_EQ(result.calls[0].id, std::string("call_0"));
+        CHECK_EQ(result.calls[0].name, std::string("write_file"));
+        CHECK_EQ(result.calls[0].arguments, written);
+        CHECK_EQ(json::parse(written), json({{"path", "a"}, {"content", "b"}}));
+    }
+
+    // A server that will not have a tool named is asked again without, and
+    // not that way again.
+    open.must_call = "write_file";
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    CHECK_EQ(shown, std::string("Here it is.One.Two."));
+    const std::vector<json> asked = server.requests();
+    CHECK_EQ(asked.size(), std::size_t{4});
+    if (asked.size() == 4) {
+        CHECK(asked[1]["tool_choice"].is_object());
+        CHECK_EQ(asked[2]["tool_choice"], json("auto"));
+        CHECK_EQ(asked[3]["tool_choice"], json("auto"));
+    }
+
+    // Too long for the context is that, and no reason to ask in words. One
+    // that says it takes no tools is.
+    result = model->open_chat(open, sink);
+    CHECK_EQ(result.too_long, 9000);
+    CHECK(!result.refused);
+    CHECK(model->speaks_tools());
+    // Turned down for what was said, it is asked in words this once.
+    result = model->open_chat(open, sink);
+    CHECK(result.refused);
+    CHECK(model->speaks_tools());
+    result = model->open_chat(open, sink);
+    CHECK_EQ(result.too_long, 0);
+    CHECK(result.refused);
+    CHECK(has(result.error, "does not support tools"));
+    CHECK(!model->speaks_tools());
+    CHECK(model->open_chat(open, sink).refused);
+    CHECK_EQ(server.requests().size(), std::size_t{7});
+
+    // Nor are any offered to a model whose template has no words for them, or
+    // by a runtime that does not read its calls.
+    write_file(dir.path() / "Plain" / "config.json", "{}");
+    write_file(dir.path() / "Plain" / "chat_template.jinja", kQwenTemplate);
+    served.model = dir.path() / "Plain";
+    CHECK(!hub.local_server(served)->speaks_tools());
+    write_file(dir.path() / "Other" / "config.json", "{}");
+    write_file(dir.path() / "Other" / "chat_template.jinja", kToolTemplate);
+    served.model = dir.path() / "Other";
+    served.tools = false;
+    CHECK(!hub.local_server(served)->speaks_tools());
+
+    // One that reads a message as a list of parts alone, as those in LiteRT's
+    // files do, says it by what it writes: with tools, and without.
+    std::string parts = kToolTemplate;
+    const std::string plain_text = "{{- message.content }}";
+    CHECK(has(parts, plain_text));
+    parts.replace(parts.find(plain_text), plain_text.size(),
+                  "{%- for item in message.content %}{%- if item['type'] == 'text' %}{{- item['text'] }}{%- endif %}{%- endfor %}");
+    CHECK(detail::speaks_tools(kToolTemplate));
+    CHECK(detail::speaks_tools(parts));
+    const std::string calls = "message.tool_calls or []";
+    CHECK(has(parts, calls));
+    parts.replace(parts.find(calls), calls.size(), "[]");
+    CHECK(!detail::speaks_tools(parts));
+    CHECK(!detail::speaks_tools(kQwenTemplate));
+    CHECK(!detail::speaks_tools(""));
+}
+
+TEST(what_a_server_here_counts_puts_the_estimate_of_a_prompt_right) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir        dir;
+    ScriptedServer server(dir.path(),
+                          script({json{{"content", "One."}, {"prompt", 1500}}, json{{"content", "Two."}, {"prompt", 12}},
+                                  json{{"content", "Three."}, {"prompt", 1200}}}),
+                          python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    ChatModel* model      = hub.local_server(served);
+
+    // About a token a word to begin with: a thousand of what was said, and as
+    // many of the tools.
+    const std::vector<ChatMessage> words{{"user", so_many_words(900)}};
+    const int                      guess = model->prompt_tokens(words);
+    CHECK(guess > 1000 && guess < 1050);
+    OpenChat open;
+    open.messages   = json::array({json{{"role", "user"}, {"content", words[0].content}}});
+    open.tools_text = R"([{"type":"function","function":{"name":"look","description":")" + so_many_words(860)
+                    + R"(","parameters":{"type":"object","properties":{}}}}])";
+    // By its own count both came to 1,500. Next time it counts only what it
+    // had not read before, which says nothing.
+    CHECK_EQ(model->open_chat(open, {}).error, std::string());
+    const int put_right = model->prompt_tokens(words);
+    CHECK(put_right > 730 && put_right < 790);
+    CHECK_EQ(model->open_chat(open, {}).error, std::string());
+    CHECK_EQ(model->prompt_tokens(words), put_right);
+    // Asked in words, it is the same.
+    CHECK_EQ(model->chat(ChatRequest{words, open.params, {}, {}, false}, {}).error, std::string());
+    CHECK_EQ(model->prompt_tokens(words), 1200);
+}
+
+TEST(a_prompt_a_server_turns_down_is_at_least_as_long_as_it_says) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    // In llama.cpp's words, in SmaLLM's, which give no number, and in vLLM's,
+    // which give the first that is too many. Half the context by our estimate,
+    // and then as much as the refusal says.
+    TempDir        dir;
+    ScriptedServer server(
+        dir.path(),
+        script({json{{"status", 400}, {"error", "request (3000 tokens) exceeds the available context size (2048 tokens)"}},
+                json{{"status", 400}, {"error", "the prompt does not fit in the context window"}},
+                json{{"status", 400}, {"error", "This model's maximum context length is 2048 tokens. However, your prompt "
+                                                "contains at least 2049 input tokens"}},
+                json{{"content", "Read."}, {"prompt", 1100}}, json{{"content", "\n\n    Set in."}, {"prompt", 30}}}),
+        python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 2048;
+    ChatModel*                     model = hub.local_server(served);
+    const std::vector<ChatMessage> words{{"user", so_many_words(900)}};
+    ModelParams                    params;
+    params.max_tokens = -1;
+    std::string shown;
+    ChatSink    sink;
+    sink.on_text = [&shown](std::string_view text) { shown += text; };
+    const auto asked = [&] { return model->chat(ChatRequest{words, params, {}, {}, false}, sink); };
+
+    ChatResult refused = asked();
+    CHECK_EQ(refused.too_long, 3000);
+    CHECK(has(refused.error, "exceeds the available context size"));
+    CHECK_EQ(model->prompt_tokens(words), 3000);
+    // What was learned before is the better guess where nothing is said.
+    CHECK_EQ(asked().too_long, 3000);
+    CHECK_EQ(asked().too_long, 3000);
+    CHECK_EQ(asked().error, std::string());
+    CHECK_EQ(model->prompt_tokens(words), 1100);
+    // The blank lines before an answer are nobody's, and what its first line
+    // is set in by is its own. A short prompt is mostly the template's.
+    const std::vector<ChatMessage> hello{{"user", "Hello"}};
+    CHECK_EQ(model->chat(ChatRequest{hello, params, {}, {}, false}, sink).error, std::string());
+    CHECK_EQ(shown, std::string("Read.    Set in."));
+    CHECK_EQ(model->prompt_tokens(words), 1100);
+}
+
+TEST(a_reply_that_comes_to_the_end_of_the_context_is_cut_short_and_not_an_error) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    // mistral.rs says it as an error, one token over, and of a call it was
+    // writing shows nothing. A prompt that did not fit is over by any number.
+    const char* over = "Sequence 3 with 4097 tokens exceeds the total KV cache capacity of 4096 tokens.";
+    TempDir        dir;
+    ScriptedServer server(dir.path(),
+                          script({json{{"content", "One, two, thr"}, {"error", over}}, json{{"error", over}},
+                                  json{{"error", "Sequence 4 with 4599 tokens exceeds the total KV cache capacity of "
+                                                 "4096 tokens."}},
+                                  json{{"content", "I will look."},
+                                       {"error", R"(llama-server returned invalid tool call arguments for "look": unexpected end of JSON input)"}},
+                                  json{{"status", 500},
+                                       {"error", R"(llama-server returned invalid tool call arguments for "look": unexpected end of JSON input)"}},
+                                  json{{"error", R"(llama-server returned invalid tool call arguments for "look": invalid character 'a')"}}}),
+                          python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    ChatModel* model      = hub.local_server(served);
+
+    OpenChat open;
+    open.messages          = json::array({json{{"role", "user"}, {"content", "Count to 5000"}}});
+    open.tools_text        = R"([{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{}}}}])";
+    open.params.max_tokens = -1;
+    std::string  shown;
+    OpenChatSink sink;
+    sink.on_delta = [&](const OpenChatDelta& delta) { shown += delta.content; };
+    for (const char* wrote : {"One, two, thr", ""}) {
+        shown.clear();
+        const OpenChatResult cut = model->open_chat(open, sink);
+        CHECK_EQ(cut.error, std::string());
+        CHECK_EQ(shown, std::string(wrote));
+        CHECK(cut.stats.hit_limit);
+        CHECK(!cut.refused);
+        CHECK_EQ(cut.too_long, 0);
+        // It had the whole of the context, which is how the turn knows which
+        // setting to name.
+        CHECK_EQ(cut.stats.prompt_tokens + cut.stats.output_tokens, 4096);
+    }
+    const OpenChatResult refused = model->open_chat(open, sink);
+    CHECK_EQ(refused.too_long, 4599);
+    CHECK(!refused.stats.hit_limit);
+
+    // Ollama says it of a call that was cut off, by the longest reply here:
+    // in the stream, or as its status when nothing was said before the call.
+    open.params.max_tokens = 300;
+    for (const char* wrote : {"I will look.", ""}) {
+        shown.clear();
+        const OpenChatResult half = model->open_chat(open, sink);
+        CHECK_EQ(half.error, std::string());
+        CHECK_EQ(shown, std::string(wrote));
+        CHECK(half.stats.hit_limit);
+        CHECK(!half.refused);
+        CHECK_EQ(half.stats.output_tokens, 300);
+        CHECK_EQ(half.calls.size(), std::size_t{1});
+        CHECK(!half.calls.empty() && half.calls[0].name == "look" && half.calls[0].arguments == "{");
+    }
+    // One that is wrong is still an error.
+    CHECK(has(model->open_chat(open, sink).error, "invalid character"));
+}
+
+TEST(a_model_that_ollama_is_told_of_stays_as_it_was) {
+    // Ollama gives every file it is told of the date of now, through the link
+    // to it in its store. That is somebody's model, and its date is how it is
+    // known that all of it need not be read again for its hash.
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir                     dir;
+    const std::filesystem::path store = dir.path() / "store";
+    const std::filesystem::path model = dir.path() / "models" / "tiny.gguf";
+    write_file(model, "GGUF one");
+    std::filesystem::last_write_time(model, std::filesystem::last_write_time(model) - std::chrono::hours(48));
+    const auto dated = std::filesystem::last_write_time(model);
+    json       told  = script({});
+    told["store"]    = store.generic_string();
+    ScriptedServer server(dir.path(), told, python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    std::string error;
+    CHECK(runner::ollama::tell_of(server.url(), store, model, "crucible", {}, error));
+    CHECK_EQ(error, std::string());
+    CHECK(std::filesystem::last_write_time(model) == dated);
+    const std::string digest = runner::ollama::detail::digest_of(model, store, {});
+    CHECK_EQ(digest.size(), std::size_t{64});
+    write_file(model, "GGUF two");
+    std::filesystem::last_write_time(model, dated);
+    CHECK_EQ(runner::ollama::detail::digest_of(model, store, {}), digest);   // not read again
+    std::filesystem::last_write_time(model, dated + std::chrono::hours(1));
+    CHECK(runner::ollama::detail::digest_of(model, store, {}) != digest);
+    const std::vector<json> asked = server.log();
+    CHECK_EQ(asked.size(), std::size_t{1});
+    CHECK_EQ(asked.at(0).at("create"),
+             (json{{"model", "crucible"}, {"files", {{"tiny.gguf", "sha256:" + digest}}}, {"stream", false}}));
+
+    // One it may not touch, which here is one that is not in its store.
+    told["store"] = (dir.path() / "elsewhere").generic_string();
+    const std::filesystem::path other = dir.path() / "other";
+    std::filesystem::create_directories(other);
+    ScriptedServer refuses(other, told, python);
+    CHECK(!runner::ollama::tell_of(refuses.url(), store, model, "crucible", {}, error));
+    CHECK_EQ(error, std::string("Ollama would not take tiny.gguf: it has to set the file's date, and is not allowed to"));
+}
+
+TEST(a_server_that_would_drop_the_start_of_a_prompt_is_asked_how_long_it_is_first) {
+    const std::string python = test_python();
+    if (python.empty()) {
+        skipped();
+        return;
+    }
+    TempDir dir;
+    json    told     = script({reply("One."), reply("Two."), reply("Three."), reply("Four.")});
+    told["counts"]   = {1000, 4000, 1000, 4090, -1};
+    ScriptedServer server(dir.path(), told, python);
+    if (!server.ok()) {
+        skipped();
+        return;
+    }
+    const std::filesystem::path folder = dir.path() / "Qwen";
+    write_file(folder / "config.json", "{}");
+    write_file(folder / "chat_template.jinja", kToolTemplate);
+    remote::Hub              hub;
+    remote::Hub::LocalServer served;
+    served.base_url       = server.url() + "/v1";
+    served.model          = folder;
+    served.context_tokens = 4096;
+    served.tools          = true;
+    served.counts         = "/api/extra/tokencount";
+    ChatModel* model      = hub.local_server(served);
+
+    OpenChat open;
+    open.messages   = json::array({json{{"role", "user"}, {"content", "Hello"}}});
+    open.tools_text = R"([{"type":"function","function":{"name":"look","parameters":{"type":"object","properties":{}}}}])";
+    std::string  shown;
+    OpenChatSink sink;
+    sink.on_delta = [&](const OpenChatDelta& delta) { shown += delta.content; };
+
+    // The rest of the context is what a reply may take, whether or not a
+    // longest reply is set, and a shorter one that is set stays.
+    open.params.max_tokens = -1;
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    open.params.max_tokens = 500;
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    std::vector<json> asked = server.requests();
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK_EQ(asked[0]["max_tokens"], json(3088));
+        CHECK_EQ(asked[1]["max_tokens"], json(88));
+        CHECK_EQ(asked[2]["max_tokens"], json(500));
+    }
+
+    // With none left it is not asked at all, and the length said is the real
+    // one. A server that will not say is asked as it was before.
+    const OpenChatResult over = model->open_chat(open, sink);
+    CHECK_EQ(over.too_long, 4090);
+    CHECK(!over.refused);
+    CHECK_EQ(over.error, std::string("This model's context is 4096 tokens, and the request is 4090"));
+    CHECK_EQ(server.requests().size(), std::size_t{3});
+    CHECK_EQ(model->open_chat(open, sink).error, std::string());
+    asked = server.requests();
+    CHECK_EQ(asked.size(), std::size_t{4});
+    if (asked.size() == 4) {
+        CHECK_EQ(asked[3]["max_tokens"], json(500));
+    }
+    CHECK_EQ(shown, std::string("One.Two.Three.Four."));
+
+    // What it counts is the whole of the request, tools and all.
+    std::size_t counted = 0;
+    for (const json& entry : server.log()) {
+        if (entry.contains("count")) {
+            ++counted;
+            CHECK_EQ(entry["path"], json("/api/extra/tokencount"));
+            CHECK(entry["count"].contains("messages") && entry["count"].contains("tools"));
+        }
+    }
+    CHECK_EQ(counted, std::size_t{5});
 }
 
 TEST(what_a_claude_takes_is_kept_once_its_models_api_has_said_and_by_the_key_that_asked) {
@@ -1389,6 +1969,61 @@ TEST(stop_ends_a_turn_mid_answer_and_it_is_not_remembered) {
     CHECK_EQ(rig.snapshot().status, std::string("canceled"));
     rig.ask("Again.");
     CHECK_EQ(rig.requests().at(1)["messages"].size(), std::size_t{2});
+}
+
+TEST(an_answer_stays_on_screen_while_its_work_is_looked_at_again) {
+    // The check before a prompt that asked for work ends: the expert reads
+    // its file once more, and says that it is done. Its answer came off the
+    // screen for that look, and the turn ended "stopped without answering".
+    Rig rig(script({reply("WRITE: out.txt\n```\nhello\n```"), reply("Written, with hello in it."),
+                    reply("READ: out.txt"), reply("DONE"), reply("(not asked)")}),
+            [](Config& config) { config.tools.auto_edits = true; });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    bool       answered = false;
+    bool       gone     = false;
+    const Turn turn     = rig.ask("Write hello to out.txt.", std::nullopt, {}, [&](const Snapshot& now) {
+        if (now.turns.empty()) {
+            return;
+        }
+        const bool there = now.turns.back().reply == "Written, with hello in it.";
+        gone             = gone || (answered && !there);
+        answered         = answered || there;
+    });
+    CHECK(answered);
+    CHECK(!gone);
+    CHECK_EQ(turn.reply, std::string("Written, with hello in it."));
+    CHECK_EQ(turn.actions.size(), std::size_t{2});
+    CHECK_EQ(rig.requests().size(), std::size_t{4});
+}
+
+TEST(stopping_the_check_of_finished_work_keeps_its_answer) {
+    Rig rig(script({reply("WRITE: out.txt\n```\nhello\n```"), reply("Written."),
+                    json{{"content", "All of it is there. DONE"}, {"pieces", 8}, {"pause", 0.3}}, reply("Fine.")}),
+            [](Config& config) { config.tools.auto_edits = true; });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    bool       stopped = false;
+    const Turn turn    = rig.ask("Write hello to out.txt.", std::nullopt, {}, [&](const Snapshot& now) {
+        if (!stopped && now.activity && now.activity->label == "Checking the work") {
+            stopped = true;
+            rig.engine().cancel();
+        }
+    });
+    CHECK(stopped);
+    CHECK(!turn.canceled);
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Written."));
+    CHECK_EQ(rig.snapshot().status, std::string());
+    // And the next prompt goes to an expert that knows what it answered.
+    rig.ask("Thanks.");
+    const json sent = rig.requests().back()["messages"];
+    CHECK_EQ(sent.size(), std::size_t{4});
+    CHECK(sent.size() == 4 && has(sent[2]["content"].get<std::string>(), "Written."));
 }
 
 // ---------------------------------------------------------------------------
@@ -1544,7 +2179,7 @@ TEST(an_mlx_delegator_routes_the_turn_from_a_helper_of_its_own) {
     // best, where the words alone would say Programming, and likes answering.
     TempDir models;
     const std::filesystem::path folder = models.path() / "Tiny-MLX";
-    write_file(folder / "config.json", "{}");
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
     write_file(folder / "model.safetensors", "weights");
     write_file(folder / "scripted.json",
                json{{"scores", {{"Writing", -0.1}, {"Answer", -0.1}}}, {"otherwise", -6.0}}.dump());
@@ -1588,6 +2223,187 @@ TEST(an_mlx_delegator_routes_the_turn_from_a_helper_of_its_own) {
     CHECK(!delegating());
 }
 
+namespace {
+
+/// The prompts an MLX delegator's stand-in was asked to score, in order.
+std::vector<std::string> scored_prompts(const std::filesystem::path& folder) {
+    std::vector<std::string> prompts;
+    std::ifstream            requests(folder / "requests.jsonl");
+    for (std::string line; std::getline(requests, line);) {
+        const json one = json::parse(line, nullptr, false);
+        if (one.is_object() && one.value("method", "") == "score") {
+            prompts.push_back(one.value("prompt", ""));
+        }
+    }
+    return prompts;
+}
+
+/// `folder` as the delegator, and a worked question for each seat, which a
+/// question being routed is shown and a step being handed on is not.
+std::function<void(Config&)> delegated_to(const std::filesystem::path& folder) {
+    return [folder](Config& config) {
+        config.router.model = folder.string();
+        for (const char* seat : {"programming", "writing"}) {
+            Expert worked   = config.roster.at(*config.roster.find(seat));
+            worked.examples = {"A question for " + worked.name};
+            config.roster.update(seat, worked);
+        }
+    };
+}
+
+}  // namespace
+
+TEST(the_delegator_reads_the_roster_before_there_is_a_prompt_to_route) {
+    // Read cold it was most of the first route: 2.1 of 2.4 s on a processor.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Tiny-MLX";
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
+    write_file(folder / "model.safetensors", "weights");
+    write_file(folder / "scripted.json", json{{"scores", {{"Writing", -0.1}}}, {"otherwise", -6.0}}.dump());
+    const ScopedMlxStandIn stand_in;
+    Rig rig(script({reply("A loop repeats a block."), reply("Again.")}), delegated_to(folder));
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto scores = [&folder] { return scored_prompts(folder).size(); };
+    // The box is set to the delegator, which loads and has no prompt yet. It
+    // reads its three questions of no content for the two seats in both
+    // orders, as a question is routed and as a step handed on is.
+    rig.engine().choose(std::nullopt, true);
+    CHECK(eventually([&] { return scores() == 12; }, 30.0));
+    CHECK(rig.snapshot().turns.empty());
+    CHECK(!rig.engine().is_busy());
+
+    // The first prompt is then one score an order, as any later one is, and
+    // there is nothing to read again after it.
+    const Turn turn = rig.ask("How do I write a python loop?");
+    CHECK(turn.route && turn.route->expert == "writing" && turn.route->source == RouteSource::Model);
+    const std::vector<std::string> first = scored_prompts(folder);
+    CHECK_EQ(first.size(), std::size_t{14});
+    CHECK(first.size() == 14 && has(first[12], "python loop") && has(first[13], "python loop"));
+    rig.ask("And a while loop?");
+    CHECK_EQ(scores(), std::size_t{16});
+
+    // A roster that says something else is another one to read.
+    Config changed = rig.engine().config();
+    Expert writing = changed.roster.at(*changed.roster.find("writing"));
+    writing.blurb  = "Letters and speeches";
+    changed.roster.update("writing", writing);
+    rig.engine().apply_config(changed);
+    CHECK(eventually([&] { return scores() == 28; }, 30.0));
+    CHECK(has(scored_prompts(folder).back(), "Letters and speeches"));
+
+    // Let go for an expert picked in the box and then asked for again, its
+    // helper is a new one that has read nothing. It reads each of the four
+    // once, for what it leans to is known.
+    rig.engine().choose(ExpertId("writing"), true);
+    CHECK(eventually([&rig] { return !delegating(rig.snapshot()); }, 30.0));
+    rig.engine().choose(std::nullopt, true);
+    CHECK(eventually([&] { return scores() == 32; }, 30.0));
+    CHECK(!eventually([&] { return scores() != 32; }, 0.3));
+}
+
+TEST(what_comes_while_the_delegator_reads_ahead_does_not_wait_for_all_of_it) {
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Tiny-MLX";
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
+    write_file(folder / "model.safetensors", "weights");
+    const auto paused = [&folder](double seconds) {
+        write_file(folder / "scripted.json",
+                   json{{"scores", {{"Writing", -0.1}}}, {"otherwise", -6.0}, {"pause", seconds}}.dump());
+        std::error_code ec;
+        std::filesystem::remove(folder / "requests.jsonl", ec);
+    };
+    const std::filesystem::path broken = models.path() / "broken.gguf";
+    write_file(broken, "no model");
+    const ScopedMlxStandIn stand_in;
+    const auto             scores = [&folder] { return scored_prompts(folder).size(); };
+    {
+        // A prompt to be routed, sent during the first score, which takes a
+        // second. The route starts after that one, with nothing of the rest
+        // in its way: its six for the lean, then its own two.
+        paused(1.0);
+        Rig rig(script({reply("A loop repeats a block.")}), delegated_to(folder));
+        if (!rig.ready()) {
+            skipped();
+            return;
+        }
+        rig.engine().choose(std::nullopt, true);
+        CHECK(eventually([&] { return scores() == 1; }, 30.0));
+        const Turn turn = rig.ask("How do I write a python loop?");
+        CHECK(turn.route && turn.route->expert == "writing");
+        const std::vector<std::string> asked = scored_prompts(folder);
+        const auto own = std::find_if(asked.begin(), asked.end(),
+                                      [](const std::string& prompt) { return has(prompt, "python loop"); });
+        CHECK_EQ(own - asked.begin(), std::ptrdiff_t{7});
+        // And what was left, once it is answered: the steps' two orders.
+        CHECK(eventually([&] { return scores() == 1 + 6 + 2 + 6; }, 30.0));
+    }
+    {
+        // One sent to an expert by name has no use for it, and does not wait
+        // for even that to load its model, which it does under the lock a
+        // score holds. This one's is no model, and it hears so at once.
+        paused(8.0);
+        auto closed = std::chrono::steady_clock::now();
+        {
+            Rig rig(script({}), [&](Config& config) {
+                delegated_to(folder)(config);
+                local_seat(config, "programming", broken);
+            });
+            rig.engine().choose(std::nullopt, true);
+            CHECK(eventually([&] { return scores() == 1; }, 30.0));
+            const auto sent = std::chrono::steady_clock::now();
+            CHECK(rig.ask("How do I write a python loop?", ExpertId("programming")).failed);
+            CHECK(std::chrono::steady_clock::now() - sent < std::chrono::seconds(6));
+            // The reading goes on then, behind the score given up on, which
+            // the helper is still at. Closing waits for neither.
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            closed = std::chrono::steady_clock::now();
+        }
+        CHECK(std::chrono::steady_clock::now() - closed < std::chrono::seconds(4));
+    }
+    {
+        // Nor does a request to the API server, whose model is loaded under
+        // the same lock. Once it has its answer the reading goes on.
+        paused(5.0);
+        Rig rig(script({}), [&](Config& config) {
+            delegated_to(folder)(config);
+            config.server.enabled = true;
+            config.server.port    = 0;
+            config.server.model   = broken.string();
+        });
+        rig.engine().choose(std::nullopt, true);
+        CHECK(eventually([&] { return scores() == 1; }, 30.0));
+        util::http::Request request;
+        request.method = "POST";
+        request.url    = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port)
+                    + "/v1/chat/completions";
+        request.body   = json{{"model", "broken.gguf"},
+                              {"messages", json::array({json{{"role", "user"}, {"content", "Hello"}}})}}.dump();
+        request.headers.push_back({"Content-Type", "application/json"});
+        request.timeout_seconds = 60;
+        const auto                 sent     = std::chrono::steady_clock::now();
+        const util::http::Response answered = util::http::send(request);
+        CHECK(std::chrono::steady_clock::now() - sent < std::chrono::seconds(4));
+        CHECK_EQ(answered.status, 503);
+        CHECK(has(answered.body, "did not load"));
+        CHECK(eventually([&] { return scores() == 1 + 12; }, 30.0));
+    }
+    {
+        // Nor does closing.
+        paused(8.0);
+        auto closed = std::chrono::steady_clock::now();
+        {
+            Rig rig(script({}), delegated_to(folder));
+            rig.engine().choose(std::nullopt, true);
+            CHECK(eventually([&] { return scores() == 1; }, 30.0));
+            closed = std::chrono::steady_clock::now();
+        }
+        CHECK(std::chrono::steady_clock::now() - closed < std::chrono::seconds(4));
+    }
+}
+
 TEST(a_turn_with_no_model_to_answer_says_so) {
     Rig rig(script({}), [](Config& config) {
         config.experts["programming"].model.clear();
@@ -1614,7 +2430,7 @@ TEST(a_conversation_too_long_for_the_context_is_trimmed_or_refused_as_set) {
     const auto history = [] {
         std::vector<ChatMessage> out;
         for (int i = 0; i < 3; ++i) {
-            out.push_back({"user", "question " + std::to_string(i) + " " + std::string(150000, 'x')});
+            out.push_back({"user", "question " + std::to_string(i) + " " + so_many_words(45000)});
             out.push_back({"assistant", "answer " + std::to_string(i)});
         }
         return out;
@@ -1651,18 +2467,156 @@ TEST(a_conversation_too_long_for_the_context_is_trimmed_or_refused_as_set) {
 }
 
 // ---------------------------------------------------------------------------
-// The box's expert, loaded at once, and what stays beside it
+// Models on this machine that say what they are told to
 
-TEST(an_expert_picked_in_the_box_is_loaded_once_and_its_first_prompt_waits_for_no_load) {
-    // Only where a model is named. The box loads the expert it is set to at
-    // once, and asks for the room a turn with the tools is given, as the
-    // turn asks, so the first prompt is answered by that copy. It asked for
-    // less, and the turn read the whole file again with nothing said about
-    // it, no ring, no "swapping in" and no time to it.
-    const std::filesystem::path model = test_model();
-    if (model.empty()) {
+MODEL_TEST(a_local_experts_turn_ends_where_it_writes_its_end_of_turn_out) {
+    // The expert and the delegator are scripts (scripted_model.hpp) that end a
+    // turn with a marker their vocabulary has no token for, and go on to ask
+    // themselves the next question. BharatGPT's replies to three prompts were
+    // 18,000 characters each, every one stopped by hand.
+    TempDir                     made;
+    const std::filesystem::path expert    = made.path() / "expert.gguf";
+    const std::filesystem::path delegator = made.path() / "delegator.gguf";
+    ScriptedModel               script;
+    script.says          = {"Paris", ".", "<end", "_of", "_turn", ">\n", "And", " of", " Spain", "?"};
+    script.chat_template = kGemma2Template;
+    CHECK(script.write(expert));
+    script.says = {"Capital", " of", " France", "<end", "_of", "_turn", ">", " And", " Spain"};
+    CHECK(script.write(delegator));
+    Rig rig(json{{"replies", json::array()}},
+            [&](Config& config) {
+                local_seat(config, "programming", expert);
+                config.experts["programming"].n_ctx      = 2048;
+                config.experts["programming"].max_tokens = 64;
+                config.router.model                      = delegator.string();
+            },
+            /*with_project=*/false, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
         return;
     }
+    const Turn turn = rig.ask("What is the capital of France?", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Paris."));
+
+    // What the delegator writes is a turn of its own, here a chat's name.
+    rig.engine().choose(std::nullopt, false);
+    rig.engine().name_session("one", {}, "Question: What is the capital of France?\nAnswer: Paris.");
+    std::vector<Engine::SessionName> names;
+    CHECK(eventually(
+        [&] {
+            for (Engine::SessionName& name : rig.engine().take_session_names()) {
+                names.push_back(std::move(name));
+            }
+            return !names.empty();
+        },
+        60.0));
+    CHECK(!names.empty() && names.front().name == "Capital of France");
+    if (!names.empty()) {
+        std::printf("      named: %s\n", names.front().name.c_str());
+    }
+}
+
+MODEL_TEST(a_model_here_says_when_its_context_is_what_ran_out) {
+    // A question of any length was read from wherever the context began to
+    // hold it, and answered as though that were all of it. A reply that came
+    // to the end of the context stopped, and nothing said why.
+    TempDir                     made;
+    const std::filesystem::path file = made.path() / "counting.gguf";
+    ScriptedModel               counting;
+    for (int i = 0; i < 60; ++i) {
+        counting.says.push_back(" n" + std::to_string(i));
+    }
+    CHECK(counting.write(file));
+    Rig rig(json{{"replies", json::array()}},
+            [&](Config& config) {
+                local_seat(config, "programming", file);
+                config.experts["programming"].n_ctx      = 2048;
+                config.experts["programming"].max_tokens = -1;
+            },
+            /*with_project=*/false, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // Its tokens are bytes, so what goes around a question can be counted.
+    const Turn whole = rig.ask("Count.", ExpertId("programming"));
+    CHECK(!whole.failed);
+    CHECK(whole.actions.empty());
+    CHECK(has(whole.reply, " n59"));
+    const int around = whole.prompt_tokens;
+    CHECK(around > 0 && around < 1900);
+
+    rig.engine().restore_history({});
+    const Turn cut = rig.ask(std::string(static_cast<std::size_t>(2048 - around - 20), 'x'), ExpertId("programming"));
+    CHECK(!cut.failed);
+    CHECK(has(cut.reply, "n5") && !has(cut.reply, "n59"));
+    CHECK_EQ(cut.actions.size(), std::size_t{1});
+    CHECK(!cut.actions.empty() && cut.actions[0].summary == "cut short: \"Context\" ran out");
+
+    rig.engine().restore_history({});
+    const Turn over = rig.ask(std::string(3000, 'x'), ExpertId("programming"));
+    CHECK(over.failed);
+    CHECK(has(over.reply, "this request does not fit: "));
+    CHECK(has(over.reply, " of 2048 tokens. Raise \"Context\" in Settings, Generation."));
+}
+
+MODEL_TEST(a_seats_effort_reaches_a_model_here_whose_template_has_no_tools) {
+    // A template with no way to write tools is asked in plain turns, and those
+    // told a model how hard to think in a line of its instructions, which
+    // gpt-oss reads and no other does. This one says which level its own
+    // template was given.
+    TempDir                     made;
+    const std::filesystem::path file = made.path() / "level.gguf";
+    CHECK(says_its_level().write(file));
+    Rig rig(json{{"replies", json::array()}},
+            [&](Config& config) {
+                config.reasoning_effort = "max";
+                for (const char* seat : {"programming", "writing"}) {
+                    local_seat(config, seat, file);
+                    config.experts[seat].n_ctx      = 2048;
+                    config.experts[seat].max_tokens = 64;
+                }
+                config.experts["writing"].effort = "medium";
+                config.router.model              = file.string();
+            },
+            /*with_project=*/false, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // The box's, as the nearest level the model takes, and the seat's own.
+    CHECK_EQ(rig.ask("Hello", ExpertId("programming")).reply, std::string("High"));
+    CHECK_EQ(rig.ask("Hello", ExpertId("writing")).reply, std::string("Medium"));
+
+    // What the delegator writes itself is a few words, and it is told so.
+    rig.engine().choose(std::nullopt, false);
+    rig.engine().name_session("one", {}, "Question: Hello\nAnswer: High");
+    std::vector<Engine::SessionName> names;
+    CHECK(eventually(
+        [&] {
+            for (Engine::SessionName& name : rig.engine().take_session_names()) {
+                names.push_back(std::move(name));
+            }
+            return !names.empty();
+        },
+        60.0));
+    CHECK(!names.empty() && names.front().name == "Low");
+    if (!names.empty()) {
+        std::printf("      named: %s\n", names.front().name.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The box's expert, loaded at once, and what stays beside it
+
+MODEL_TEST(an_expert_picked_in_the_box_is_loaded_once_and_its_first_prompt_waits_for_no_load) {
+    // The box loads the expert it is set to at once, and asks for the room a
+    // turn with the tools is given, as the turn asks, so the first prompt is
+    // answered by that copy. It asked for less, and the turn read the whole
+    // file again with nothing said about it, no ring, no "swapping in" and no
+    // time to it.
+    const std::filesystem::path model = harness::test_model();
     Rig rig(script({}),
             [&model](Config& config) {
                 local_seat(config, "programming", model);
@@ -1721,14 +2675,11 @@ TEST(a_delegator_coming_back_after_a_prompt_is_stopped_by_an_expert_picked_meanw
     CHECK(!delegating(rig.snapshot()));
 }
 
-TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
-    // Only where a model is named. An expert picked in the box lets go of
-    // every model nobody is using but its own, and the one the API server
-    // answers with. The next request is for that, and it goes only for room.
-    const std::filesystem::path model = test_model();
-    if (model.empty()) {
-        return;
-    }
+MODEL_TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
+    // An expert picked in the box lets go of every model nobody is using but
+    // its own, and the one the API server answers with. The next request is
+    // for that, and it goes only for room.
+    const std::filesystem::path model = harness::test_model();
     TempDir                     models;
     const std::filesystem::path other = another_name_for(model, models.path());
     Rig rig(script({}),
@@ -1755,15 +2706,51 @@ TEST(the_model_the_api_server_answers_with_stays_when_an_expert_is_picked) {
     CHECK(held_for(rig.snapshot(), "programming"));
 }
 
-TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
-    // Only where a model is named. With nothing named for it, the API server
-    // answers with the delegator, which an expert picked in the box let go,
-    // and again after every prompt. It stays now unless the expert needs its
-    // room, as for a prompt to that expert.
-    const std::filesystem::path model = test_model();
-    if (model.empty()) {
-        return;
+MODEL_TEST(the_model_the_api_server_makes_embeddings_with_stays_when_an_expert_is_picked) {
+    // The server keeps two, one it answers with and one for embeddings, and
+    // only the first was kept when an expert was picked in the box. The next
+    // request for an embedding read its file again.
+    TempDir                     models;
+    const std::filesystem::path embedder = models.path() / "embedder.gguf";
+    const std::filesystem::path other    = models.path() / "other.gguf";
+    const ScriptedModel         any{{"Yes"}, {}};
+    CHECK(any.write(embedder));
+    CHECK(any.write(other));
+    for (const bool serving : {true, false}) {
+        Rig rig(script({}),
+                [&](Config& config) {
+                    local_seat(config, "programming", embedder);
+                    local_seat(config, "writing", other);
+                    config.experts["programming"].n_ctx = 2048;
+                    config.experts["writing"].n_ctx     = 2048;
+                    config.server.enabled               = serving;
+                    config.server.port                  = 0;
+                    config.server.embeddings            = embedder.string();
+                },
+                true, paths::runtimes_dir());
+        if (!rig.ready()) {
+            skipped();
+            return;
+        }
+        // In memory for Programming, which has the same file.
+        rig.engine().choose(ExpertId("programming"), true);
+        CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "programming"); }, 60.0));
+        CHECK(held_for(rig.snapshot(), "programming"));
+        // Writing picked. With the server off there is no next request, and
+        // what nobody is using goes as it always did.
+        rig.engine().choose(ExpertId("writing"), true);
+        CHECK(eventually([&rig] { return loaded_for(rig.snapshot(), "writing"); }, 60.0));
+        CHECK(held_for(rig.snapshot(), "writing"));
+        CHECK_EQ(held_for(rig.snapshot(), "programming"), serving);
     }
+}
+
+MODEL_TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
+    // With nothing named for it, the API server answers with the delegator,
+    // which an expert picked in the box let go, and again after every prompt.
+    // It stays now unless the expert needs its room, as for a prompt to that
+    // expert.
+    const std::filesystem::path model = harness::test_model();
     TempDir                     models;
     const std::filesystem::path other = another_name_for(model, models.path());
     Rig rig(script({reply("Programming here.")}),
@@ -1794,6 +2781,841 @@ TEST(the_delegator_the_api_server_answers_with_stays_when_an_expert_is_picked) {
     CHECK(!eventually([&rig] { return !delegating(rig.snapshot()); }, 1.5));
 }
 
+#if !defined(_WIN32)
+TEST(an_mlx_expert_stays_until_its_room_is_wanted) {
+    // Its server was stopped after every turn it was not chosen for in the
+    // box, and once for the choice before the one just made, so a question
+    // to it was a load. It stays now as any expert does, and goes when
+    // another model is chosen.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Tiny-MLX";
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
+    write_file(folder / "model.safetensors", "weights");
+    const auto starts = [&folder] {
+        const std::string log = read_file(folder / "starts.txt");
+        return std::count(log.begin(), log.end(), '\n');
+    };
+    Rig rig(script({reply("One."), reply("Two."), reply("Three.")}), [&folder](Config& config) {
+        local_seat(config, "programming", folder);
+        bring_mlx_stand_in(test_python());
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto here  = [&rig] { return held_for(rig.snapshot(), "programming"); };
+    const auto asked = [&rig] { return rig.ask("What does the readme say?", ExpertId("writing")).reply; };
+
+    // Picked, it is brought up. Nobody's choice any more, it stays, through
+    // a turn that is another's and is a provider's.
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually(here, 60.0));
+    if (!here()) {
+        std::printf("      %s\n", rig.snapshot().status.c_str());
+        return;
+    }
+    CHECK_EQ(starts(), 1);
+    CHECK(rig.snapshot().resident == ExpertId("programming"));
+    rig.engine().choose(std::nullopt, false);
+    CHECK_EQ(asked(), std::string("One."));
+    // A turn is begun once what tidies up after the last is done.
+    CHECK_EQ(asked(), std::string("Two."));
+    CHECK(here());
+    CHECK_EQ(starts(), 1);
+
+    // Another picked, it goes, and picked again it is started again.
+    rig.engine().choose(ExpertId("writing"), false);
+    CHECK(eventually([&here] { return !here(); }, 30.0));
+    CHECK(!rig.snapshot().resident);
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually(here, 60.0));
+    CHECK_EQ(starts(), 2);
+    CHECK_EQ(asked(), std::string("Three."));
+    CHECK(here());
+}
+#endif
+
+TEST(a_load_that_throws_is_a_load_that_failed_and_leaves_nothing_drawn_as_loading) {
+    // llama.cpp says some of what is wrong with a file by throwing. The seat
+    // was drawn as loading ever after, and the turn went down with it.
+    TempDir                     models;
+    const std::filesystem::path broken    = models.path() / "broken.gguf";
+    const std::filesystem::path delegator = models.path() / "delegator.gguf";
+    write_file(broken, "GGUF, or so it says");
+    write_file(delegator, "GGUF, or so it says");
+    Rig rig(script({reply("It says hello."), reply("A loop repeats a block.")}), [&](Config& config) {
+        config.router.model = delegator.string();
+        local_seat(config, "programming", broken);
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // The delegator's: its row says why, and the prompt goes on keywords.
+    rig.throw_when([](const Snapshot& now) { return now.delegator_progress >= 0.0F; });
+    CHECK_EQ(rig.ask("What does the readme say?").reply, std::string("It says hello."));
+    CHECK(rig.threw());
+    CHECK_EQ(rig.snapshot().delegator_problem, std::string("missing tensor"));
+    CHECK(rig.snapshot().delegator_progress < 0.0F);
+
+    // An expert's is a load that failed like any other: the reason is said,
+    // and the next expert takes the prompt.
+    const auto loading = [](const Snapshot& now) {
+        return seat_of(now, "programming").phase == SeatPhase::Loading;
+    };
+    rig.throw_when(loading);
+    const Turn turn = rig.ask("How do I write a python loop?");
+    CHECK(rig.threw());
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("A loop repeats a block."));
+    CHECK(std::any_of(turn.actions.begin(), turn.actions.end(), [](const TurnAction& action) {
+        return has(action.summary, "Programming could not load, so Writing takes this");
+    }));
+    CHECK(seat_of(rig.snapshot(), "programming").phase == SeatPhase::Dormant);
+
+    // Picked in the box, it is said on the status line.
+    rig.throw_when(loading);
+    rig.engine().choose(ExpertId("programming"), true);
+    CHECK(eventually([&rig] { return has(rig.snapshot().status, "did not load"); }, 30.0));
+    CHECK(rig.threw());
+    CHECK_EQ(rig.snapshot().status, std::string("Programming did not load: missing tensor"));
+    CHECK(seat_of(rig.snapshot(), "programming").phase == SeatPhase::Dormant);
+}
+
+TEST(a_turn_says_how_long_it_waited_for_a_model_that_did_not_load) {
+    // A slow load that ended in a failure showed no time, which is most of
+    // what there was to say about it.
+    TempDir                     models;
+    const std::filesystem::path broken = models.path() / "broken.gguf";
+    write_file(broken, "GGUF, or so it says");
+    Rig rig(script({reply("A loop repeats a block.")}),
+            [&](Config& config) { local_seat(config, "programming", broken); });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // Nothing here can load it, with no runtime, and a slow disk is a wake
+    // that dawdles.
+    const auto slowly = [](bool thrown) {
+        return [thrown](const Snapshot& now) {
+            if (seat_of(now, "programming").phase != SeatPhase::Loading) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            return thrown;
+        };
+    };
+    // Sent to one expert, the turn ends with its reason.
+    rig.throw_when(slowly(false));
+    const Turn refused = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(refused.failed);
+    CHECK(refused.load_ms >= 150);
+    CHECK(refused.load_ms < 30000);
+
+    rig.throw_when(slowly(true));
+    const Turn thrown = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(thrown.failed);
+    CHECK_EQ(thrown.reply, std::string("missing tensor"));
+    CHECK(thrown.load_ms >= 150);
+
+    // Taken by the next expert, it was waited for all the same.
+    rig.throw_when(slowly(false));
+    const Turn taken = rig.ask("How do I write a python loop?");
+    CHECK(!taken.failed);
+    CHECK_EQ(taken.reply, std::string("A loop repeats a block."));
+    CHECK(taken.load_ms >= 150);
+    rig.throw_when({});
+}
+
+TEST(a_model_whose_runtime_is_not_here_is_refused_before_anything_is_loaded) {
+    // Named, and with no wait and no row that says Loading for a thing that
+    // was never going to load. MLX for its own folders, whatever this is.
+    TempDir                     models;
+    const std::filesystem::path folder = models.path() / "Some-MLX";
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
+    write_file(folder / "model.safetensors", "weights");
+    Rig rig(script({reply("A loop repeats a block.")}),
+            [&](Config& config) { local_seat(config, "programming", folder); });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    bool loading = false;
+    const Turn turn = rig.ask("How do I write a python loop?", ExpertId("programming"), {}, [&](const Snapshot& now) {
+        loading = loading || seat_of(now, "programming").phase == SeatPhase::Loading;
+    });
+    CHECK(turn.failed);
+    CHECK(has(turn.reply, "MLX"));
+    CHECK(!loading);
+    CHECK_EQ(turn.load_ms, 0L);
+}
+
+TEST(an_expert_answers_on_the_runtime_chosen_for_it) {
+    // SmaLLM, played by the stand-in: chosen for the format, and for one
+    // expert against that.
+    TempDir                     models;
+    const std::filesystem::path tiny  = stand_in_model(models.path() / "a" / "tiny.gguf", {{"says", "From one."}});
+    const std::filesystem::path other = stand_in_model(models.path() / "b" / "other.gguf", {{"says", "From another."}});
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", tiny);
+        local_seat(config, "writing", other);
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn first = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(!first.failed);
+    CHECK_EQ(first.reply, std::string("From one."));
+    CHECK(held_for(rig.snapshot(), "programming"));
+    CHECK(rig.snapshot().resident == ExpertId("programming"));
+    const std::vector<std::string> said = rig.statuses();
+    CHECK(std::any_of(said.begin(), said.end(), [](const std::string& line) { return has(line, "on SmaLLM"); }));
+
+    // Asked again it is there already, and another model takes its place.
+    CHECK_EQ(rig.ask("And a python list?", ExpertId("programming")).reply, std::string("From one."));
+    CHECK_EQ(stand_in_starts(tiny), std::size_t{1});
+    CHECK_EQ(rig.ask("What does the readme say?", ExpertId("writing")).reply, std::string("From another."));
+    CHECK(held_for(rig.snapshot(), "writing"));
+    CHECK(!held_for(rig.snapshot(), "programming"));
+
+    // One of them on llama.cpp instead, which these are no models for. What
+    // is in memory on the other goes at once: nothing asks it any more.
+    Config edited = rig.engine().config();
+    edited.experts["writing"].runtime = "llama.cpp";
+    rig.engine().apply_config(edited);
+    CHECK(eventually([&rig] { return !held_for(rig.snapshot(), "writing"); }, 30.0));
+    const Turn own = rig.ask("What does the readme say?", ExpertId("writing"));
+    CHECK(own.failed);
+    CHECK_EQ(stand_in_starts(other), std::size_t{1});
+
+    // Deleted while its model is in memory, the model goes first.
+    CHECK_EQ(rig.ask("How do I write a python loop?", ExpertId("programming")).reply, std::string("From one."));
+    rig.engine().remove_runner("smallm");
+    CHECK(eventually([] { return !runner::installed("smallm"); }, 30.0));
+    CHECK(eventually([&rig] { return !held_for(rig.snapshot(), "programming"); }, 10.0));
+    CHECK(!runner::status(*runner::find("smallm")).removing);
+    runner::detail::settle();
+}
+
+/// What the stand-in was asked, without the word it is asked before it is
+/// called ready.
+std::vector<json> stand_in_asked(const std::filesystem::path& model) {
+    std::vector<json> out;
+    for (const json& one : stand_in_log(model)) {
+        if (one.contains("asked") && one["asked"].value("stream", false)) {
+            out.push_back(one["asked"]);
+        }
+    }
+    return out;
+}
+
+TEST(an_expert_on_another_runtime_calls_tools_in_its_own_format) {
+    TempDir                     models;
+    const json                  call{{"name", "write_file"}, {"arguments", {{"path", "hello.txt"}, {"content", "hi there\n"}}}};
+    // SmaLLM 0.8.3 leaves the end of gpt-oss's header on the name.
+    const json                  more{{"name", "write_filejson"}, {"arguments", {{"path", "bye.txt"}, {"content", "see you\n"}}}};
+    const std::filesystem::path tiny = stand_in_model(models.path() / "a" / "tiny.gguf",
+                                                      {{"calls", {call, more}}, {"says", "Made hello.txt."}}, kToolTemplate);
+    const std::filesystem::path none = stand_in_model(
+        models.path() / "b" / "none.gguf", {{"untooled", "this model does not support tools"}, {"says", "In words."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", tiny);
+        local_seat(config, "writing", none);
+        config.runtimes["gguf"]    = "smallm";
+        config.tools.auto_edits    = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("Make hello.txt, which says hi there", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK(has(turn.reply, "Made hello.txt."));
+    CHECK_EQ(read_file(rig.project() / "hello.txt"), std::string("hi there\n"));
+    CHECK_EQ(read_file(rig.project() / "bye.txt"), std::string("see you\n"));
+    std::vector<json> asked = stand_in_asked(tiny);
+    CHECK(asked.size() >= 3);
+    if (asked.size() >= 3) {
+        // Functions, and no lines to write in the instructions. The call and
+        // what came of it are in the conversation the way it made it.
+        CHECK(asked[0]["tools"].is_array());
+        CHECK(!has(text_of(asked[0]["messages"][0]), "WRITE:"));
+        const json& messages = asked[1]["messages"];
+        CHECK_EQ(messages.back().value("role", ""), std::string("tool"));
+        CHECK_EQ(messages[messages.size() - 2]["tool_calls"][0]["function"]["name"], json("write_file"));
+        const json& after = asked[2]["messages"];
+        CHECK_EQ(after[after.size() - 2]["tool_calls"][0]["function"]["name"], json("write_file"));
+    }
+
+    // One that takes none is told the lines, from its first answer on.
+    CHECK_EQ(rig.ask("What does the readme say?", ExpertId("writing")).reply, std::string("In words."));
+    CHECK_EQ(rig.ask("And the rest of it?", ExpertId("writing")).reply, std::string("In words."));
+    asked = stand_in_asked(none);
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK(asked[0].contains("tools"));
+        CHECK(!asked[1].contains("tools") && !asked[2].contains("tools"));
+        CHECK(has(text_of(asked[1]["messages"][0]), "WRITE:"));
+        CHECK(has(text_of(asked[2]["messages"][0]), "WRITE:"));
+    }
+}
+
+TEST(a_template_that_puts_the_tools_in_the_question_is_told_to_keep_them_out) {
+    TempDir                     models;
+    const std::filesystem::path llama = stand_in_model(
+        models.path() / "a" / "llama.gguf", {{"says", "Hello."}},
+        std::string("{%- if not tools_in_user_message is defined %}{%- set tools_in_user_message = true %}{%- endif %}") + kToolTemplate);
+    const std::filesystem::path other = stand_in_model(models.path() / "b" / "other.gguf", {{"says", "Hello."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", llama);
+        local_seat(config, "writing", other);
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    CHECK_EQ(rig.ask("Say hello.", ExpertId("programming")).reply, std::string("Hello."));
+    CHECK_EQ(rig.ask("Say hello.", ExpertId("writing")).reply, std::string("Hello."));
+    std::vector<json> asked = stand_in_asked(llama);
+    CHECK_EQ(asked.size(), std::size_t{1});
+    CHECK(!asked.empty() && asked[0].contains("tools") && asked[0]["chat_template_kwargs"] == json({{"tools_in_user_message", false}}));
+    asked = stand_in_asked(other);
+    CHECK_EQ(asked.size(), std::size_t{1});
+    CHECK(!asked.empty() && asked[0].contains("tools") && !asked[0].contains("chat_template_kwargs"));
+}
+
+TEST(a_reply_that_its_server_cannot_read_is_asked_for_again) {
+    // llama.cpp's server takes "$$\\text{" for the start of a call, and gives
+    // up on the whole answer when it was none. The next one is another, and
+    // one told the lines cannot be misread.
+    TempDir                     models;
+    const std::filesystem::path once  = stand_in_model(models.path() / "a" / "once.gguf",
+                                                       {{"garbled", 1}, {"says", "It is Tokyo."}}, kToolTemplate);
+    const std::filesystem::path twice = stand_in_model(models.path() / "b" / "twice.gguf",
+                                                       {{"garbled", 3}, {"says", "It is Tokyo."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", once);
+        local_seat(config, "writing", twice);
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    for (const char* expert : {"programming", "writing"}) {
+        const Turn turn = rig.ask("What is the capital of Japan?", ExpertId(expert));
+        CHECK(!turn.failed);
+        CHECK_EQ(turn.reply, std::string("It is Tokyo."));
+        CHECK(turn.actions.empty());
+    }
+    std::vector<json> asked = stand_in_asked(once);
+    CHECK_EQ(asked.size(), std::size_t{2});
+    if (asked.size() == 2) {
+        CHECK(asked[0].contains("tools") && asked[1].contains("tools"));
+    }
+    asked = stand_in_asked(twice);
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK(asked[0].contains("tools") && asked[1].contains("tools") && !asked[2].contains("tools"));
+        CHECK(has(text_of(asked[2]["messages"][0]), "WRITE:"));
+    }
+}
+
+TEST(a_model_whose_calls_have_no_mark_is_told_of_the_tools_and_its_server_is_not) {
+    // Llama 3's. A server gives up on its replies at the first brace, or
+    // leaves the call in the answer, so its calls are read here.
+    TempDir                     models;
+    const std::filesystem::path llama = stand_in_model(
+        models.path() / "a" / "llama.gguf",
+        {{"garbled", 9}, {"untooled", "It takes no tools."},
+         {"says", "Writing it.\n\n{\"name\": \"write_file\", \"parameters\": {\"path\": \"a.css\", \"content\": \"p {}\"}}"}}, kBareToolTemplate);
+    const std::filesystem::path plain = stand_in_model(
+        models.path() / "b" / "plain.gguf",
+        {{"garbled", 9}, {"says", "It is `{\"name\": \"John\"}` in JSON."}}, kBareToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", llama);
+        local_seat(config, "writing", plain);
+        config.runtimes["gguf"] = "smallm";
+        config.tools.auto_edits = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    Turn turn = rig.ask("Make me a style sheet.", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK(!turn.actions.empty());
+    CHECK_EQ(read_file(rig.project() / "a.css"), std::string("p {}\n"));
+    CHECK(!has(turn.reply, "write_file"));
+    const std::vector<json> asked = stand_in_asked(llama);
+    CHECK(asked.size() >= 2);
+    for (const json& one : asked) {
+        CHECK(!one.contains("tools") && !one.contains("tool_choice"));
+    }
+    if (asked.size() >= 2) {
+        for (const json& one : {asked[0], asked[1]}) {
+            const std::string told = text_of(one["messages"][0]);
+            CHECK(told.starts_with("You have access to the following functions."));
+            CHECK(has(told, "\"name\": \"write_file\""));
+            CHECK(!has(told, "WRITE:"));
+        }
+        // The call goes back as one, for the template to write.
+        const json& back = asked[1]["messages"][asked[1]["messages"].size() - 2];
+        CHECK_EQ(back["tool_calls"][0]["function"]["name"], json("write_file"));
+    }
+
+    turn = rig.ask("What is a name in JSON?", ExpertId("writing"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("It is `{\"name\": \"John\"}` in JSON."));
+    CHECK_EQ(stand_in_asked(plain).size(), std::size_t{1});
+}
+
+TEST(a_model_whose_template_leaves_its_calls_out_finds_them_in_its_own_words) {
+    // LiquidAI's own files of LFM2.5 1.2B and 350M: the template tells the
+    // model of the tools and never of a call it made. They were told the lines
+    // for that, and got 64 and 3 of 120 small jobs with files right, against
+    // 114 and 77 this way.
+    CHECK(detail::leaves_calls_out(kCallsLeftOutTemplate));
+    CHECK(detail::speaks_tools(kCallsLeftOutTemplate));
+    // Not LFM2's, with a mark at either end of the list, nor one that writes
+    // the calls itself.
+    std::string       marked = kCallsLeftOutTemplate;
+    const std::string list   = "List of tools: [";
+    marked.replace(marked.find(list), list.size(), "List of tools: <|tool_list_start|>[");
+    for (const std::string& other : {marked, std::string(kToolTemplate), kCallsLeftOutTemplate + std::string("{# tool_calls #}"), std::string()}) {
+        CHECK(!detail::leaves_calls_out(other));
+    }
+    CHECK(!detail::speaks_tools(marked));
+
+    const auto call = [](const char* name, const char* arguments) {
+        return json{{"type", "function"}, {"function", {{"name", name}, {"arguments", arguments}}}};
+    };
+    const json written = detail::with_calls_in_words(json::array(
+        {json{{"role", "user"}, {"content", "Do it."}},
+         json{{"role", "assistant"}, {"content", nullptr},
+              {"tool_calls", {call("write_file", R"({"path":"it's.txt","content":"one\n\"two\" \\ é","at":3})")}}},
+         json{{"role", "assistant"}, {"content", "And "},
+              {"tool_calls", {call("a", R"({"on":true,"off":false,"none":null,"list":["x",1]})"), call("b", ""), call("c", "{")}}},
+         json{{"role", "assistant"}, {"content", {{{"type", "text"}, {"text", "Parts."}}}}, {"tool_calls", {call("d", "{}")}}},
+         json{{"role", "assistant"}, {"content", "Done."}, {"tool_calls", json::array()}}}));
+    CHECK_EQ(written.size(), std::size_t{5});
+    CHECK_EQ(written[1], json({{"role", "assistant"},
+                               {"content", R"(<|tool_call_start|>[write_file(path='it\'s.txt', content='one\n"two" \\ é', at=3)]<|tool_call_end|>)"}}));
+    CHECK_EQ(written[2], json({{"role", "assistant"},
+                               {"content", R"(And <|tool_call_start|>[a(on=True, off=False, none=None, list=["x",1]), b(), c()]<|tool_call_end|>)"}}));
+    CHECK_EQ(written[3]["content"][1], json({{"type", "text"}, {"text", "<|tool_call_start|>[d()]<|tool_call_end|>"}}));
+    CHECK_EQ(written[4]["content"], json("Done."));
+
+    // And so on another runtime, which reads the calls as it reads any.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(
+        models.path() / "lfm.gguf",
+        {{"calls", {json{{"name", "write_file"}, {"arguments", {{"content", "hello"}, {"path", "a.txt"}}}}}}, {"says", "Made it."}},
+        kCallsLeftOutTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", model);
+        config.runtimes["gguf"] = "smallm";
+        config.tools.auto_edits = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("Make a file.", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("Made it."));
+    CHECK_EQ(read_file(rig.project() / "a.txt"), std::string("hello\n"));
+    const std::vector<json> asked = stand_in_asked(model);
+    CHECK(asked.size() >= 2);
+    if (asked.size() >= 2) {
+        CHECK(asked[0].contains("tools") && asked[1].contains("tools"));
+        const json& messages = asked[1]["messages"];
+        const json& back     = messages[messages.size() - 2];
+        CHECK_EQ(back["role"], json("assistant"));
+        CHECK_EQ(text_of(back), std::string("<|tool_call_start|>[write_file(content='hello', path='a.txt')]<|tool_call_end|>"));
+        CHECK(!back.contains("tool_calls"));
+        CHECK_EQ(messages.back()["role"], json("tool"));
+    }
+}
+
+TEST(a_model_that_turns_questions_down_when_it_has_tools_gets_them_for_work_alone) {
+    // LFM2.5, with either of its templates. "I can't tell jokes, the available
+    // functions are about files" was its answer to most of what it was asked.
+    CHECK(detail::turns_questions_down(kCallsLeftOutTemplate));
+    CHECK(detail::turns_questions_down(kCallsLeftOutTemplate + std::string("{# tool_calls #}")));
+    CHECK(!detail::turns_questions_down(kToolTemplate));
+    CHECK(!detail::turns_questions_down("List of tools: <|tool_list_start|>["));
+
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(
+        models.path() / "lfm.gguf",
+        {{"calls", {json{{"name", "write_file"}, {"arguments", {{"content", "hello"}, {"path", "a.txt"}}}}}}, {"says", "Here."}},
+        kCallsLeftOutTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", model);
+        config.runtimes["gguf"] = "smallm";
+        config.tools.auto_edits = true;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    // A question, then work, then what goes on from work.
+    std::size_t before = 0;
+    const auto  first  = [&](const char* prompt) {
+        CHECK(!rig.ask(prompt, ExpertId("programming")).failed);
+        const std::vector<json> asked = stand_in_asked(model);
+        CHECK(asked.size() > before);
+        const json one = asked.size() > before ? asked[before] : json{{"messages", {json::object()}}};
+        before         = asked.size();
+        return one;
+    };
+    const json joke = first("Tell me a joke.");
+    CHECK(!joke.contains("tools"));
+    CHECK(has(text_of(joke["messages"][0]), "WRITE:"));
+    CHECK(first("Make a file.").contains("tools"));
+    CHECK(std::filesystem::exists(rig.project() / "a.txt"));
+    CHECK(first("Once more, in blue.").contains("tools"));
+}
+
+MODEL_TEST(a_model_here_whose_template_leaves_its_calls_out_reads_them_too) {
+    ScriptedModel script;
+    script.says          = {"Done", "."};
+    script.chat_template = kCallsLeftOutTemplate;
+    const Scripted scripted(script, /*sequences=*/4);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    CHECK(scripted.model->speaks_tools());
+    CHECK(scripted.model->tools_for_work_only());
+    // How long the prompt is, a token for each letter, with a call in it that
+    // says `written` and with those words in its place.
+    const auto read = [&](const json& message) {
+        OpenChat asked;
+        asked.messages = json::array({json{{"role", "user"}, {"content", "Hi"}}, message,
+                                      json{{"role", "tool"}, {"tool_call_id", "call1"}, {"content", "It is there."}}});
+        asked.tools    = json::parse(R"([{"type": "function", "function": {"name": "read_file", "description": "Read a file",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}])");
+        asked.params   = scripted.params;
+        const OpenChatResult result = scripted.model->open_chat(asked, {});
+        CHECK_EQ(result.error, std::string());
+        return result.stats.prompt_tokens;
+    };
+    const int called = read(json{{"role", "assistant"}, {"content", nullptr},
+                                 {"tool_calls", {json{{"id", "call1"}, {"type", "function"},
+                                                      {"function", {{"name", "read_file"}, {"arguments", R"({"path":"a.py"})"}}}}}}});
+    const int spelled = read(json{{"role", "assistant"}, {"content", "<|tool_call_start|>[read_file(path='a.py')]<|tool_call_end|>"}});
+    CHECK_EQ(called, spelled);
+    CHECK(spelled > read(json{{"role", "assistant"}, {"content", ""}}));
+}
+
+TEST(a_chat_that_outgrew_the_context_lets_go_of_what_was_said_first) {
+    // The tools a model is given in its own format are in none of the
+    // messages, and are counted with them all the same. What is said of them is
+    // an estimate on another runtime, which its server may put right.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(models.path() / "tiny.gguf",
+                                                       {{"holds", 12000}, {"says", "It fits now."}}, kToolTemplate);
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", model);
+        config.runtimes["gguf"]                  = "smallm";
+        config.experts["programming"].n_ctx      = 8192;
+        config.experts["programming"].max_tokens = -1;
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    CHECK_EQ(rig.ask("What is here?", ExpertId("programming")).reply, std::string("It fits now."));
+    std::vector<json> asked = stand_in_asked(model);
+    CHECK_EQ(asked.size(), std::size_t{1});
+    if (asked.empty()) {
+        return;
+    }
+    const std::size_t tools = asked[0]["tools"].dump().size();
+    CHECK(static_cast<std::size_t>(rig.snapshot().context_used) > tools / 3);
+
+    std::vector<ChatMessage> before;
+    for (int i = 0; i < 4; ++i) {
+        before.push_back({"user", "question " + std::to_string(i) + " " + std::string(2400, 'x')});
+        before.push_back({"assistant", "answer " + std::to_string(i)});
+    }
+    rig.engine().restore_history(before);
+    const Turn turn = rig.ask("And now?", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("It fits now."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    if (!turn.actions.empty()) {
+        CHECK(has(turn.actions[0].summary, " to stay inside the context"));
+    }
+    asked = stand_in_asked(model);
+    CHECK_EQ(asked.size(), std::size_t{3});
+    if (asked.size() == 3) {
+        CHECK_EQ(asked[1]["messages"].size(), std::size_t{10});
+        CHECK(asked[2]["messages"].size() < std::size_t{10});
+        CHECK(has(text_of(asked[2]["messages"].back()), "And now?"));
+    }
+}
+
+TEST(a_chat_with_no_folder_open_lets_go_of_what_was_said_first_as_well) {
+    // SmaLLM says that a prompt does not fit, and not how long it is. The turn
+    // ended there, with every exchange still in it, and so did each after.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(
+        models.path() / "tiny.gguf",
+        {{"holds", 3500}, {"full", "the prompt does not fit in the context window"}, {"says", "It fits now."}});
+    Rig rig(script({reply("Never asked.")}),
+            [&](Config& config) {
+                local_seat(config, "programming", model);
+                config.runtimes["gguf"]                  = "smallm";
+                config.experts["programming"].n_ctx      = 2048;
+                config.experts["programming"].max_tokens = -1;
+                bring_stand_in("0.8.3");
+            },
+            /*with_project=*/false);
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    std::vector<ChatMessage> before;
+    for (int i = 0; i < 4; ++i) {
+        before.push_back({"user", "question " + std::to_string(i) + " " + std::string(900, 'x')});
+        before.push_back({"assistant", "answer " + std::to_string(i)});
+    }
+    rig.engine().restore_history(before);
+    const Turn turn = rig.ask("And now?", ExpertId("programming"));
+    CHECK(!turn.failed);
+    CHECK_EQ(turn.reply, std::string("It fits now."));
+    CHECK_EQ(turn.actions.size(), std::size_t{1});
+    CHECK(!turn.actions.empty() && has(turn.actions[0].summary, " to stay inside the context"));
+    const std::vector<json> asked = stand_in_asked(model);
+    CHECK_EQ(asked.size(), std::size_t{2});
+    CHECK(!asked.empty() && has(text_of(asked.back()["messages"].back()), "And now?"));
+
+    // One question that is too long by itself is said to be, and which
+    // setting would make room for it.
+    rig.engine().restore_history({});
+    const Turn alone = rig.ask(std::string(4000, 'y'), ExpertId("programming"));
+    CHECK(alone.failed);
+    CHECK(has(alone.reply, "this request does not fit: "));
+    CHECK(has(alone.reply, " of 2048 tokens. Raise \"Context\" in Settings, Generation."));
+}
+
+TEST(the_api_server_offers_tools_to_a_model_on_another_runtime) {
+    TempDir                     models;
+    const json                  call{{"name", "get_weather"}, {"arguments", {{"city", "Paris"}}}};
+    const std::filesystem::path model = stand_in_model(models.path() / "tiny.gguf", {{"calls", {call}}}, kToolTemplate);
+    Rig rig(script({}), [&](Config& config) {
+        config.server.enabled   = true;
+        config.server.port      = 0;
+        config.server.model     = model.string();
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    CHECK(eventually([&rig] { return rig.engine().server_status().port != 0; }, 10.0));
+    util::http::Request request;
+    request.method          = "POST";
+    request.url             = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port) + "/v1/chat/completions";
+    request.timeout_seconds = 60;
+    request.headers.push_back({"Content-Type", "application/json"});
+    json body{{"model", "tiny.gguf"},
+              {"messages", {{{"role", "user"}, {"content", "How is the weather in Paris?"}}}},
+              {"tools", {{{"type", "function"}, {"function", {{"name", "get_weather"}, {"parameters", {{"type", "object"}}}}}}}}};
+    request.body = body.dump();
+    const util::http::Response called = util::http::send(request);
+    CHECK_EQ(called.status, 200);
+    const json message = json::parse(called.body, nullptr, false)["choices"][0]["message"];
+    CHECK_EQ(message["tool_calls"][0]["function"]["name"], json("get_weather"));
+    CHECK_EQ(message["tool_calls"][0]["function"]["arguments"], json(R"({"city":"Paris"})"));
+
+    // And with what came of it, the answer.
+    body["messages"].push_back(message);
+    body["messages"].push_back({{"role", "tool"}, {"tool_call_id", message["tool_calls"][0]["id"]}, {"content", "Sunny"}});
+    request.body = body.dump();
+    CHECK(has(util::http::send(request).body, "Hello from the stand-in."));
+}
+
+/// Asks the API server of `rig` for a chat completion, once it listens.
+util::http::Response completion_from(Rig& rig, const json& body) {
+    CHECK(eventually([&rig] { return rig.engine().server_status().port != 0; }, 10.0));
+    util::http::Request request;
+    request.method          = "POST";
+    request.url             = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port) + "/v1/chat/completions";
+    request.timeout_seconds = 120;
+    request.headers.push_back({"Content-Type", "application/json"});
+    request.body = body.dump();
+    return util::http::send(request);
+}
+
+const json kWave = json::array({json{{"type", "function"}, {"function", {{"name", "wave"}}}}});
+
+TEST(the_api_server_leaves_a_runtime_to_say_whether_a_prompt_fits) {
+    // Our own count of a prompt for another runtime is an estimate, and a high
+    // one: a request that would have fitted was refused by it.
+    TempDir                     models;
+    const std::filesystem::path model = stand_in_model(models.path() / "tiny.gguf",
+                                                       {{"holds", 3000}, {"untooled", "tools are not supported here"}}, kToolTemplate);
+    Rig rig(script({}), [&](Config& config) {
+        config.server.enabled   = true;
+        config.server.port      = 0;
+        config.server.model     = model.string();
+        config.defaults.n_ctx   = 512;
+        config.runtimes["gguf"] = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto asking = [](std::size_t length) {
+        return json{{"model", "tiny.gguf"}, {"messages", {{{"role", "user"}, {"content", std::string(length, 'x')}}}}};
+    };
+    util::http::Response answered = completion_from(rig, asking(2400));
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "Hello from the stand-in."));
+    answered = completion_from(rig, asking(6000));
+    CHECK_EQ(answered.status, 400);
+    CHECK(has(answered.body, "context_length_exceeded"));
+
+    // Tools it turns down are llama.cpp's to try, which cannot read this file.
+    // What was wrong with them is what is said then, and once it has said that
+    // it takes none, it is not asked again.
+    json tooled     = asking(20);
+    tooled["tools"] = kWave;
+    for (const char* why : {"tools are not supported here", "This model takes no tools on SmaLLM"}) {
+        answered = completion_from(rig, tooled);
+        CHECK_EQ(answered.status, 400);
+        CHECK(has(answered.body, why));
+    }
+}
+
+MODEL_TEST(the_api_server_asks_llama_cpp_when_a_runtime_turns_the_tools_down) {
+    TempDir                     models;
+    const std::filesystem::path model = models.path() / "paris.gguf";
+    ScriptedModel               script_of;
+    script_of.says          = {"Paris", "."};
+    script_of.chat_template = kToolTemplate;
+    CHECK(script_of.write(model));
+    // What the stand-in does with it, after everything llama.cpp reads.
+    std::ofstream(model, std::ios::binary | std::ios::app) << '\n' << json{{"untooled", "tools do not work here"}}.dump();
+    Rig rig(script({}),
+            [&](Config& config) {
+                config.server.enabled   = true;
+                config.server.port      = 0;
+                config.server.model     = model.string();
+                config.defaults.n_ctx   = 2048;
+                config.runtimes["gguf"] = "smallm";
+                bring_stand_in("0.8.3");
+            },
+            true, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const util::http::Response answered = completion_from(
+        rig, json{{"model", "paris.gguf"}, {"messages", {{{"role", "user"}, {"content", "The capital of France?"}}}}, {"tools", kWave}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "Paris."));
+    const std::vector<json> log = stand_in_log(model);
+    CHECK(std::any_of(log.begin(), log.end(), [](const json& one) { return one.contains("asked") && one["asked"].contains("tools"); }));
+}
+
+MODEL_TEST(the_api_server_asks_llama_cpp_for_what_only_it_can_do) {
+    // A GGUF on another runtime is asked there, as the chat asks it. Text
+    // completions, schemas and embeddings are not to be had that way, nor are
+    // tools where that runtime or the model's template takes none, and they
+    // were refused for a file llama.cpp reads as well.
+    TempDir                     models;
+    const std::filesystem::path model = another_name_for(harness::test_model(), models.path());
+    Rig rig(script({}),
+            [&](Config& config) {
+                config.server.enabled   = true;
+                config.server.port      = 0;
+                config.server.model     = model.string();
+                config.defaults.n_ctx   = 512;
+                config.runtimes["gguf"] = "smallm";
+                bring_stand_in("0.8.3");
+            },
+            true, paths::runtimes_dir());
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const auto post = [&](const std::string& path, json body) {
+        body["model"] = model.filename().string();
+        util::http::Request request;
+        request.method          = "POST";
+        request.url             = "http://127.0.0.1:" + std::to_string(rig.engine().server_status().port) + path;
+        request.body            = body.dump();
+        request.timeout_seconds = 120;
+        request.headers.push_back({"Content-Type", "application/json"});
+        return util::http::send(request);
+    };
+    const json hello = json::array({json{{"role", "user"}, {"content", "Hello"}}});
+    CHECK(eventually([&rig] { return rig.engine().server_status().port != 0; }, 10.0));
+
+    util::http::Response answered = post("/v1/chat/completions", json{{"messages", hello}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "Hello from the stand-in."));
+    CHECK_EQ(stand_in_starts(model), std::size_t{1});
+
+    answered = post("/v1/completions", json{{"prompt", "Once upon a time"}, {"max_tokens", 4}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(!has(answered.body, "stand-in"));
+    answered = post("/v1/embeddings", json{{"input", "Once upon a time"}});
+    CHECK_EQ(answered.status, 200);
+    CHECK(has(answered.body, "embedding"));
+    answered = post("/v1/chat/completions",
+                    json{{"messages", hello}, {"max_tokens", 4}, {"tools", {{{"type", "function"}, {"function", {{"name", "wave"}}}}}}});
+    CHECK(!has(answered.body, "stand-in"));
+    CHECK(!has(answered.body, "takes no tools on"));
+
+    // And the chat is still where it was.
+    answered = post("/v1/chat/completions", json{{"messages", hello}});
+    CHECK(has(answered.body, "Hello from the stand-in."));
+    CHECK_EQ(stand_in_starts(model), std::size_t{1});
+}
+
+TEST(a_runtime_that_ends_in_the_middle_says_why_in_the_turn) {
+    TempDir                     models;
+    const std::filesystem::path heavy =
+        stand_in_model(models.path() / "heavy.gguf", {{"says", "Half of this."}, {"breaks", "error: out of memory"}});
+    Rig rig(script({reply("Never asked.")}), [&](Config& config) {
+        local_seat(config, "programming", heavy);
+        config.experts["programming"].runtime = "smallm";
+        bring_stand_in("0.8.3");
+    });
+    if (!rig.ready()) {
+        skipped();
+        return;
+    }
+    const Turn turn = rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(turn.failed);
+    // What came of it stays, and beside it why there is no more.
+    CHECK_EQ(turn.reply, std::string("Half o"));
+    CHECK(std::any_of(turn.actions.begin(), turn.actions.end(), [](const TurnAction& action) {
+        return has(action.summary, "SmaLLM stopped by itself: error: out of memory");
+    }));
+    // The row is let go of with it, and the next prompt brings it up again.
+    rig.ask("How do I write a python loop?", ExpertId("programming"));
+    CHECK(stand_in_starts(heavy) >= 2);
+}
+
 TEST(an_expert_whose_file_is_gone_picked_in_the_box_lets_go_of_nothing_and_reads_as_missing) {
     // Writing's file is not there. Picked in the box, it has nothing to load,
     // so nothing goes for it and the delegator stays. Everything went first
@@ -1802,7 +3624,7 @@ TEST(an_expert_whose_file_is_gone_picked_in_the_box_lets_go_of_nothing_and_reads
     // drawn as missing.
     TempDir                     models;
     const std::filesystem::path folder = models.path() / "Tiny-MLX";
-    write_file(folder / "config.json", "{}");
+    write_file(folder / "config.json", "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}");
     write_file(folder / "model.safetensors", "weights");
     write_file(folder / "scripted.json",
                json{{"scores", {{"Programming", -0.1}, {"Answer", -0.1}}}, {"otherwise", -6.0}}.dump());

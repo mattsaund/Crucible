@@ -61,7 +61,7 @@ void seat(Config& config, const std::string& file) {
         config.roster.add(programming, error);
     }
     for (const Expert& expert : config.roster.experts()) {
-        ModelParams& params = config.experts[expert.id];
+        ModelParams& params = config.experts.try_emplace(expert.id, config.defaults).first->second;
         if (params.model.empty()) {
             params.model    = file;
             params.provider.clear();

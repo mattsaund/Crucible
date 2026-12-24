@@ -177,6 +177,11 @@ std::optional<File> File::read(const std::filesystem::path& path, std::string* e
         for (std::uint32_t d = 0; d < dims; ++d) {
             tensor.ne.push_back(in.number<std::int64_t>());
         }
+        // A newer ggml writes all four, 64 x 16 as 64 x 16 x 1 x 1, where an
+        // older one stops at the last that counts: the same tensor either way.
+        while (tensor.ne.size() > 1 && tensor.ne.back() == 1) {
+            tensor.ne.pop_back();
+        }
         tensor.type   = in.number<std::uint32_t>();
         tensor.offset = in.number<std::uint64_t>();
         file.tensors_.push_back(std::move(tensor));

@@ -12,6 +12,7 @@
 // on this platform, so this is the interpreter that will actually run them.
 // The bytes are the embedded ones, not a copy: if the embed is stale, these
 // fail.
+#include <cctype>
 #include <JavaScriptCore/JavaScript.h>
 
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "crucible/tools/page_calls.hpp"
 #include "crucible/tools/page_storage.hpp"
 #include "test_helpers.hpp"
 
@@ -526,7 +528,40 @@ TEST(the_models_tab_draws_a_search_a_choice_and_downloads) {
     CHECK(html.find("<script>-GGUF") == std::string::npos);
     CHECK(html.find("&lt;script&gt;-GGUF") != std::string::npos);
     CHECK(html.find("<b>model</b>") == std::string::npos);
-    page().eval("state.market = null; state.menu = null; state.snapshot.downloads = []; state.logos = null; 'reset'");
+    // Nothing is lacking for one llama.cpp runs.
+    CHECK(html.find("data-page=\"runtimes\"") == std::string::npos);
+    // The formats are a menu, each with what it takes that nothing runs yet.
+    page().eval(R"(state.marketFormats = { formats: [
+        { id: 'gguf', name: 'GGUF', lacks: '', installable: false },
+        { id: 'mlx', name: 'MLX', lacks: 'MLX needs a Mac', installable: false },
+        { id: 'safetensors', name: 'Safetensors', lacks: 'Needs a runtime', installable: true } ] };
+      state.menu = 'market-format'; 'set')");
+    const std::string formats = page().eval("views.models()");
+    CHECK(formats.find("data-act=\"market-format-menu\"") != std::string::npos);
+    CHECK(formats.find("data-value=\"safetensors\"") != std::string::npos);
+    CHECK(formats.find("Needs a runtime") != std::string::npos);
+    CHECK(formats.find("MLX needs a Mac") != std::string::npos);
+    // One that nothing here runs can be downloaded all the same, and says
+    // what it takes, with the way there where installing it is all it takes.
+    page().eval(R"(state.menu = null; market().detail.format = 'safetensors'; market().option = 'AWQ';
+      market().detail.options = [
+        { name: 'BF16', repo: 'a/b', bytes: 6e9, files: 3, fit: 'gpu', here: false, lacks: '', installable: false },
+        { name: 'AWQ', repo: 'a/b-AWQ', bytes: 2e9, files: 3, fit: 'gpu', here: false, lacks: 'Needs vLLM or SGLang',
+          installable: true },
+        { name: 'NVFP4', repo: 'a/b-NVFP4', bytes: 2e9, files: 3, fit: 'none', here: false, lacks: 'Linux only',
+          installable: false } ]; 'set')");
+    const std::string needs = page().eval("views.models()");
+    CHECK(needs.find("Needs vLLM or SGLang") != std::string::npos);
+    CHECK(needs.find("data-act=\"settings-page\" data-page=\"runtimes\"") != std::string::npos);
+    CHECK(needs.find("data-act=\"market-download\"") != std::string::npos);
+    CHECK(needs.find("<span class=\"tag\">Safetensors</span>") != std::string::npos);
+    page().eval("market().option = 'NVFP4'; 'set'");
+    const std::string never = page().eval("views.models()");
+    CHECK(never.find("Linux only") != std::string::npos);
+    CHECK(never.find("Not here") != std::string::npos);
+    CHECK(never.find("data-page=\"runtimes\"") == std::string::npos);
+    page().eval("state.market = null; state.menu = null; state.snapshot.downloads = []; state.logos = null;"
+                " state.marketFormats = null; 'reset'");
 }
 
 TEST(logos_are_asked_for_after_the_list_two_at_a_time_and_drawn_when_they_come) {
@@ -935,7 +970,7 @@ TEST(a_load_is_a_ring_with_the_figure_in_it_beside_the_name) {
     // And choosing with nothing to load, a ring turning beside it.
     const std::string deciding = live_header(page().eval(
         "(() => { const was = [state.snapshot.mood, state.snapshot.delegator_progress];"
-        " state.snapshot.mood = 'routing'; delete state.snapshot.delegator_progress;"
+        " state.snapshot.mood = 'routing'; delete state.snapshot.delegator_progress; sayAfresh('step');"
         " const out = views.chat(); state.snapshot.mood = was[0]; state.snapshot.delegator_progress = was[1];"
         " return out; })()"));
     CHECK(deciding.find("◆ Delegator") != std::string::npos);
@@ -948,7 +983,54 @@ TEST(a_load_is_a_ring_with_the_figure_in_it_beside_the_name) {
         " const out = views.chat(); state.snapshot.linked = was; return out; })()"));
     CHECK(away.find("◆ Claude") != std::string::npos);
     CHECK(away.find("answered by Anthropic") != std::string::npos);
-    CHECK(away.find("class=\"ring\"") == std::string::npos);
+    // Its ring turns for as long as the turn is going, with nothing to say.
+    CHECK(away.find("animateTransform") != std::string::npos);
+}
+
+TEST(what_a_turn_is_doing_holds_still_long_enough_to_be_read) {
+    // Each call is one draw: what was going on, and when in milliseconds.
+    const auto said = [](const char* key, int now) {
+        return page().eval("String(steadily('test', '" + std::string(key) + "', '" + std::string(key) + "' || null, "
+                           + std::to_string(now) + "))");
+    };
+    page().eval("sayAfresh('test')");
+    CHECK_EQ(said("reading", 1000), "reading");   // the first at once
+    // Steps that are over before they could be read are never said.
+    CHECK_EQ(said("calling", 1050), "reading");
+    CHECK_EQ(said("reading", 1100), "reading");
+    CHECK_EQ(said("thinking", 1150), "reading");
+    CHECK_EQ(said("thinking", 1400), "reading");
+    CHECK_EQ(said("thinking", 1460), "thinking");
+    // Nothing going on, between one step and the next: the last one stays.
+    CHECK_EQ(said("", 2000), "thinking");
+    CHECK_EQ(said("", 2500), "thinking");
+    CHECK_EQ(said("writing", 2600), "thinking");
+    CHECK_EQ(said("writing", 2730), "writing");
+    // And goes when nothing follows it.
+    CHECK_EQ(said("", 4000), "writing");
+    CHECK_EQ(said("", 4901), "null");
+    // What is being said is the newest of it, so a count goes on counting.
+    CHECK_EQ(page().eval("sayAfresh('test'), steadily('test', 'k', 1, 0), String(steadily('test', 'k', 2, 5))"), "2");
+    page().eval("sayAfresh('test')");
+}
+
+TEST(the_ring_and_the_words_stay_between_the_steps_of_a_turn) {
+    // A round is over and the next has not begun: the snapshot names nothing
+    // going on, and the line above the reply is as it was.
+    const std::string between = page().eval(
+        "(() => { const s = state.snapshot, a = s.activity, seat = s.experts.find((e) => e.id === 'physics'), p = seat.phase;"
+        " seat.phase = 'active'; sayAfresh('step'); s.activity = {kind: 'think', label: 'Thinking', since: Date.now()};"
+        " views.chat(); s.activity = null; const out = views.chat(); s.activity = a; seat.phase = p; return out; })()");
+    CHECK(live_header(between).find(">Thinking<") != std::string::npos);
+    CHECK(live_header(between).find("class=\"ring\"") != std::string::npos);
+    page().eval("sayAfresh('step')");
+    // The reply arriving is a step too, though the program names none for it:
+    // the line had nothing beside the name until the next one began.
+    const std::string answering = page().eval(
+        "(() => { const s = state.snapshot, was = [s.activity, s.mood], seat = s.experts.find((e) => e.id === 'physics'), p = seat.phase;"
+        " seat.phase = 'active'; sayAfresh('step'); s.activity = null; s.mood = 'talking'; const out = views.chat();"
+        " [s.activity, s.mood] = was; seat.phase = p; sayAfresh('step'); return out; })()");
+    CHECK(live_header(answering).find(">Answering<") != std::string::npos);
 }
 
 TEST(a_live_turn_says_loading_beside_the_name_while_its_seat_loads) {
@@ -973,7 +1055,7 @@ TEST(a_live_turn_says_loading_beside_the_name_while_its_seat_loads) {
     CHECK(choosing.find("animateTransform") != std::string::npos);
     // And the delegator loading, 42%: that, before it chooses.
     const std::string delegator = live_header(page().eval(
-        "(() => { const s = state.snapshot, was = [s.mood, s.activity]; s.mood = 'routing';"
+        "(() => { const s = state.snapshot, was = [s.mood, s.activity]; s.mood = 'routing'; sayAfresh('step');"
         " s.activity = {kind: 'route', label: 'Choosing an expert', since: Date.now()};"
         " const out = views.chat(); [s.mood, s.activity] = was; return out; })()"));
     CHECK(delegator.find(">Loading<") != std::string::npos);
@@ -1467,6 +1549,10 @@ TEST(the_line_beside_an_expert_says_how_it_was_routed_only_when_unusual) {
     CHECK(chosen.find(">93%<") == std::string::npos);
     CHECK(chosen.find("title=\"Chosen by the delegator, 93% sure\"") != std::string::npos);
     CHECK(chosen.find(">swapped in 2.3s<") != std::string::npos);
+    // A turn that failed took its time as well, and what it waited for most
+    // often did not come in.
+    CHECK(page().eval("turnWho({ route: { expert: 'physics', source: 'pinned' }, load_ms: 2300, failed: true })")
+              .find("swapped in") == std::string::npos);
     const std::string pinned = page().eval("turnWho({ route: { expert: 'physics', confidence: 1, source: 'pinned' } })");
     CHECK(pinned.find(">pinned<") == std::string::npos);
     CHECK(pinned.find("100%") == std::string::npos);
@@ -1655,15 +1741,76 @@ TEST(an_mlx_model_is_offered_to_an_expert_and_to_the_delegator_where_mlx_runs) {
     CHECK(delegator.find("small.gguf") != std::string::npos);
     // Where MLX cannot run, it is listed -- so it is plain it was found --
     // and not offered, with the reason on it.
-    const std::string here = with(", mlx_unavailable: 'MLX does not run on Windows'", "modelSelect('', '', {})");
+    const std::string here = with(", cannot: { mlx: 'MLX does not run on Windows' }", "modelSelect('', '', {})");
     CHECK(here.find("cannot run here") != std::string::npos);
     CHECK(here.find(" disabled") != std::string::npos);
     CHECK(here.find("MLX does not run on Windows") != std::string::npos);
     // And not to the delegator either, there.
     const std::string routing_here =
-        with(", mlx_unavailable: 'MLX does not run on Windows'", "modelSelect('', '', {}, true)");
+        with(", cannot: { mlx: 'MLX does not run on Windows' }", "modelSelect('', '', {}, true)");
     CHECK(routing_here.find("value=\"mlx-community/Qwen3-4B-4bit\" disabled") != std::string::npos);
     CHECK(routing_here.find("cannot run here") != std::string::npos);
+}
+
+TEST(a_model_no_runtime_here_reads_says_so_and_an_expert_can_have_a_runtime_of_its_own) {
+    const auto drawn = [](const std::string& runtimes, const std::string& cannot, const std::string& seat,
+                          const std::string& chosen) {
+        return page().eval(R"JS((() => {
+            const was = [state.models, state.config, state.settingsPage, state.snapshot.experts, state.runners];
+            state.runners = null;
+            state.models = { directory: '/m', display: '/m', cannot: )JS" + cannot + R"JS(, runtimes: )JS" + runtimes + R"JS(,
+              models: [{ name: 'small.gguf', path: '/m/small.gguf', bytes: 1000, format: 'gguf' },
+                       { name: 'Qwen/Qwen3-4B', path: '/m/Qwen/Qwen3-4B', bytes: 2000, format: 'safetensors' },
+                       { name: 'Qwen/Qwen3-4B-AWQ', path: '/m/Qwen/Qwen3-4B-AWQ', bytes: 1000, format: 'safetensors',
+                         refused: ['transformers'] },
+                       { name: 'Qwen/Qwen3-4B-GPTQ', path: '/m/Qwen/Qwen3-4B-GPTQ', bytes: 1000, format: 'safetensors',
+                         refused: ['transformers'], cannot: 'Needs vLLM' }] };
+            state.snapshot.experts = [{ id: 'math', name: 'Math', tag: 'MATH', blurb: '', phase: 'idle' }];
+            state.config = { ...state.config, runtimes: )JS" + chosen + R"JS(, experts: [{ id: 'math', name: 'Math', )JS" + seat + R"JS( }] };
+            state.settingsPage = 'experts';
+            const out = views.settings();
+            [state.models, state.config, state.settingsPage, state.snapshot.experts, state.runners] = was;
+            return out; })())JS");
+    };
+    const std::string llama = "{ id: 'llama.cpp', name: 'llama.cpp', formats: ['gguf'] }";
+    const std::string small = "{ id: 'smallm', name: 'SmaLLM', formats: ['gguf'] }";
+
+    // Listed, so that it is plain it was found, with what is missing on it.
+    const std::string alone = drawn("[" + llama + "]", "{ safetensors: 'Needs a runtime for Safetensors' }",
+                                    "model: 'small.gguf'", "{}");
+    CHECK(alone.find("Qwen/Qwen3-4B (Safetensors, 2.0 KB), needs a runtime") != std::string::npos);
+    CHECK(alone.find("value=\"Qwen/Qwen3-4B\" disabled title=\"Needs a runtime for Safetensors\"") != std::string::npos);
+    // With one runtime for GGUFs there is nothing to choose.
+    CHECK(alone.find("expert-runtime") == std::string::npos);
+
+    const std::string both = drawn("[" + llama + ", " + small + "]", "{}", "model: 'small.gguf'", "{}");
+    CHECK(both.find("data-change=\"expert-runtime\" data-id=\"math\"") != std::string::npos);
+    CHECK(both.find("<option value=\"\" selected>Default (llama.cpp)</option>") != std::string::npos);
+    CHECK(both.find("<option value=\"smallm\">SmaLLM</option>") != std::string::npos);
+    // The default is what is chosen for the format, and its own is its own.
+    const std::string own = drawn("[" + llama + ", " + small + "]", "{}", "model: 'small.gguf', runtime: 'llama.cpp'",
+                                  "{ gguf: 'smallm' }");
+    CHECK(own.find("<option value=\"\">Default (SmaLLM)</option>") != std::string::npos);
+    CHECK(own.find("<option value=\"llama.cpp\" selected>llama.cpp</option>") != std::string::npos);
+    // One it was given and that has been deleted since.
+    CHECK(drawn("[" + llama + "]", "{}", "model: 'small.gguf', runtime: 'smallm'", "{}")
+              .find("<option value=\"smallm\" selected>smallm (not here)</option>") != std::string::npos);
+    // A provider's model runs where the provider runs it.
+    CHECK(drawn("[" + llama + ", " + small + "]", "{}", "model: 'small.gguf', provider: 'openai'", "{}")
+              .find("expert-runtime") == std::string::npos);
+
+    // One whose weights are rounded off in a way that not every runtime of
+    // its format reads: offered by those that do, and by none it says so.
+    const std::string plain = "{ id: 'transformers', name: 'Transformers', formats: ['safetensors'] }";
+    const std::string fast  = "{ id: 'vllm', name: 'vLLM', formats: ['safetensors'] }";
+    const std::string quick = "{ id: 'sglang', name: 'SGLang', formats: ['safetensors'] }";
+    const std::string three = drawn("[" + plain + ", " + fast + ", " + quick + "]", "{}", "model: 'Qwen/Qwen3-4B-AWQ'",
+                                    "{ safetensors: 'transformers' }");
+    CHECK(three.find("<option value=\"\" selected>Default (vLLM)</option>") != std::string::npos);
+    CHECK(three.find("<option value=\"sglang\">SGLang</option>") != std::string::npos);
+    CHECK(three.find("<option value=\"transformers\">") == std::string::npos);
+    CHECK(drawn("[" + plain + "]", "{}", "model: ''", "{}")
+              .find("value=\"Qwen/Qwen3-4B-GPTQ\" disabled title=\"Needs vLLM\"") != std::string::npos);
 }
 
 TEST(a_seat_on_a_providers_model_shows_it_before_the_providers_are_read) {
@@ -1750,7 +1897,7 @@ TEST(a_folder_with_nothing_that_routes_here_gets_the_delegator_one_and_seats_it)
         "", "[]");
     CHECK_EQ(set, "set");
     CHECK(page().eval("views.settings()").find("data-act=\"delegator-get\"") == std::string::npos);
-    page().eval("state.models.mlx_unavailable = 'MLX does not run on Windows'");
+    page().eval("state.models.cannot = { mlx: 'MLX does not run on Windows' }");
     const std::string drawn = page().eval("views.settings()");
     CHECK(drawn.find("Qwen3-4B-4bit (MLX, ") != std::string::npos);
     CHECK(drawn.find("data-act=\"delegator-get\"") != std::string::npos);
@@ -2067,6 +2214,16 @@ TEST(the_box_has_who_answers_how_hard_it_thinks_auto_and_an_arrow) {
     CHECK(claude.find("data-act=\"thinking-toggle\"") != std::string::npos);
     CHECK(claude.find("title=\"Always thinks\"") == std::string::npos);
     CHECK(claude.find(">Thinking<") != std::string::npos);
+    // Its levels not known yet, while they are looked up: the menu and the
+    // switch stay as they were for the last one, rather than leave the box and
+    // come back a quarter of a second later.
+    const std::string asking = page().eval(
+        "(function () { state.route = 'physics'; var ask = call; call = function () { return new Promise(function () {}); };"
+        " delete profiles[profileKey('physics')]; delete profileAsked[profileKey('physics')];"
+        " var out = views.chat(); state.route = ''; call = ask; return out; })()");
+    CHECK(asking.find("data-act=\"thinking-toggle\"") != std::string::npos);
+    CHECK(asking.find("data-act=\"effort-menu\"") != std::string::npos);
+    CHECK(asking.find(">Thinking<") != std::string::npos);
     // A model with neither: no menu and no switch.
     const std::string plain = page().eval(std::string(chosen) + "({levels: [], standard: '', thinking: 'none'}, null)");
     CHECK(plain.find("data-act=\"effort-menu\"") == std::string::npos);
@@ -2074,11 +2231,44 @@ TEST(the_box_has_who_answers_how_hard_it_thinks_auto_and_an_arrow) {
     CHECK_EQ(drawn(std::string(chosen) + "({levels: ['low', 'high'], standard: 'low', thinking: 'optional'}, 'effort:chat')"),
              "ok");
 
+    // The first word typed loads whoever will read it, once for each prompt:
+    // not a model that is in memory, one whose file is gone, or a provider's.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var was = state.snapshot, ask = call, grow = growComposer, asked = [];
+      growComposer = function () {};
+      call = function (name, params) { asked.push(name + ':' + params.expert + ':' + params.load); return Promise.resolve({}); };
+      var type = function (text, target, more) {
+        state.route = target;
+        state.snapshot = Object.assign({}, was, { busy: false, local_models: [], turns: was.turns.slice() }, more || {});
+        actions['composer-grow']({ value: text, style: {}, scrollHeight: 20 });
+      };
+      typingLoaded = '';
+      type(' ', 'physics');
+      type('w', 'physics');
+      type('wh', 'physics');
+      type('w', '');
+      type('w', 'physics', { session: 'b', busy: true });
+      type('w', 'physics', { session: 'c', local_models: [{ seat: 'physics' }] });
+      type('w', '', { session: 'd', local_models: [{ delegator: true }] });
+      type('w', 'claude', { session: 'e' });
+      type('w', 'physics', { session: 'f', local_models: [{ seat: 'physics', delegator: true }] });
+      call = ask; growComposer = grow; state.snapshot = was; state.route = ''; typingLoaded = ''; keepDraft('');
+      return asked.join(' '); })())JS"),
+             "route.pick:physics:true route.pick::true route.pick:physics:true");
+
     // A seat chosen in the menu is where a prompt goes; one that has lost its
     // model sends prompts back to the delegator.
     CHECK_EQ(page().eval("(state.route = 'physics', routeTarget())"), "physics");
     CHECK_EQ(page().eval("(state.route = 'nobody', routeTarget())"), "");
     page().eval("(state.route = '')");
+    // And where one asked again goes.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var ask = call, asked = [];
+      call = function (name, params) { asked.push(name + ' ' + JSON.stringify(params)); return Promise.resolve({}); };
+      ['physics', ''].forEach(function (id) { state.route = id; actions['turn-retry']({ dataset: { index: '2' } }); });
+      call = ask; state.route = '';
+      return asked.join(' '); })())JS"),
+             R"(turn.retry {"index":2,"expert":"physics","route":"physics"} turn.retry {"index":2,"expert":"","route":""})");
     CHECK(page().eval("(state.snapshot.auto_edits = true, views.chat())").find(">Auto on<") != std::string::npos);
     page().eval("(state.snapshot.auto_edits = false)");
 }
@@ -2141,7 +2331,7 @@ TEST(a_turn_still_arriving_says_what_it_is_doing_and_shows_what_it_writes) {
     const char* const with =
         "(function (activity) { var s = state.snapshot, a = s.activity, b = s.busy,"
         " seat = s.experts.find(function (e) { return e.id === 'physics'; }),"
-        " phase = seat.phase; s.activity = activity; s.busy = true; seat.phase = 'active';"
+        " phase = seat.phase; s.activity = activity; s.busy = true; seat.phase = 'active'; sayAfresh('step');"
         " var out = views.chat(); s.activity = a; s.busy = b; seat.phase = phase; return out; })";
     // Reading a long prompt, and how far through, beside the expert's name:
     // the figure in the ring, and the time it has taken.
@@ -2225,6 +2415,17 @@ TEST(every_dialog_draws) {
             std::printf("      for %s\n", modal);
         }
     }
+    // SmolLM2's 134,515,008 weights are a size people say, and not
+    // "0.134515008B", in the list, on its page, in a search and in the field.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var small = aRecipe('draft', { parameters_b: 0.134515008 });
+      var hub = { query: 'q', items: [{ id: 'a/b', downloads: 1, parameters_b: 0.134515008 }], searching: false, asked: true, error: '' };
+      var pages = [specLine(small), createDetail(small), modalView({ kind: 'wizard', step: 1, recipe: small, hub: hub, dataHub: hub, toolHub: hub })];
+      return pages.map(function (page) {
+        var one = page.replace(/data-params="[^"]*"/g, '');   // what Use hands on, which nobody reads
+        return (/0\.1345/.test(one) ? 'raw' : 'ok') + (/135M|"0\.135"/.test(one) ? '' : ' without it');
+      }).join(' '); })())JS"),
+             "ok ok ok");
     // The wizard, at each of its six steps, on a recipe with something chosen
     // and on an empty one.
     for (int step = 0; step < 6; ++step) {
@@ -3846,6 +4047,103 @@ TEST(a_made_apps_page_is_served_with_its_storage_before_anything_of_its_own) {
     CHECK_EQ(app.eval("handed.join('|')"), R"(session {"tab":"3"})");
 }
 
+#if defined(CRUCIBLE_WEBVIEW_HEADER)
+/// The script the webview library puts in every page, as it stands in the
+/// header this was built with: the string `create_init_script` makes, with
+/// `sent.push(JSON.parse(message))` for the way a message leaves the page.
+/// Empty when it is not written there the way it was.
+std::string webview_script() {
+    std::ifstream     file(CRUCIBLE_WEBVIEW_HEADER, std::ios::binary);
+    const std::string header((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    const std::size_t made  = header.find("std::string create_init_script(");
+    const std::size_t start = header.find("\"(function() {", made);
+    const std::size_t end   = header.find("})()\";", start);
+    if (made == std::string::npos || start == std::string::npos || end == std::string::npos) {
+        return "";
+    }
+    // The text of the literals, which are joined by the name of the function
+    // that posts a message.
+    std::string script;
+    bool        inside = false;
+    for (std::size_t i = start; i < end + 5; ++i) {
+        const char c = header[i];
+        if (c == '"') {
+            inside = !inside;
+        } else if (!inside) {
+            script += header.compare(i, 7, "post_fn") == 0 ? "function (message) { sent.push(JSON.parse(message)); }" : "";
+        } else if (c == '\\') {
+            const char next = header[++i];
+            script += next == 'n' ? "\n" : next == '\n' || next == '\r' ? "" : std::string(1, next);
+        } else {
+            script += c;
+        }
+    }
+    return script;
+}
+
+TEST(what_a_call_was_answered_with_is_let_go_of_once_the_page_has_it) {
+    // The library keeps every call's promise, and so every answer, for as
+    // long as the window is open. Its own script is run here, with ours put
+    // in after it as webview::init does, and calls made through the function
+    // it binds.
+    const std::string theirs = webview_script();
+    CHECK(theirs.find("_promises") != std::string::npos);
+    const std::string page = "var window = this; var sent = []; var said = [];"
+                             "window.crypto = { getRandomValues: function (a) {"
+                             "  for (var i = 0; i < a.length; i++) a[i] = (i * 37 + SEED) & 255; return a; } };"
+                             "function ask(fn) { fn().then(function (v) { said.push('got ' + JSON.stringify(v)); },"
+                             "  function (e) { said.push('failed ' + (e && e.message || JSON.stringify(e))); }); return ''; }"
+                             "function answer(n, status, result) {"
+                             "  window.__webview__.onReply(sent[n].id, status, result); return ''; }";
+    const std::string ours(crucible::tools::kPageCalls);
+    Engine app({"var SEED = 1;", page, theirs, "window.__webview__.onBind('early')", ours,
+                "window.__webview__.onBind('rpc')"});
+    CHECK_EQ(app.load_error(), "");
+    CHECK_EQ(app.eval("String(window.__webview__.unanswered())"), "0");
+
+    // Asked as the library asks: an id, the name bound, and the arguments.
+    app.eval("ask(function () { return rpc('{\"method\":\"about\"}', 'token'); })");
+    app.eval("ask(function () { return early(); })");
+    CHECK_EQ(app.eval("JSON.stringify([sent[0].method, sent[0].params, sent[1].method, sent[1].params])"),
+             R"(["rpc",["{\"method\":\"about\"}","token"],"early",[]])");
+    CHECK_EQ(app.eval("String(sent[0].id !== sent[1].id && typeof sent[0].id === 'string') + ' '"
+                      " + window.__webview__.unanswered()"),
+             "true 2");
+
+    // Answered in any order, each to who asked, and then let go of: an
+    // answer that comes again is nobody's.
+    app.eval("answer(1, 0, '{\"a\":[1,2]}')");
+    CHECK_EQ(app.eval("said.join('|') + ' ' + window.__webview__.unanswered()"), R"(got {"a":[1,2]} 1)");
+    app.eval("answer(1, 0, '7')");
+    app.eval("answer(0, 0, undefined)");
+    CHECK_EQ(app.eval("said.join('|') + ' ' + window.__webview__.unanswered()"), R"(got {"a":[1,2]}|got undefined 0)");
+
+    // One that failed, and one that is not JSON.
+    app.eval("said = []; ask(function () { return rpc('x'); }); ask(function () { return rpc('y'); })");
+    app.eval("answer(2, 1, '\"refused\"')");
+    app.eval("answer(3, 0, '{not json')");
+    CHECK_EQ(app.eval("said.join('|') + ' ' + window.__webview__.unanswered()"),
+             R"(failed "refused"|failed Failed to parse binding result as JSON 0)");
+
+    // A long session of them.
+    app.eval("sent = []; for (var i = 0; i < 2000; i++) { rpc('n' + i); answer(i, 0, '\"' + i + '\"'); } ''");
+    CHECK_EQ(app.eval("sent.length + ' ' + new Set(sent.map(function (m) { return m.id; })).size + ' '"
+                      " + window.__webview__.unanswered()"),
+             "2000 2000 0");
+
+    // The page after a reload is not given what the one before it asked for.
+    Engine next({"var SEED = 2;", page, theirs, ours, "window.__webview__.onBind('rpc')"});
+    next.eval("ask(function () { return rpc('z'); })");
+    const std::string old = app.eval("rpc('last'); sent[sent.length - 1].id");
+    next.eval("window.__webview__.onReply('" + old + "', 0, '\"theirs\"')");
+    CHECK_EQ(next.eval("said.length + ' ' + window.__webview__.unanswered()"), "0 1");
+
+    // Where there is no such bridge there is nothing to replace.
+    Engine bare({"var window = this;", ours});
+    CHECK_EQ(bare.load_error(), "");
+}
+#endif
+
 TEST(the_preview_keeps_what_a_page_puts_in_its_storage_per_project_and_page) {
     // The window hands the page the stand-in, and the frame's document has
     // it after the data calls and before anything of the page's own.
@@ -4651,8 +4949,8 @@ TEST(the_bench_tab_opens_on_the_board) {
     CHECK(home.find("<span class=\"order-n\">1</span>") != std::string::npos);
     CHECK(home.find("<span class=\"bench-overall\">74.0</span>") != std::string::npos);
     // Sizes as people say them: 999,885,952 weights make a 1B model.
-    CHECK_EQ(page().eval("[paramsLabel(0.999885952), paramsLabel(0.6), paramsLabel(1.17034)].join(' ')"),
-             std::string("1B 600M 1.2B"));
+    CHECK_EQ(page().eval("[paramsLabel(0.999885952), paramsLabel(0.6), paramsLabel(1.17034), paramsLabel(0.00026)].join(' ')"),
+             std::string("1B 600M 1.2B 260K"));
     // One not here is a click from its download; one here says so.
     CHECK(home.find("data-act=\"bench-get\" data-id=\"3\"") != std::string::npos);
     CHECK(home.find("data-act=\"bench-get\" data-id=\"1\"") == std::string::npos);
@@ -4746,6 +5044,24 @@ TEST(the_bench_tab_opens_on_the_board) {
     CHECK(mine.find("data-act=\"bench-post\" data-id=\"mine-2\"") != std::string::npos);
     page().eval("actions['bench-home'](); state.bench.results = null; state.bench.board = null; state.bench.compare = [];"
                 " state.models = window.__modelsWas");
+}
+
+TEST(the_page_after_is_asked_for_in_the_format_searched) {
+    CHECK_EQ(page().eval("(function () {"
+                         "  const m = market(), was = [m.format, m.results, m.next, m.asked, m.error], callWas = call;"
+                         "  const asked = []; let refuse = null;"
+                         "  call = function (method, params) { asked.push(method + ' ' + JSON.stringify(params));"
+                         "    return { then: function () { return this; }, catch: function (f) { refuse = f; return this; },"
+                         "             finally: function () { return this; } }; };"
+                         "  m.format = 'litert'; m.results = []; m.next = 'after'; m.more = false; m.error = '';"
+                         "  actions['market-more']({});"
+                         // A search begun since is not told what went wrong with the last one's page.
+                         "  m.asked += 1; refuse({ message: 'too late' });"
+                         "  const said = asked.join() + ' [' + m.error + ']';"
+                         "  call = callWas; m.more = false;"
+                         "  [m.format, m.results, m.next, m.asked, m.error] = was;"
+                         "  return said; })()"),
+             std::string("market.search {\"next\":\"after\",\"format\":\"litert\",\"sort\":\"best\"} []"));
 }
 
 TEST(a_board_entry_downloads_through_the_models_tab) {
@@ -5028,9 +5344,9 @@ TEST(the_page_keeps_a_part_the_window_left_out_as_the_same) {
 }
 
 TEST(a_long_conversation_is_drawn_from_its_end_and_further_back_as_it_is_scrolled) {
-    // Three hundred turns of two thousand characters: the newest twenty are
-    // drawn, and twenty more once the reader scrolls up to the first of them.
-    // A conversation of a few turns is drawn whole.
+    // Three hundred turns of two thousand characters: the newest eight are
+    // drawn, and eight more once the reader scrolls up toward the first of
+    // them. A conversation of a few turns is drawn whole.
     CHECK_EQ(page().eval(R"JS((function () {
       var was = state.snapshot, keepRender = render, turns = [];
       render = function () {};
@@ -5049,7 +5365,54 @@ TEST(a_long_conversation_is_drawn_from_its_end_and_further_back_as_it_is_scrolle
       var short = count(turnsView(state.snapshot.turns, 0));
       state.snapshot = was; render = keepRender; transcriptWindow.session = null; transcriptWindow.growing = null;
       return [count(opened), first, count(further), short].join(','); })())JS"),
-             std::string("20,280,40,3"));
+             std::string("8,292,16,3"));
+}
+
+TEST(a_long_conversation_opened_again_is_drawn_from_its_end_again) {
+    // Put away and opened again, it was drawn from its first turn: the scroll
+    // of an empty transcript had said the reader was at the top of it.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var was = state.snapshot, keepRender = render, turns = [];
+      render = function () {};
+      for (var i = 0; i < 100; i++) {
+        turns.push({ prompt: 'q' + i, reply: 'r' + i + ' ' + new Array(2001).join('x'), streaming: false,
+                     rev: 9000 + i, actions: [] });
+      }
+      var count = function () { return (views.chat().match(/<div class="turn"/g) || []).length; };
+      var show = function (list) { state.snapshot = Object.assign({}, was, { turns: list, session: 'again', busy: false }); };
+      transcriptWindow.session = null;
+      show(turns);
+      var opened = count();
+      show([]);
+      views.chat();
+      actions['transcript-scroll']({ scrollTop: 0, clientHeight: 600, firstElementChild: null });
+      show(turns);
+      var again = count();
+      state.snapshot = was; render = keepRender; transcriptWindow.session = null; transcriptWindow.growing = null;
+      return opened + ',' + again; })())JS"),
+             std::string("8,8"));
+}
+
+TEST(a_conversation_longer_than_the_turns_kept_is_not_made_again_for_each_draw) {
+    // Five hundred turns on screen at once. Each draw keeps what it asked for,
+    // so the next has all of it: emptied past four hundred, every push made
+    // the whole conversation again.
+    CHECK_EQ(page().eval(R"JS((function () {
+      var was = state.snapshot, turns = [], keep = turnView, made = 0;
+      turnView = function (turn) { made += 1; return '<p>' + turn.prompt + '</p>'; };
+      turnCache.clear();
+      for (var i = 0; i < 500; i++) turns.push({ prompt: 'q' + i, reply: 'r', streaming: false, rev: 11000 + i, actions: [] });
+      state.snapshot = Object.assign({}, was, { turns: turns, session: 'five', busy: false });
+      transcriptWindow.session = 'five'; transcriptWindow.from = 0; transcriptWindow.count = 500;
+      var draw = function () { turnsView(turns, 0); for (var i = 0; i < afterDraw.length; i++) try { afterDraw[i](); } catch (e) {} };
+      turnsShown.transcript.clear();
+      draw();
+      var first = made;
+      turnsShown.transcript.clear();
+      draw();
+      turnView = keep; turnCache.clear(); state.snapshot = was; transcriptWindow.session = null;
+      return first + ',' + made; })())JS"),
+             std::string("500,500"));
 }
 
 TEST(a_reply_arriving_is_drawn_a_block_at_a_time) {
@@ -5137,6 +5500,67 @@ TEST(a_llama_cpp_being_fetched_says_how_far_along_it_is) {
     CHECK(fetching.find("22 percent loaded") != std::string::npos);
     CHECK(fetching.find("downloading 4 MB") == std::string::npos);
     CHECK(fetching.find("data-act=\"llama-install\"") == std::string::npos);
+}
+
+TEST(the_other_runtimes_are_listed_each_with_what_can_be_done_with_it) {
+    const auto runtimes = [](const std::string& runners, const std::string& gguf) {
+        return page().eval(R"JS((() => {
+            const was = [state.runtimes, state.llama, state.mlx, state.runners];
+            const row = (id, name, more) => ({ id, name, about: `About ${name}`, page: 'https://example.com', terms: 'MIT',
+              formats: ['gguf'], runs: [], needs: '', installed: '', bytes: 0, latest: '', download: 0, update: false,
+              checked_at: 0, waiting: false, working: false, removing: false, said: '', part: -1, error: '', ...more });
+            state.runtimes = { loadable: true, runtimes: [], directory: '~/x', bytes: 0 };
+            state.llama = null; state.mlx = null;
+            state.runners = { checking: false, formats: [{ id: 'gguf', name: 'GGUF', runtime: ')JS" + gguf + R"JS(' },
+                                                         { id: 'safetensors', name: 'Safetensors', runtime: '' }],
+              runners: [row('llama.cpp', 'llama.cpp', { built_in: true, installed: 'b12721' }), )JS" + runners + R"JS(] };
+            state.settingsPage = 'runtimes';
+            const out = views.settings();
+            [state.runtimes, state.llama, state.mlx, state.runners] = was;
+            return out; })())JS");
+    };
+    const std::string listed = runtimes(R"JS(
+        row('smallm', 'SmaLLM', { installed: '0.8.2', latest: '0.8.3', update: true, bytes: 5000000, runs: ['gguf'] }),
+        row('ollama', 'Ollama', { latest: '0.40.25', download: 1500000000 }),
+        row('mistralrs', 'mistral.rs', { installed: '0.9.5', needs: 'Needs a card' }),
+        row('vllm', 'vLLM', { formats: ['safetensors'], needs: 'Linux only' }),
+        row('sglang', 'SGLang', { formats: ['safetensors'], needs: 'Needs g++ 15 or older' }),
+        row('lmdeploy', 'LMDeploy', { formats: ['safetensors'], needs: 'Linux only' }))JS", "smallm");
+    CHECK(listed.find("data-act=\"runner-install\" data-id=\"smallm\">Update to 0.8.3<") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-delete\" data-id=\"smallm\"") != std::string::npos);
+    CHECK(listed.find("runs GGUF") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-install\" data-id=\"ollama\">Install<") != std::string::npos);
+    CHECK(listed.find("1.4 GB to download") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-delete\" data-id=\"ollama\"") == std::string::npos);
+    // The ones that do not run here are named under what they need, with
+    // nothing to press. One that is installed says it in its row.
+    CHECK(listed.find("Linux only: vLLM, LMDeploy<br>Needs g++ 15 or older: SGLang<") != std::string::npos);
+    CHECK(listed.find("data-id=\"vllm\"") == std::string::npos);
+    CHECK(listed.find("runner-about\">Needs a card<") != std::string::npos);
+    CHECK(listed.find("data-act=\"runner-delete\" data-id=\"mistralrs\"") != std::string::npos);
+    // llama.cpp has a list of its own, and is in the choice of what runs GGUFs.
+    CHECK(listed.find("data-id=\"llama.cpp\"") == std::string::npos);
+    CHECK(listed.find("data-change=\"runner-use\" data-format=\"gguf\"") != std::string::npos);
+    CHECK(listed.find("<option value=\"\">llama.cpp</option>") != std::string::npos);
+    CHECK(listed.find("<option value=\"smallm\" selected>SmaLLM</option>") != std::string::npos);
+    CHECK(listed.find("data-format=\"safetensors\"") == std::string::npos);
+
+    // Under way: how far, and a way to stop it. Failed: what is said of it.
+    const std::string busy = runtimes(R"JS(
+        row('smallm', 'SmaLLM', { working: true, said: 'Downloading', part: 0.25 }),
+        row('ollama', 'Ollama', { waiting: true }),
+        row('koboldcpp', 'KoboldCpp', { installed: '1.127', removing: true }),
+        row('mistralrs', 'mistral.rs', { error: 'github.com: no <answer>' }))JS", "");
+    CHECK(busy.find("25 percent loaded") != std::string::npos);
+    CHECK(busy.find(">Downloading<") != std::string::npos);
+    CHECK(busy.find("data-act=\"runner-stop\" data-id=\"smallm\"") != std::string::npos);
+    CHECK(busy.find("data-act=\"runner-install\" data-id=\"smallm\"") == std::string::npos);
+    CHECK(busy.find(">Waiting<") != std::string::npos);
+    CHECK(busy.find(">Deleting<") != std::string::npos);
+    CHECK(busy.find("data-act=\"runner-delete\"") == std::string::npos);
+    CHECK(busy.find("no &lt;answer&gt;") != std::string::npos);
+    // With llama.cpp alone there is nothing to choose.
+    CHECK(busy.find("runner-use") == std::string::npos);
 }
 
 TEST(mlx_is_listed_where_it_runs_with_an_update_when_there_is_one) {

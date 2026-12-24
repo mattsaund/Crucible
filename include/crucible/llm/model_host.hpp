@@ -60,23 +60,25 @@ public:
     /// hold leave no room, `crowded` is set and nothing is loaded: routing
     /// goes on keywords until they are let go.
     ///
-    /// `beside_mlx` says an MLX model is in use, as acquire_expert's does:
-    /// the delegator has to fit beside it as an expert would, and `crowded`
-    /// is set the same way when it does not.
+    /// `beside_served` says a model on another runtime is in use, as
+    /// acquire_expert's does: the delegator has to fit beside it as an expert
+    /// would, and `crowded` is set the same way when it does not.
     ///
-    /// `idle_mlx`, given when an MLX model is loaded and nobody is using it,
-    /// lets that model go. It is in a process of its own, which this host can
-    /// neither see into nor stop, so the caller says how. Called when the
-    /// delegator would not fit beside it, once the experts nobody is using
-    /// have gone, as they go for it.
+    /// `idle_served`, given when one is up and nobody is using it, lets that
+    /// model go. It is in a process of its own, which this host can neither
+    /// see into nor stop, so the caller says how. Called when the delegator
+    /// would not fit beside it, once the experts nobody is using have gone,
+    /// as they go for it. On cards of their own, either way, the delegator
+    /// goes on the processor first: another runtime may take a minute to
+    /// start its model again.
     LoadedModel* acquire_router(const ModelParams& params,
                                 const ProgressCallback& progress,
                                 const CancelCallback& cancel,
                                 std::string& error,
                                 const Keep& keep = {},
                                 bool* crowded = nullptr,
-                                bool beside_mlx = false,
-                                const std::function<void()>& idle_mlx = {});
+                                bool beside_served = false,
+                                const std::function<void()>& idle_served = {});
 
     /// Make `id`'s expert a loaded one. This is the JIT swap, and the cost
     /// the design accepts in exchange for experts far larger than RAM would
@@ -94,9 +96,10 @@ public:
     /// The delegator is not freed here: the engine does that, between
     /// routes, when needs_router_room says the expert needs its room.
     ///
-    /// `beside_mlx` says an MLX model is in use as well, which this host does
-    /// not hold: the new one has to fit beside it too, with or without an
-    /// expert held, and `crowded` is set the same way when it does not.
+    /// `beside_served` says a model on another runtime is up as well, which
+    /// this host does not hold: the new one has to fit beside it too, with or
+    /// without an expert held, and `crowded` is set the same way when it does
+    /// not.
     ///
     /// Cancelable. A thirty-gigabyte expert takes the better part of a minute
     /// to come off the disk, and a program that cannot be stopped during that
@@ -108,7 +111,7 @@ public:
                                 std::string& error,
                                 const Keep& keep = {},
                                 bool* crowded = nullptr,
-                                bool beside_mlx = false);
+                                bool beside_served = false);
 
     /// Whether acquire_expert, asked now, would hand `id` a model already
     /// resident for `params` rather than load one. What a caller asks before
@@ -125,10 +128,10 @@ public:
     /// they share it -- a Mac's GPU memory is its RAM, and an MLX model in a
     /// process of its own is invisible to the cards' figure.
     ///
-    /// `beside_mlx` says one is in use. None of it is this host's, so a host
-    /// with nothing of its own resident would otherwise answer yes without
-    /// looking.
-    bool fits_beside(const ModelParams& params, bool beside_mlx = false) const;
+    /// `beside_served` says one on another runtime is up. None of it is this
+    /// host's, so a host with nothing of its own resident would otherwise
+    /// answer yes without looking.
+    bool fits_beside(const ModelParams& params, bool beside_served = false) const;
 
     /// About what `params` would hold once loaded: read from a GGUF's own
     /// header where it can be, and from the size of the weights otherwise --
@@ -161,8 +164,12 @@ public:
 
     /// Whether the delegator is on the processor for want of room, and would
     /// go on the cards if it were loaded now -- they have the room again, or
-    /// the experts in its way are quick to load back. See acquire_router.
-    bool router_could_move(const Keep& keep = {}) const;
+    /// the experts in its way are quick to load back. `beside_served` as for
+    /// acquire_router.
+    bool router_could_move(const Keep& keep = {}, bool beside_served = false) const;
+
+    /// Whether the delegator is here and holds nothing on the cards.
+    bool router_on_processor() const { return router_ != nullptr && router_on_processor_; }
 
     /// Free the delegator, if any. The experts are untouched.
     ///
@@ -231,7 +238,7 @@ private:
     ModelParams placed(const ModelParams& requested, Role role) const;
 
     /// fits_beside, for a model placed as `role` is.
-    bool fits_beside(const ModelParams& requested, Role role, bool beside_mlx) const;
+    bool fits_beside(const ModelParams& requested, Role role, bool beside_served) const;
 
     /// `asked` with its context grown towards ModelParams::n_ctx_most, as far
     /// as the cards hold it now: the free memory once the experts nobody is
@@ -297,8 +304,9 @@ private:
     /// Whether the delegator `params`, loaded now, goes on the processor:
     /// the cards have no room for it beside the experts, the processor may
     /// hold it, and the expert it would push out is slow to load back, or
-    /// every expert is in use. See acquire_router.
-    bool routes_off_cards(const ModelParams& params, const Keep& keep) const;
+    /// every expert is in use, or what is in its way is on another runtime.
+    /// See acquire_router.
+    bool routes_off_cards(const ModelParams& params, const Keep& keep, bool beside_served) const;
 
     GpuConfig                    gpu_;
     std::unique_ptr<LoadedModel> router_;
@@ -326,6 +334,25 @@ private:
     std::string                          router_key_;   ///< the loaded delegator's
 };
 
+namespace detail {
+
+/// What a model's header says of the cards it would land on.
+struct HeaderSays {
+    std::string shortfall;      ///< why it does not fit, or nothing when it does
+    bool        sure = false;   ///< a dry run would say the same, so none is asked
+};
+
+/// Whether `params` would fit on `gpus` by its model's header alone. `held`
+/// bytes of them are Crucible's own already, in `holder`.
+HeaderSays header_says(const std::vector<ComputeDevice>& gpus, const ModelParams& params,
+                       std::uint64_t held = 0, const std::string& holder = {});
+
+/// What llama.cpp itself says a load of `params` would put on each of `gpus`,
+/// by ggml device index, from a dry run that allocates nothing.
+std::vector<CardNeed> dry_run(const ModelParams& params, const std::vector<ComputeDevice>& gpus);
+
+}  // namespace detail
+
 /// Whether `wanted` bytes fit in a machine's memory of `total` bytes, `used`
 /// of them in use, beside `resident` bytes of models that stay and once
 /// `going` bytes of models are let go, with a tenth of the memory -- never
@@ -345,6 +372,7 @@ enum class FileRead {
     Mapped,      ///< mapped, as llama.cpp does unless asked otherwise
     Prefetched,  ///< mapped, with readers bringing the file into the page cache beside the load
     Direct,      ///< llama.cpp's direct I/O: no mapping, and past the page cache on Linux
+    Own,         ///< read by Crucible, for every card at once (see llm/weights.hpp)
 };
 
 /// How a load of `params` on `gpus` reads its file, `cached` of which the

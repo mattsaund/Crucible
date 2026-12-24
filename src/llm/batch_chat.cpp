@@ -10,10 +10,11 @@
 
 #include <llama.h>
 
+#include "crucible/llm/decode.hpp"
 #include "crucible/llm/loaded_model.hpp"
 #include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/sampling.hpp"
-#include "crucible/util/text.hpp"
+#include "crucible/llm/turn_end.hpp"
 
 namespace crucible {
 namespace {
@@ -37,12 +38,12 @@ std::vector<llama_token> tokenize(const llama_vocab* vocab, const std::string& t
     return tokens;
 }
 
-std::string piece_for(const llama_vocab* vocab, llama_token token) {
+std::string piece_for(const llama_vocab* vocab, llama_token token, bool special) {
     std::string piece(64, '\0');
-    int written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
+    int written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, special);
     if (written < 0) {
         piece.resize(static_cast<std::size_t>(-written));
-        written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, false);
+        written = llama_token_to_piece(vocab, token, piece.data(), static_cast<int32_t>(piece.size()), 0, special);
     }
     piece.resize(written > 0 ? static_cast<std::size_t>(written) : 0);
     return piece;
@@ -100,11 +101,31 @@ struct BatchChat::Slot {
     bool                     writing  = false;
     int                      output   = -1;  ///< where its logits are in this pass's batch
 
-    std::string    pending;   ///< the bytes of a character not yet whole
+    ReplyText      text;
     llama_sampler* chain = nullptr;
+
+    /// Of a reply its own template's reader sorts, that reader, the tokens it
+    /// goes by, and the reply as far as it has come. See Ask::sink.
+    std::function<ResponseFilter::Piece(const std::string& reply)> read_back;
+    std::vector<llama_token>                                       shown;
+    std::string                                                    whole;
 
     Clock::time_point began;
     Clock::time_point wrote;
+
+    /// `more`, the next of its reply, handed to whoever asked.
+    void say(const std::string& more) {
+        const TokenCallback& to = read_back ? ask.sink.on_reasoning : ask.sink.on_text;
+        if (more.empty()) {
+            return;
+        }
+        if (read_back) {
+            whole += more;
+        }
+        if (to) {
+            to(more);
+        }
+    }
 };
 
 BatchChat::BatchChat(LoadedModel& model, int slots)
@@ -186,9 +207,8 @@ void BatchChat::run() {
     llama_memory_clear(memory, true);
     model_.forget();
 
-    const int   n_batch = std::max(1, static_cast<int>(llama_n_batch(ctx)));
-    const auto  room    = static_cast<std::size_t>(std::max(1U, llama_n_ctx_seq(ctx)));
-    llama_batch batch   = llama_batch_init(n_batch, 0, 1);
+    const auto room = static_cast<std::size_t>(std::max(1U, llama_n_ctx_seq(ctx)));
+    Batch      batch(ctx);
     held_.assign(static_cast<std::size_t>(slots_), Slot{});
     for (std::size_t i = 0; i < held_.size(); ++i) {
         held_[i].seq = static_cast<llama_seq_id>(i);
@@ -223,7 +243,12 @@ void BatchChat::run() {
         slot.ask    = std::move(ask);
         slot.result = ChatResult{};
         slot.began  = Clock::now();
-        slot.prompt = tokenize(vocab, model_.format_chat(slot.ask.messages, /*add_assistant_prefix=*/true));
+        LoadedModel::Question question = model_.question(slot.ask.messages, slot.ask.effort);
+        slot.prompt    = tokenize(vocab, question.prompt);
+        slot.read_back = std::move(question.read);
+        slot.shown     = std::move(question.shown);
+        slot.whole.clear();
+        slot.say(question.opened);
         if (slot.prompt.size() >= room) {
             // The tail, as LoadedModel::generate keeps it: the end of a
             // conversation matters more than its start.
@@ -234,7 +259,7 @@ void BatchChat::run() {
         slot.produced = 0;
         slot.writing  = false;
         slot.limit    = slot.ask.params.max_tokens > 0 ? slot.ask.params.max_tokens : static_cast<int>(room);
-        slot.pending.clear();
+        slot.text  = ReplyText(model_.turn_end());
         slot.chain = llm::build_sampler_chain(vocab, slot.ask.params, {});
         pick_on_card(slot);
         slot.result.stats.prompt_tokens = static_cast<int>(slot.prompt.size());
@@ -331,7 +356,8 @@ void BatchChat::run() {
                 if (slot.busy) {
                     slot.result.stats.canceled = all_stopped;
                     if (!all_stopped) {
-                        slot.result.error = "the model could not read the batch it was given";
+                        const std::string why = model_.failed();
+                        slot.result.error = why.empty() ? "the model could not read the batch it was given" : why;
                     }
                     finish(slot);
                 }
@@ -340,7 +366,6 @@ void BatchChat::run() {
         }
     }
 
-    llama_batch_free(batch);
     // The context as the chat found it: no sampler of this one's on the
     // card, and nothing in the cache.
     for (std::size_t i = 0; i < on_card.size(); ++i) {
@@ -354,9 +379,10 @@ void BatchChat::run() {
     held_.clear();
 }
 
-bool BatchChat::pass(llama_batch& batch, std::size_t room) {
-    llama_context*     ctx   = model_.ctx_;
-    const llama_vocab* vocab = llama_model_get_vocab(model_.model_);
+bool BatchChat::pass(Batch& batch, std::size_t room) {
+    llama_context*     ctx     = model_.ctx_;
+    const llama_vocab* vocab   = llama_model_get_vocab(model_.model_);
+    const TurnEnd&     end     = model_.turn_end();
     const int          n_batch = std::max(1, static_cast<int>(llama_n_batch(ctx)));
 
     // A token for every slot that is answering, and what room is left for
@@ -365,29 +391,21 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
     // neighbors, and a batch out of order would be read in more pieces.
     int left = n_batch - static_cast<int>(std::count_if(held_.begin(), held_.end(),
                                                         [](const Slot& s) { return s.busy && s.writing; }));
-    batch.n_tokens = 0;
-    const auto add = [&batch](llama_token token, std::size_t position, llama_seq_id seq, bool logits) {
-        const int at        = batch.n_tokens++;
-        batch.token[at]     = token;
-        batch.pos[at]       = static_cast<llama_pos>(position);
-        batch.n_seq_id[at]  = 1;
-        batch.seq_id[at][0] = seq;
-        batch.logits[at]    = logits ? 1 : 0;
-        return at;
-    };
+    batch.clear();
     for (Slot& slot : held_) {
         slot.output = -1;
         if (!slot.busy) {
             continue;
         }
         if (slot.writing) {
-            slot.output = add(slot.next, slot.prompt.size() + static_cast<std::size_t>(slot.produced) - 1, slot.seq, true);
+            slot.output = batch.add(slot.next, slot.prompt.size() + static_cast<std::size_t>(slot.produced) - 1,
+                                    slot.seq, true);
             continue;
         }
         const auto take = std::min<std::size_t>(slot.prompt.size() - slot.read, static_cast<std::size_t>(std::max(0, left)));
         for (std::size_t i = 0; i < take; ++i) {
             const std::size_t at = slot.read + i;
-            const int index      = add(slot.prompt[at], at, slot.seq, at + 1 == slot.prompt.size());
+            const int index      = batch.add(slot.prompt[at], at, slot.seq, at + 1 == slot.prompt.size());
             if (at + 1 == slot.prompt.size()) {
                 slot.output = index;
             }
@@ -395,7 +413,7 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
         slot.read += take;
         left -= static_cast<int>(take);
     }
-    if (batch.n_tokens == 0) {
+    if (batch.size() == 0) {
         return true;
     }
 
@@ -403,7 +421,7 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
     // one pass of a large model is seconds.
     llama_set_abort_callback(
         ctx, [](void* data) { return static_cast<const BatchChat*>(data)->abandoned(); }, this);
-    const int32_t decoded = llama_decode(ctx, batch);
+    const std::int32_t decoded = batch.read();
     llama_set_abort_callback(ctx, nullptr, nullptr);
     if (decoded != 0) {
         return false;
@@ -419,16 +437,18 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
             slot.wrote                   = Clock::now();
         }
         const llama_token token = llama_sampler_sample(slot.chain, ctx, slot.output);
-        if (llama_vocab_is_eog(vocab, token)) {
+        if (llama_vocab_is_eog(vocab, token) || end.is(token)) {
             finish(slot);
             continue;
         }
-        slot.pending += piece_for(vocab, token);
-        if (std::string ready = detail::take_complete_utf8(slot.pending); !ready.empty() && slot.ask.sink.on_text) {
-            slot.ask.sink.on_text(ready);
-        }
+        const bool shown = std::find(slot.shown.begin(), slot.shown.end(), token) != slot.shown.end();
+        slot.say(slot.text.feed(piece_for(vocab, token, shown)));
         ++slot.produced;
         ++slot.result.stats.output_tokens;
+        if (slot.text.over()) {
+            finish(slot);   // it wrote its end of turn out: see turn_end.hpp
+            continue;
+        }
         if (slot.produced >= slot.limit) {
             slot.result.stats.hit_limit = true;
             finish(slot);
@@ -447,8 +467,11 @@ bool BatchChat::pass(llama_batch& batch, std::size_t room) {
 
 void BatchChat::finish(Slot& slot) {
     // Whatever is left, even half a character: nothing more is coming.
-    if (!slot.pending.empty() && slot.ask.sink.on_text) {
-        slot.ask.sink.on_text(slot.pending);
+    slot.say(slot.text.flush());
+    if (!slot.whole.empty()) {
+        if (const std::string answer = slot.read_back(slot.whole).answer; !answer.empty() && slot.ask.sink.on_text) {
+            slot.ask.sink.on_text(answer);
+        }
     }
     if (slot.writing) {
         slot.result.stats.output_ms = ms_since(slot.wrote);

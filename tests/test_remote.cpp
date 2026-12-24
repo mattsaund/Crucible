@@ -11,6 +11,9 @@
 #include "test_helpers.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <set>
 
 #include <nlohmann/json.hpp>
 
@@ -247,6 +250,79 @@ TEST(a_server_on_this_machine_is_always_told_how_long_a_reply_may_be) {
     CHECK_EQ(sampled["repetition_context_size"].get<int>(), 64);
     const json provider = openai(conversation(), ModelParams{});
     CHECK(!provider.contains("top_k") && !provider.contains("repetition_penalty"));
+    CHECK(!provider.contains("seed") && !sampled.contains("seed"));
+
+    // One that draws the same lots every time is told where to start, by a
+    // number that fits whether or not it is read with a sign.
+    local.same_lots = true;
+    std::set<std::int64_t> seeds;
+    for (int i = 0; i < 8; ++i) {
+        seeds.insert(openai(conversation(), ModelParams{}, local)["seed"].get<std::int64_t>());
+    }
+    CHECK(seeds.size() > 1);
+    CHECK(*seeds.begin() >= 0 && *seeds.rbegin() <= std::numeric_limits<std::int32_t>::max());
+}
+
+TEST(what_a_model_thought_and_did_not_show_is_in_the_time_it_took) {
+    // Everything shown: from its first word to the end.
+    CHECK(wire::writing_ms(5000, 1000, 100, 0, 90) == 1000);
+    CHECK(wire::writing_ms(5000, 1000, -1, 0, 90) == 1000);
+    // A quarter shown in a second is four seconds of writing.
+    CHECK(wire::writing_ms(5000, 1000, 100, 75, 20) == 4000);
+    // Never more than there was.
+    CHECK(wire::writing_ms(3000, 1000, 100, 75, 20) == 3000);
+    // Too little shown to go by, or nothing: all of it.
+    CHECK(wire::writing_ms(5000, 5, 100, 97, 3) == 5000);
+    CHECK(wire::writing_ms(5000, 0, 100, 100, 0) == 5000);
+    CHECK(wire::writing_ms(5000, 0, 0, 0, 0) == 0);
+    // "Paris" and the end come together, which is no speed at all.
+    CHECK(wire::writing_ms(5000, 1.5, 2, 0, 1) == 0);
+}
+
+TEST(a_reply_handed_over_whole_was_written_before_it_was_seen) {
+    // KoboldCpp keeps gpt-oss's thinking and its answer until both are there,
+    // which was 700 tokens a second. A call that comes whole is the same.
+    CHECK(wire::writing_ms(600, 50, 76, 0, 3) == 600);
+    CHECK(wire::writing_ms(272, 0.7, 22, 0, 2) == 272);
+    // With the thinking before it shown as it came, the clock was running.
+    CHECK(wire::writing_ms(4600, 4500, 540, 0, 40) == 4500);
+    // A short one that came a token at a time.
+    CHECK(wire::writing_ms(300, 90, 12, 0, 4) == 90);
+    // The thinking counted and not shown, and then a call in one piece.
+    CHECK(wire::writing_ms(5000, 1, 130, 100, 1) == 5000);
+}
+
+TEST(what_a_server_leaves_on_the_name_of_a_call_is_not_part_of_it) {
+    // An expert's tools are text, in the order they were written, and those
+    // of a program that asks this one for an answer are what it sent.
+    OpenChat asked;
+    asked.tools_text = R"([{"type":"function","function":{"name":"write_file"}},
+                           {"type":"function","function":{"name":"to_json"}}])";
+    OpenChat sent;
+    sent.tools = json::parse(asked.tools_text);
+    for (const OpenChat& one : {asked, sent}) {
+        for (const char* name : {"write_file", "write_filejson", "write_fileJSON", "functions.write_file",
+                                 "functions.write_filejson", "write_file<|channel|>commentary", "write_filecommentary json",
+                                 "write_file <|constrain|>json", "write_filecode"}) {
+            CHECK_EQ(wire::function_called(name, one), std::string("write_file"));
+        }
+        CHECK_EQ(wire::function_called("to_json", one), std::string("to_json"));
+        CHECK_EQ(wire::function_called("to_jsonjson", one), std::string("to_json"));
+        // One that is not on offer is what the model called it.
+        for (const char* name : {"read_file", "write_files", "write_file_json", "functions.read_filejson", "json", ""}) {
+            CHECK_EQ(wire::function_called(name, one), std::string(name));
+        }
+    }
+    CHECK_EQ(wire::function_called("write_filejson", OpenChat{}), std::string("write_filejson"));
+}
+
+TEST(a_server_that_could_not_read_a_reply_is_told_from_one_that_would_not_be_asked) {
+    CHECK(wire::gave_up_on_reply("The model produced output that does not match the expected peg-native format"));
+    CHECK(wire::gave_up_on_reply("error parsing tool call: raw='{\"path\": }', err=invalid character '}'"));
+    CHECK(wire::gave_up_on_reply("invalid tool call arguments for \"write_file\": invalid character 'x'"));
+    CHECK(!wire::gave_up_on_reply("tools is not supported in this version"));
+    CHECK(!wire::gave_up_on_reply("Requested tokens (9000) exceed context window of 8192"));
+    CHECK(!wire::gave_up_on_reply(""));
 }
 
 TEST(a_picture_counts_toward_the_token_estimate) {
@@ -254,6 +330,16 @@ TEST(a_picture_counts_toward_the_token_estimate) {
     const int without = wire::estimate_tokens(messages);
     messages.back().images = {{"image/png", "x"}};
     CHECK(wire::estimate_tokens(messages) >= without + 1500);
+
+    // As a picture, and not as the text it is sent as.
+    OpenChat asked;
+    asked.messages = json::array({json{{"role", "user"}, {"content", "What is this?"}}});
+    const int plain = wire::estimate_offered(asked);
+    asked.messages[0]["content"] =
+        json::array({json{{"type", "text"}, {"text", "What is this?"}},
+                     json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64," + std::string(300000, 'A')}}}}});
+    CHECK(wire::estimate_offered(asked) >= plain + 1500);
+    CHECK(wire::estimate_offered(asked) <= plain + 2000);
 }
 
 TEST(a_chat_completions_request_keeps_the_system_message_in_line) {
@@ -295,6 +381,114 @@ TEST(an_unbounded_chat_completions_reply_names_no_limit) {
     const json body = openai(conversation(), params);
     CHECK(!body.contains("max_tokens"));
     CHECK(!body.contains("max_completion_tokens"));
+}
+
+TEST(tools_go_to_a_server_in_the_order_they_were_written) {
+    crucible::OpenChat offered;
+    offered.messages = json::parse(R"([{"role": "system", "content": "Be brief."},
+        {"role": "user", "content": [{"type": "text", "text": "What is this?"}, {"type": "media_marker"}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "write_file", "arguments": "{\"path\": \"a\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Wrote a"}])");
+    offered.tools_text = R"([{"type":"function","function":{"name":"write_file","parameters":{"type":"object",)"
+                         R"("properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}])";
+    offered.parallel_tool_calls = false;
+    const std::vector<ChatMessage> none;
+    const ModelParams              params;
+    const ChatRequest              request{none, params, ""};
+    const auto                     body = [&](const Quirks& quirks = {}) {
+        return wire::openai_body("served", request, {}, quirks, {}, &offered);
+    };
+    // The path before the contents, which is not the order of the alphabet.
+    CHECK(body().find(offered.tools_text) != std::string::npos);
+    json asked = json::parse(body());
+    CHECK_EQ(asked["tools"].size(), std::size_t{1});
+    CHECK_EQ(asked["tool_choice"], json("auto"));
+    CHECK_EQ(asked["parallel_tool_calls"], json(false));
+    // The conversation as it is, calls and what came of them, but for the
+    // picture, which is a line that says there was one.
+    CHECK_EQ(asked["messages"].size(), std::size_t{4});
+    CHECK_EQ(asked["messages"][1]["content"], json("What is this?\n\n[A picture this model was not sent]"));
+    CHECK_EQ(asked["messages"][2], offered.messages[2]);
+    CHECK_EQ(asked["messages"][3], offered.messages[3]);
+
+    // One it must call is named, unless the server has said it cannot be.
+    offered.must_call = "write_file";
+    asked             = json::parse(body());
+    CHECK_EQ(asked["tool_choice"]["function"]["name"], json("write_file"));
+    Quirks quirks;
+    quirks.no_named_tool = true;
+    asked                = json::parse(body(quirks));
+    CHECK_EQ(asked["tool_choice"], json("auto"));
+
+    // Nothing is said of tools in a round that is offered none.
+    offered.tool_choice = "none";
+    asked               = json::parse(body());
+    CHECK(!asked.contains("tools") && !asked.contains("tool_choice") && !asked.contains("parallel_tool_calls"));
+    offered.tool_choice = "auto";
+    offered.tools_text.clear();
+    CHECK(!json::parse(body()).contains("tools"));
+}
+
+TEST(a_prompt_that_does_not_fit_is_known_in_every_servers_words) {
+    // As each of them says it of 4599 tokens for a context of 2048.
+    for (const char* said : {
+             "request (4599 tokens) exceeds the available context size (2048 tokens), try increasing it",
+             "the prompt does not fit in the context window",
+             "Sequence 3 with 4599 tokens exceeds the total KV cache capacity of 2048 tokens.",
+             "The prompt has 4599 tokens, but the model takes at most 2048, prompt and answer (`--max-model-len`).",
+             "Prompt length 4597 exceeds the available context size of 2048 tokens (this model's maximum context length)",
+             "litert_lm._ffi.LiteRtLmError: RESOURCE_EXHAUSTED: Input token ids are too long. Exceeding the maximum "
+             "number of tokens allowed: 4599 >= 2048",
+             "This model's maximum context length is 2048 tokens. However, your prompt contains at least 2049 input "
+             "tokens, which exceeds this limit even without any output tokens.",
+             "Requested token count exceeds the model's maximum context length. You requested a total of 3009 tokens: "
+             "1109 tokens from the input messages and 1900 tokens for the completion.",
+             "Input length (4579) must be smaller than the model context length (2048).",
+             "The prompt is 4599 tokens long, and the context length is 2048",
+             // And as the providers do.
+             "prompt is too long: 208310 tokens > 200000 maximum",
+             "This model's maximum prompt length is 131072 but the request contains 204800 tokens.",
+             "Please reduce the length of the messages or completion.",
+             "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+             "Prompt is too long: 9101 tokens exceeds the configured maximum context length of 8192 tokens.",
+         }) {
+        if (!wire::over_context(said)) {
+            harness::report_failure(__FILE__, __LINE__, std::string("not known to be too long: ") + said);
+        }
+    }
+    CHECK(!wire::over_context("This model does not support tools"));
+    CHECK(!wire::over_context("max_tokens must be at least 1"));
+    CHECK(!wire::over_context(""));
+    // Names that have the words in them: MAX, of fields it does not know.
+    CHECK(!wire::over_context("1 validation error for CreateChatCompletionRequest\nrepetition_context_size\n"
+                              "  Extra inputs are not permitted [type=extra_forbidden, input_value=64, input_type=int]"));
+
+    CHECK_EQ(wire::largest_number("request (4599 tokens) exceeds the available context size (2048 tokens)"), 4599);
+    CHECK_EQ(wire::largest_number("Input length (4579) must be smaller than the model context length (2048)."), 4579);
+    CHECK_EQ(wire::largest_number("the prompt does not fit in the context window"), 0);
+    CHECK_EQ(wire::largest_number("at 99999999999999999999999"), 1'000'000'000);
+
+    // Two of them say so in a stream that began as if all were well, one as an
+    // object and one as text.
+    CHECK_EQ(wire::parse_openai(R"({"error":{"message":"Sequence 3 with 4599 tokens exceeds","code":null}})").error,
+             std::string("Sequence 3 with 4599 tokens exceeds"));
+    CHECK_EQ(wire::parse_openai(R"({"error": "Input token ids are too long."})").error,
+             std::string("Input token ids are too long."));
+}
+
+TEST(only_a_server_that_takes_no_tools_is_not_offered_them_again) {
+    for (const char* said : {"registry.ollama.ai/library/gemma3:270m does not support tools", "tools param requires --jinja flag",
+                             "\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set",
+                             "Please launch the api_server with --tool-call-parser if you want to use tool.",
+                             "This model takes no tools: they are not supported here"}) {
+        CHECK(wire::takes_no_tools(said));
+    }
+    // These are about what was asked, and the next request asks something else.
+    for (const char* said : {"Conversation roles must alternate (chat template)", "invalid arguments in a tool call",
+                             "tool_choice names no tool that was offered", "images are not supported", ""}) {
+        CHECK(!wire::takes_no_tools(said));
+    }
 }
 
 TEST(a_quirk_reshapes_a_chat_completions_request) {
@@ -440,6 +634,39 @@ TEST(a_chat_completions_stream_reports_usage_from_the_chunk_with_no_choices) {
         R"({"choices":[],"usage":{"prompt_tokens":25,"completion_tokens":7,"total_tokens":32}})");
     CHECK_EQ(event.input_tokens, 25);
     CHECK_EQ(event.output_tokens, 7);
+    CHECK_EQ(event.thought, -1);
+    CHECK_EQ(wire::parse_openai(R"({"choices":[],"usage":{"prompt_tokens":25,"completion_tokens":70,
+        "completion_tokens_details":{"reasoning_tokens":61}}})").thought, 61);
+}
+
+TEST(a_call_is_read_in_every_shape_a_server_sends_one) {
+    // Its name first and its arguments in pieces, as OpenAI does.
+    const auto first = wire::parse_openai(R"({"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c9","type":"function",
+        "function":{"name":"read_file","arguments":""}}]}}]})");
+    CHECK_EQ(first.calls.size(), std::size_t{1});
+    if (!first.calls.empty()) {
+        CHECK_EQ(first.calls[0].index, 1);
+        CHECK_EQ(first.calls[0].id, std::string("c9"));
+        CHECK_EQ(first.calls[0].name, std::string("read_file"));
+        CHECK(first.calls[0].arguments.empty());
+    }
+    const auto more = wire::parse_openai(
+        R"({"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"pa"}}]}}]})");
+    CHECK(more.calls.size() == 1 && more.calls[0].name.empty() && more.calls[0].arguments == "{\"pa");
+    // Whole, two at once and not numbered, with the arguments as they are.
+    const auto whole = wire::parse_openai(R"({"choices":[{"delta":{"content":null,"tool_calls":[
+        {"id":"a","function":{"name":"one","arguments":{"path":"x"}}},
+        {"id":"b","function":{"name":"two","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})");
+    CHECK_EQ(whole.calls.size(), std::size_t{2});
+    if (whole.calls.size() == 2) {
+        CHECK_EQ(whole.calls[0].arguments, std::string(R"({"path":"x"})"));
+        CHECK_EQ(whole.calls[1].index, 1);
+    }
+    CHECK_EQ(whole.stop, std::string("tool_calls"));
+    // And with an answer that did not stream.
+    const auto answered = wire::parse_reply("openai", R"({"choices":[{"message":{"content":null,
+        "tool_calls":[{"id":"a","type":"function","function":{"name":"one","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})");
+    CHECK(answered.size() == 1 && answered[0].calls.size() == 1 && answered[0].calls[0].name == "one");
 }
 
 TEST(a_chat_completions_refusal_is_read_in_both_its_shapes) {
@@ -520,6 +747,36 @@ TEST(a_reply_that_came_whole_is_read_as_its_stream_would_have_been) {
 }
 
 // --- learning what a provider takes ----------------------------------------
+
+TEST(a_server_here_that_takes_no_field_it_does_not_know_is_asked_without) {
+    ModelParams params;
+    Quirks      quirks;
+    quirks.local_sampling = true;
+    json sent = openai(conversation(), params, quirks);
+    for (const char* field : {"top_k", "min_p", "repetition_penalty", "repeat_penalty", "repeat_last_n", "repetition_context_size"}) {
+        CHECK(sent.contains(field));
+    }
+    // MAX: the penalty by one name, and no window for it.
+    const char* const names = "3 validation errors for CreateChatCompletionRequest\nrepeat_last_n\n  Extra inputs are not "
+                              "permitted [type=extra_forbidden, input_value=64, input_type=int]\nrepeat_penalty\n  Extra inputs "
+                              "are not permitted\nrepetition_context_size\n  Extra inputs are not permitted";
+    CHECK(wire::adapt(quirks, "openai", names));
+    CHECK(quirks.one_penalty && quirks.local_sampling);
+    CHECK(!wire::adapt(quirks, "openai", names));
+    sent = openai(conversation(), params, quirks);
+    CHECK(sent.contains("repetition_penalty") && sent.contains("top_k") && sent.contains("min_p"));
+    CHECK(!sent.contains("repeat_penalty") && !sent.contains("repeat_last_n") && !sent.contains("repetition_context_size"));
+    // One that has no such settings at all.
+    CHECK(wire::adapt(quirks, "openai", "Unexpected fields in the request: {'min_p', 'repetition_penalty', 'top_k'}"));
+    CHECK(!quirks.local_sampling);
+    sent = openai(conversation(), params, quirks);
+    CHECK(sent.contains("temperature") && !sent.contains("repetition_penalty") && !sent.contains("top_k"));
+    // A value it does not take is the user's to put right.
+    Quirks other;
+    other.local_sampling = true;
+    CHECK(!wire::adapt(other, "openai", "top_k must be 0 (disable), or at least 1, got -7."));
+    CHECK(other.local_sampling && !other.one_penalty);
+}
 
 TEST(a_refused_field_is_learned_once) {
     Quirks quirks;
@@ -668,6 +925,10 @@ TEST(a_model_whose_provider_will_not_say_is_known_by_name_or_not_at_all) {
     CHECK_EQ(wire::known_context("anthropic/claude-sonnet-4.6"), 1000000);
     CHECK_EQ(wire::known_context("claude-haiku-4-5-20251001"), 200000);
     CHECK_EQ(wire::known_context("anthropic/claude-opus-4.5"), 200000);
+    CHECK_EQ(wire::known_context("claude-opus-4-1-20250805"), 200000);
+    CHECK_EQ(wire::known_context("claude-sonnet-4-20250514"), 200000);
+    CHECK_EQ(wire::known_context("claude-opus-4-8"), 1000000);
+    CHECK_EQ(wire::known_context("anthropic/claude-opus-5.6"), 1000000);
     CHECK_EQ(wire::known_context("grok-4.7"), 500000);
     CHECK_EQ(wire::known_context("grok-4.3-latest"), 1000000);
     // A retired name, answered now by the model that replaced it.
@@ -699,9 +960,32 @@ TEST(a_models_facts_are_asked_of_whoever_says_them) {
 TEST(a_token_estimate_errs_high) {
     // Dropping history that would have fit costs a little context. Sending
     // more than fits costs the whole request.
-    const std::vector<ChatMessage> messages = {{"user", std::string(3000, 'a')}};
-    CHECK(wire::estimate_tokens(messages) >= 1000);
+    struct Text {
+        const char* once;
+        int         least, most;   // what the tokenizers of Qwen 3, Gemma 4, LFM2.5, Llama 3.2 and ERNIE 4.5 make of it said a hundred times
+    };
+    const Text texts[] = {
+        {"The river runs past the old mill and on to the sea. ", 1301, 1301},
+        {"    for (std::size_t i = 0; i < words.size(); ++i) {\n        total += words[i].length();\n    }\n", 3100, 3700},
+        {"{\"path\": \"src/app.js\", \"line\": 12, \"text\": \"const total = 0;\"}\n", 2500, 2900},
+        {"123.45,678.90\n", 800, 1401},
+        {"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\n", 4400, 6001},
+        {"Der Fluss flie\xC3\x9Ft an der alten M\xC3\xBChle vorbei und weiter bis zum Meer. ", 1601, 2201},
+        {"\xE6\xB2\xB3\xE6\xB0\xB4\xE6\xB5\x81\xE8\xBF\x87\xE6\x97\xA7\xE7\xA3\xA8\xE5\x9D\x8A\xEF\xBC\x8C"
+         "\xE4\xB8\x80\xE7\x9B\xB4\xE6\xB5\x81\xE5\x90\x91\xE5\xA4\xA7\xE6\xB5\xB7\xE3\x80\x82", 1100, 1500},
+    };
+    for (const Text& text : texts) {
+        std::string often;
+        for (int i = 0; i < 100; ++i) {
+            often += text.once;
+        }
+        const int guess = wire::estimate_text(often);
+        CHECK(guess >= std::max(text.least, text.most * 9 / 10));
+        CHECK(guess <= text.most * 5 / 4);
+    }
+    CHECK(wire::estimate_tokens({{"user", std::string(3000, 'a')}}) >= 600);
     CHECK(wire::estimate_tokens({}) > 0);
+    CHECK_EQ(wire::estimate_text(""), 0);
 }
 
 // --- the hub ---------------------------------------------------------------

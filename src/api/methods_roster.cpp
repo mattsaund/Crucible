@@ -14,6 +14,7 @@
 #include "crucible/llm/reasoning.hpp"
 #include "crucible/llm/remote_model.hpp"
 #include "crucible/routing/expert.hpp"
+#include "crucible/runner/server.hpp"
 #include "crucible/util/format.hpp"
 
 namespace crucible::api {
@@ -125,7 +126,8 @@ Reply reasoning_profile(const json& params, const Scene& scene) {
             profile = remote::provider_profile(*provider, seat.model, settled);
         }
     } else if (!seat.path.empty()) {
-        profile = reasoning::of_local_model(seat.path);
+        const runner::Runner* runs = runner::choose_for(seat.path, seat.runtime, scene.config.runtimes);
+        profile = reasoning::of_local_model(seat.path, runs == nullptr || runs->source == runner::Source::BuiltIn);
     }
     json out            = reasoning::to_json(profile);
     out["expert"]       = id;

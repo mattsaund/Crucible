@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "crucible/llm/decode.hpp"
 #include "crucible/util/gguf.hpp"
 
 namespace crucible {
@@ -32,19 +33,18 @@ constexpr std::uint64_t kKvElementBytes = 2;
 /// convolution window and the SSM state as f32.
 constexpr std::uint64_t kStateElementBytes = 4;
 
-/// What one card needs beyond the weights and the cache, before the logits.
+/// What one card works in beyond the masks and the scores.
 ///
-/// Two things, and the second is the larger. The compute buffer llama.cpp
-/// reserves and reports is 130 MiB for a 48-block model with a 2048-wide
-/// embedding at a batch of 512. What it does not report is what CUDA itself
-/// takes once the graph runs -- cuBLAS workspaces, graph capture, the driver's
-/// own bookkeeping -- which on the same model measured between 150 and 450 MB
-/// per card, most on the card doing the most work.
+/// Two things, and the second is the larger. The rest of the compute buffer
+/// llama.cpp reserves and reports is 130 MiB for a 48-block model with a
+/// 2048-wide embedding at a batch of 512. What it does not report is what CUDA
+/// itself takes once the graph runs -- cuBLAS workspaces, graph capture, the
+/// driver's own bookkeeping -- which on the same model measured between 150
+/// and 450 MB per card, most on the card doing the most work.
 ///
 /// So this is 512 MiB: enough for both, on the evidence. It is the only
 /// allowance in this file; everything else is read from the header.
 constexpr std::uint64_t kActivationAllowance = 512ULL * 1024 * 1024;
-
 
 /// One unsigned value, or the per-layer list of them.
 ///
@@ -63,6 +63,12 @@ std::uint64_t first_or(const std::vector<std::uint64_t>& values, std::uint64_t f
 /// Cells of cache for `tokens`: llama.cpp pads a cache to a multiple of 256.
 std::uint64_t padded_cells(std::uint64_t tokens) {
     return (tokens + 255) / 256 * 256;
+}
+
+/// The most tokens a card computes at once: Batch, up to llama.cpp's 512. See
+/// context_params_for in model_host.cpp.
+std::uint64_t micro_batch(int n_batch) {
+    return static_cast<std::uint64_t>(std::clamp(n_batch, 1, 512));
 }
 
 /// Which blocks attend through a sliding window, as llama.cpp decides it.
@@ -89,11 +95,11 @@ std::vector<bool> sliding_blocks(const gguf::File& gguf, const std::string& arch
 
     std::uint64_t every = 0;
     if (stated != nullptr) {
-        const std::vector<std::uint64_t> stated = unsigned_values(gguf, key);
-        if (stated.empty()) {
+        const std::vector<std::uint64_t> values = unsigned_values(gguf, key);
+        if (values.empty()) {
             return sliding;
         }
-        every = stated.front();
+        every = values.front();
     } else {
         static constexpr std::pair<std::string_view, std::uint64_t> kDefaults[] = {
             {"gpt-oss", 2}, {"gemma2", 2}, {"gemma3", 6}, {"cohere2", 4},
@@ -136,6 +142,48 @@ std::int64_t block_of(std::string_view name, std::string_view& suffix) {
     return std::strtoll(digits.c_str(), nullptr, 10);
 }
 
+/// The tables a model looks its input up in, all of which llama.cpp keeps in
+/// system memory: the ones it lists as LLM_TENSOR_LAYER_INPUT.
+bool is_input_table(std::string_view name) {
+    return name == "token_embd.weight" || name == "position_embd.weight" || name == "token_types.weight"
+        || name == "per_layer_token_embd.weight";
+}
+
+/// Whether a block's tensor is one of the projections it attends with. A
+/// normalization weight is not: attn_norm is on blocks that never attend at
+/// all -- LFM2 puts one on every short-convolution block -- and treating that
+/// as attention would invent a cache for two blocks in three. The last two
+/// lines are DeepSeek's latent attention, in pieces.
+bool is_projection(std::string_view suffix) {
+    static constexpr std::string_view kProjections[] = {
+        "attn_k.weight",   "attn_v.weight",   "attn_q.weight",         "attn_qkv.weight",
+        "attn_q_a.weight", "attn_q_b.weight", "attn_kv_a_mqa.weight",
+        "attn_k_b.weight", "attn_v_b.weight", "attn_kv_b.weight",
+    };
+    return std::find(std::begin(kProjections), std::end(kProjections), suffix) != std::end(kProjections);
+}
+
+/// Which blocks keep a cache of their own, as llama.cpp decides it, rather
+/// than attend over an earlier one's. A file says so as a map from each block
+/// to the one whose cache it reads, or as a number of blocks at the end that
+/// have none; Gemma 3n says nothing, and llama.cpp counts its first twenty.
+std::vector<bool> caching_blocks(const gguf::File& gguf, const std::string& arch, std::size_t layers) {
+    std::vector<bool> caching(layers, true);
+    const std::vector<std::uint64_t> sources = unsigned_values(gguf, arch + ".attention.kv_source_map");
+    if (sources.size() == layers) {
+        for (std::size_t i = 0; i < layers; ++i) {
+            caching[i] = sources[i] == i;
+        }
+        return caching;
+    }
+    const std::uint64_t shared = first_or(unsigned_values(gguf, arch + ".attention.shared_kv_layers"), 0);
+    const std::size_t   from   = arch == "gemma3n" ? 20 : layers - std::min<std::size_t>(shared, layers);
+    for (std::size_t i = from; i < layers; ++i) {
+        caching[i] = false;
+    }
+    return caching;
+}
+
 /// What one block of the model looks like, gathered from its tensors.
 struct BlockTensors {
     std::uint64_t weights = 0;
@@ -156,16 +204,21 @@ struct BlockTensors {
 
 }  // namespace
 
-std::uint64_t ModelShape::sliding_cells(int n_ctx, int n_batch, bool window_cache, int sequences) const {
+std::uint64_t ModelShape::sliding_cells(int n_ctx, int n_batch, bool window_cache, int sequences,
+                                        bool own_caches) const {
     if (!window_cache || window == 0 || n_ctx <= 0) {
         return 0;
     }
     // llama.cpp's own sizing: a window for each sequence and one micro-batch
     // past them, which is at most 512 tokens, padded -- and never more than
-    // the context.
-    const auto batch   = std::min<std::uint64_t>(static_cast<std::uint64_t>(std::max(1, n_batch)), 512);
-    const auto windows = static_cast<std::uint64_t>(window) * static_cast<std::uint64_t>(std::max(1, sequences));
-    return padded_cells(std::min(padded_cells(static_cast<std::uint64_t>(n_ctx)), windows + batch));
+    // the context. A cache of its own for each sequence is a window and a
+    // micro-batch as many times over.
+    const auto shared = static_cast<std::uint64_t>(std::max(1, sequences));
+    if (own_caches) {
+        return sliding_cells(std::max(1, n_ctx / std::max(1, sequences)), n_batch, true, 1) * shared;
+    }
+    return padded_cells(std::min(padded_cells(static_cast<std::uint64_t>(n_ctx)),
+                                 static_cast<std::uint64_t>(window) * shared + micro_batch(n_batch)));
 }
 
 std::uint64_t ModelShape::kv_bytes(int n_ctx, std::uint64_t sliding) const {
@@ -195,24 +248,37 @@ std::uint64_t ModelShape::unit_bytes(std::size_t index, int n_ctx, std::uint64_t
     return unit.weights + unit.state + unit.kv_per_token * kept;
 }
 
-std::uint64_t ModelShape::logit_bytes(int n_batch) const {
-    const auto batch = static_cast<std::uint64_t>(std::max(1, n_batch));
-    return static_cast<std::uint64_t>(vocab) * batch * sizeof(float);
+std::uint64_t ModelShape::logit_bytes(int sequences) const {
+    return static_cast<std::uint64_t>(vocab) * static_cast<std::uint64_t>(outputs_at_once(sequences)) * sizeof(float);
 }
 
-std::uint64_t ModelShape::compute_bytes(int n_batch) const {
-    return kActivationAllowance + logit_bytes(n_batch);
+std::uint64_t ModelShape::mask_bytes(int n_ctx, int n_batch, std::uint64_t sliding, bool flash) const {
+    if (n_ctx <= 0 || kv_per_token == 0) {
+        return 0;   // no cache to attend over
+    }
+    const std::uint64_t whole = padded_cells(static_cast<std::uint64_t>(n_ctx));
+    const std::uint64_t kept  = sliding_kv_per_token == 0 ? 0 : sliding > 0 ? std::min(sliding, whole) : whole;
+    const std::uint64_t rows  = micro_batch(n_batch);
+    if (flash) {
+        return (whole + kept) * rows * 2;
+    }
+    return (whole + kept + whole * heads) * rows * sizeof(float);
+}
+
+std::uint64_t ModelShape::working_bytes(int n_ctx, int n_batch, std::uint64_t sliding, bool flash,
+                                        int copies) const {
+    // Only what the graph is given is kept several times over. The scores the
+    // heads write without flash attention are the graph's own.
+    const std::uint64_t once  = mask_bytes(n_ctx, n_batch, sliding, flash);
+    const std::uint64_t masks = mask_bytes(n_ctx, n_batch, sliding, true) * (flash ? 1 : 2);
+    return kActivationAllowance + once + masks * static_cast<std::uint64_t>(std::max(1, copies) - 1);
 }
 
 std::uint64_t ModelShape::resident_bytes(int n_ctx, std::uint64_t sliding) const {
     // The input embedding is deliberately left in: this is what the model
     // costs, and the caller that cares which side of the bus it lands on
     // subtracts host_weights itself.
-    return weights + kv_bytes(n_ctx, sliding) + state_bytes();
-}
-
-std::uint64_t ModelShape::total_bytes(int n_ctx, int n_batch, std::uint64_t sliding) const {
-    return resident_bytes(n_ctx, sliding) + compute_bytes(n_batch);
+    return weights + tied_weights + kv_bytes(n_ctx, sliding) + state_bytes();
 }
 
 namespace {
@@ -239,13 +305,20 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
         return shape;
     }
 
+    shape.arch     = arch;
+    shape.in_parts = first_or(unsigned_values(gguf, "split.count"), 1) > 1;
+
     const auto key = [&arch](const char* suffix) { return arch + "." + suffix; };
 
     const std::uint64_t layers = first_or(unsigned_values(gguf, key("block_count")), 0);
     const std::uint64_t embd   = first_or(unsigned_values(gguf, key("embedding_length")), 0);
-    const std::uint64_t heads  = first_or(unsigned_values(gguf, key("attention.head_count")), 0);
-    const std::vector<std::uint64_t> kv_heads =
-        unsigned_values(gguf, key("attention.head_count_kv"));
+    const std::vector<std::uint64_t> all_heads = unsigned_values(gguf, key("attention.head_count"));
+    const std::uint64_t heads  = first_or(all_heads, 0);
+    // As many as the heads where the file does not say, as Pythia's do not.
+    std::vector<std::uint64_t> kv_heads = unsigned_values(gguf, key("attention.head_count_kv"));
+    if (kv_heads.empty()) {
+        kv_heads = all_heads;
+    }
 
     // Where a model states its head dimensions, use them. Deriving them as
     // embedding / heads is only right when the two happen to divide evenly,
@@ -256,6 +329,10 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
                  heads > 0 ? embd / heads : 0);
     const std::uint64_t value_len =
         first_or(unsigned_values(gguf, key("attention.value_length")), key_len);
+    // Latent attention (DeepSeek's MLA) caches one compressed row a token,
+    // which llama.cpp keeps as the keys. There are no values to keep.
+    const bool latent = first_or(unsigned_values(gguf, key("attention.key_length_mla")), 0) > 0
+                     && first_or(unsigned_values(gguf, key("attention.value_length_mla")), 0) > 0;
     const std::uint64_t ssm_inner = first_or(unsigned_values(gguf, key("ssm.inner_size")), 0);
     const std::uint64_t ssm_state = first_or(unsigned_values(gguf, key("ssm.state_size")), 0);
 
@@ -265,6 +342,7 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
     const std::uint64_t window = first_or(unsigned_values(gguf, key("attention.sliding_window")), 0);
     const std::vector<bool> sliding =
         window > 0 ? sliding_blocks(gguf, arch, layers) : std::vector<bool>(layers, false);
+    const std::vector<bool> caching = caching_blocks(gguf, arch, layers);
 
     // A looped model, Inkling 2 Mini's inkling2_loop: blocks [start, end) run
     // `count` times. llama.cpp counts every pass after the first as layers of
@@ -281,6 +359,8 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
     };
 
     shape.layers  = static_cast<std::uint32_t>(layers);
+    shape.heads   = all_heads.empty() ? 0
+                                      : static_cast<std::uint32_t>(*std::max_element(all_heads.begin(), all_heads.end()));
     shape.window  = static_cast<std::uint32_t>(window);
     shape.trained = static_cast<std::uint32_t>(
         std::min<std::uint64_t>(first_or(unsigned_values(gguf, key("context_length")), 0),
@@ -305,6 +385,8 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
     // of cache that is never allocated.
     std::vector<BlockTensors> blocks(layers);
     std::uint64_t output_weights = 0;
+    std::uint64_t embedding      = 0;
+    bool          own_output     = false;
 
     for (const gguf::Tensor& tensor : gguf.tensors()) {
         const std::string_view name(tensor.name);
@@ -317,37 +399,34 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
         std::string_view suffix;
         const std::int64_t block = block_of(name, suffix);
         if (block < 0 || block >= static_cast<std::int64_t>(layers)) {
-            if (name == "token_embd.weight") {
+            if (is_input_table(name)) {
                 // Never offloaded, whatever n_gpu_layers says. See
                 // ModelShape::host_weights.
                 shape.host_weights += size;
             } else {
                 output_weights += size;
             }
+            embedding  = name == "token_embd.weight" ? size : embedding;
+            own_output = own_output || name == "output.weight";
             continue;
         }
 
         BlockTensors& into = blocks[static_cast<std::size_t>(block)];
         into.weights += size;
 
-        // Only a projection counts as attention. A normalization weight is
-        // named attn_norm on blocks that never attend at all -- LFM2 puts one
-        // on every short-convolution block -- and treating that as attention
-        // would invent a cache for two blocks in three.
-        if (suffix == "attn_k.weight" || suffix == "attn_v.weight" ||
-            suffix == "attn_q.weight" || suffix == "attn_qkv.weight") {
+        if (is_projection(suffix)) {
             into.has_projection = true;
             // ne[1] of the K projection is n_head_kv * head_dim -- the cached
             // width per token, read without needing either factor.
-            if (suffix == "attn_k.weight" && ne != nullptr) {
+            if (suffix == "attn_k.weight") {
                 into.k_width = static_cast<std::uint64_t>(ne[1]);
-            } else if (suffix == "attn_v.weight" && ne != nullptr) {
+            } else if (suffix == "attn_v.weight") {
                 into.v_width = static_cast<std::uint64_t>(ne[1]);
             }
         }
         if (suffix.substr(0, 4) == "ssm_") {
             into.has_recurrent = true;
-            if (suffix == "ssm_conv1d.weight" && ne != nullptr) {
+            if (suffix == "ssm_conv1d.weight") {
                 into.conv_width    = static_cast<std::uint64_t>(ne[0]);
                 into.conv_channels = static_cast<std::uint64_t>(ne[1]);
             }
@@ -363,7 +442,8 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
             kv_heads.size() == 1
                 ? kv_heads.front()
                 : (index < kv_heads.size() ? kv_heads[static_cast<std::size_t>(index)] : 0);
-        return count * (key_len + value_len) * kKvElementBytes;
+        return caching[static_cast<std::size_t>(index)] ? count * (key_len + (latent ? 0 : value_len)) * kKvElementBytes
+                                                        : 0;
     };
 
     const bool have_tensors =
@@ -377,11 +457,13 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
             ModelUnit unit;
             unit.weights = block.weights;
 
-            if (block.k_width > 0) {
+            if (!caching[static_cast<std::size_t>(index)]) {
+                shape.shared_caches = shape.shared_caches || block.has_projection;
+            } else if (block.k_width > 0 && !latent) {
                 unit.kv_per_token = (block.k_width + block.v_width) * kKvElementBytes;
             } else if (block.has_projection && !block.has_recurrent) {
-                // A fused QKV projection: the widths are not separable from the
-                // tensor, so fall back to what the header states.
+                // A fused QKV projection, or a latent one: the widths are not
+                // in the tensors, so fall back to what the header states.
                 unit.kv_per_token = stated_kv(index);
             }
 
@@ -410,7 +492,8 @@ ModelShape parse_model_shape(const std::filesystem::path& file) {
             shape.sliding_kv_per_token += unit.sliding ? unit.kv_per_token : 0;
             shape.units.push_back(unit);
         }
-        shape.units.push_back(ModelUnit{output_weights, 0, 0, false});
+        shape.tied_weights = own_output ? 0 : embedding;
+        shape.units.push_back(ModelUnit{output_weights + shape.tied_weights, 0, 0, false});
     } else {
         // A file with metadata but no tensor table. Nothing here can be placed
         // layer by layer, so `units` stays empty and the split falls back to

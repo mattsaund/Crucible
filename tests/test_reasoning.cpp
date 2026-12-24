@@ -12,11 +12,21 @@
 // DeepSeek R1's opens a thinking block at the start of every reply.
 #include "test_helpers.hpp"
 
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <mutex>
+#include <string>
+#include <vector>
+
 #include <nlohmann/json.hpp>
 
+#include "crucible/llm/batch_chat.hpp"
+#include "crucible/llm/loaded_model.hpp"
 #include "crucible/llm/open_chat.hpp"
 #include "crucible/llm/reasoning.hpp"
 #include "crucible/llm/remote_model.hpp"
+#include "scripted_model.hpp"
 
 namespace {
 
@@ -118,6 +128,25 @@ constexpr const char* kOpens = R"({%- for message in messages -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|Assistant|><think>\n' -}}{%- endif -%})";
 
+/// Gemma 4's way of writing a turn, which is not one llama.cpp's own list of
+/// formats knows. `<say>` is this one's own, so that a script can tell a
+/// prompt written with it from any other.
+constexpr const char* kUnlisted = R"({%- for message in messages -%}
+{{- '<|turn>' + message.role + '\n' + message.content + '<turn|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|turn>model\n<say>' -}}{%- endif -%})";
+
+/// Seed OSS's, which is on that list, and whose thinking stands between
+/// markers of its own.
+constexpr const char* kSeed = R"({%- for message in messages -%}
+{{- '<seed:bos>' + message.role + '\n' -}}
+{%- if message.role == 'assistant' and message.reasoning_content -%}
+{{- '<seed:think>' + message.reasoning_content + '</seed:think>' -}}
+{%- endif -%}
+{{- message.content + '<seed:eos>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<seed:bos>assistant\n' -}}{%- endif -%})";
+
 /// A request's body for `model` at `endpoint`, as `request` and what is
 /// known of the model shape it.
 json body_for(std::string_view endpoint, std::string_view model, std::string_view effort, std::string_view thinking,
@@ -212,6 +241,40 @@ TEST(claudes_models_api_says_which_levels_and_whether_thinking_switches) {
     CHECK(!asked.levels.empty());
     CHECK(asked.thinking == Thinking::Optional);
     CHECK(!asked.thinks_unasked);
+}
+
+TEST(a_claude_is_known_by_its_family_and_version_however_a_gateway_spells_it) {
+    using crucible::reasoning::claude_by_name;
+    struct Case { const char* name; std::size_t levels; Thinking thinking; const char* standard; };
+    for (const Case& one : {Case{"claude-opus-5-6", 5, Thinking::Always, "medium"},
+                            Case{"anthropic/claude-opus-5.6", 5, Thinking::Always, "medium"},
+                            Case{"claude-opus-5-5", 5, Thinking::Always, "medium"},
+                            Case{"claude-opus-5", 5, Thinking::Optional, "high"},
+                            Case{"anthropic/claude-sonnet-5.6:beta", 5, Thinking::Always, "medium"},
+                            Case{"claude-sonnet-5-5", 5, Thinking::Optional, "high"},
+                            Case{"claude-sonnet-5", 5, Thinking::Optional, "high"},
+                            Case{"claude-haiku-5-5", 5, Thinking::Optional, "medium"},
+                            Case{"claude-fable-5-2", 5, Thinking::Always, "high"},
+                            Case{"claude-mythos-preview", 5, Thinking::Always, "high"},
+                            Case{"claude-opus-4-8", 5, Thinking::Optional, "high"},
+                            Case{"anthropic/claude-opus-4.6", 4, Thinking::Optional, "high"},
+                            Case{"claude-sonnet-4-6", 4, Thinking::Optional, "high"},
+                            Case{"claude-opus-4-5-20251101", 3, Thinking::Optional, "high"},
+                            // One newer than this table is like the newest in it.
+                            Case{"claude-opus-6", 5, Thinking::Always, "medium"},
+                            Case{"~anthropic/claude-opus-latest", 5, Thinking::Always, "medium"}}) {
+        const Profile profile = claude_by_name(one.name);
+        CHECK_EQ(profile.levels.size(), one.levels);
+        CHECK_EQ(profile.standard, std::string(one.standard));
+        CHECK(profile.thinking == one.thinking);
+        CHECK(profile.thinks_unasked);
+    }
+    // Before those, a budget to think with, which is only given when asked.
+    for (const char* const name : {"claude-sonnet-4-5-20250929", "claude-haiku-4.5", "claude-opus-4-20250514",
+                                   "claude-3-5-sonnet-20241022"}) {
+        CHECK(!claude_by_name(name).thinks_unasked);
+        CHECK(claude_by_name(name).thinking == Thinking::Optional);
+    }
 }
 
 TEST(models_are_known_by_name_where_nothing_describes_them) {
@@ -366,6 +429,46 @@ TEST(a_template_that_reads_a_word_or_two_gives_its_own_default_for_medium) {
     CHECK(cohere.off_is_none);
 }
 
+TEST(a_server_that_hears_only_an_effort_is_switched_by_one) {
+    // Ollama and LiteRT-LM: nothing said to the template reaches it.
+    crucible::remote::ModelFacts facts;
+    facts.reasoning = crucible::reasoning::from_template(kQwen, false);
+    crucible::remote::Quirks quirks;
+    quirks.effort_switches = true;
+    const auto asked = [&](std::string_view effort, std::string_view thinking) {
+        const json body = body_for("http://127.0.0.1:8090/v1", "m", effort, thinking, facts, quirks);
+        CHECK(!body.contains("chat_template_kwargs"));
+        return body.value("reasoning_effort", std::string());
+    };
+    CHECK_EQ(asked("", "off"), std::string("none"));
+    CHECK_EQ(asked("high", "off"), std::string("none"));
+    CHECK_EQ(asked("", "on"), std::string("medium"));   // on is an effort too
+    CHECK_EQ(asked("", ""), std::string());             // and with several, the one it has is its own
+    // With nothing but the switch, nothing said is on: a template may have it
+    // off until it is told, and the menu says it thinks.
+    facts.reasoning.levels.clear();
+    CHECK_EQ(asked("", ""), std::string("medium"));
+    CHECK_EQ(asked("", "off"), std::string("none"));
+}
+
+TEST(a_model_whose_template_a_server_renders_thinks_unless_it_is_told_not_to) {
+    crucible::remote::ModelFacts facts;
+    facts.reasoning = crucible::reasoning::from_template(kQwen, false);
+    const auto said = [&](std::string_view thinking) {
+        const json body = body_for("http://127.0.0.1:8090/v1", "m", "", thinking, facts);
+        return body.contains("chat_template_kwargs") ? body["chat_template_kwargs"].value("enable_thinking", json()) : json();
+    };
+    CHECK(said("") == json(true));
+    CHECK(said("on") == json(true));
+    CHECK(said("off") == json(false));
+    // One that has no such switch is told nothing, and neither is a server
+    // of the user's own, whose template nobody here has read.
+    facts.reasoning = crucible::reasoning::from_template(kPlain, false);
+    CHECK(said("") == json());
+    facts = {};
+    CHECK(said("") == json());
+}
+
 TEST(a_template_mlx_renders_is_told_only_what_its_variables_can_say) {
     using crucible::reasoning::from_template;
     // A block the template opens is shut by a prompt written here, and by
@@ -452,25 +555,251 @@ TEST(thinking_is_switchable_only_where_the_request_can_say_so) {
     CHECK(settled);
 }
 
-TEST(a_model_here_told_not_to_think_is_asked_through_its_own_template) {
-    using crucible::detail::unthinking_prompt;
+TEST(a_model_here_is_told_how_hard_to_think_in_its_own_templates_words) {
+    using crucible::detail::told_prompt;
     const std::vector<crucible::ChatMessage> messages{{"system", "Be brief."}, {"user", "Hello"}};
+    const auto with = [](const std::string& prompt, const std::string& words) {
+        return prompt.find("Be brief.") != std::string::npos && prompt.find(words) != std::string::npos;
+    };
+    // The level each takes nearest the one asked. None of these reads a
+    // "Reasoning: high" in the system message, which is all they used to get.
+    CHECK(with(told_prompt(kQwen, messages, "low", ""), "Reasoning effort: low"));
+    CHECK(with(told_prompt(kQwen, messages, "max", ""), "Reasoning effort: xhigh"));
+    CHECK(with(told_prompt(kInkling, messages, "low", "on"), "Thinking effort level: 0.2"));
+    CHECK(with(told_prompt(kMuse, messages, "medium", ""), "Reasoning strength: 64"));
+    CHECK(with(told_prompt(kHarmony, messages, "xhigh", ""), "Reasoning: high"));
+    CHECK(with(told_prompt(kDeepSeekFlash, messages, "max", ""), "Beyond maximum"));
+    // And how the reply it asks for starts: inside a thinking block for
+    // DeepSeek R1's, which the model therefore never opens itself.
+    std::string opened;
+    CHECK(with(told_prompt(kOpens, messages, "", "", &opened), "<think>"));
+    CHECK_EQ(opened, std::string("<think>"));
+    CHECK(with(told_prompt(kQwen, messages, "low", "", &opened), "low"));
+    CHECK_EQ(opened, std::string());
+}
+
+TEST(a_model_here_told_not_to_think_is_asked_through_its_own_template) {
+    const std::vector<crucible::ChatMessage> messages{{"system", "Be brief."}, {"user", "Hello"}};
+    const auto told_prompt = [&messages](const std::string& source) {
+        // "off" over whatever effort the box is set to.
+        return crucible::detail::told_prompt(source, messages, "high", "off");
+    };
     // Qwen's writes an empty thinking block, and its effort is left out.
-    const std::string qwen = unthinking_prompt(kQwen, messages);
+    const std::string qwen = told_prompt(kQwen);
     CHECK(qwen.find("Be brief.") != std::string::npos);
     CHECK(qwen.find("<think>\n\n</think>\n\n") != std::string::npos);
     CHECK(qwen.find("Reasoning effort") == std::string::npos);
     // Inkling's is told "none", which is its way of not thinking.
-    const std::string inkling = unthinking_prompt(kInkling, messages);
+    const std::string inkling = told_prompt(kInkling);
     CHECK(inkling.find("Thinking effort level: 0") != std::string::npos);
     CHECK(inkling.find("Thinking effort level: 0.9") == std::string::npos);
     // One that opens a block whatever it is told has it shut after it.
-    const std::string r1 = unthinking_prompt(kOpens, messages);
+    const std::string r1 = told_prompt(kOpens);
     CHECK(r1.size() > 8 && r1.compare(r1.size() - 8, 8, "</think>") == 0);
     // A template that will not write the conversation so leaves the chat's
     // own way of asking.
     const std::string refusing = std::string("{%- if enable_thinking is defined and enable_thinking is false -%}"
                                              "{{- raise_exception('Thinking is always on here') -}}{%- endif -%}")
                                + kPlain;
-    CHECK(unthinking_prompt(refusing, messages).empty());
+    CHECK(told_prompt(refusing).empty());
+}
+
+TEST(a_model_is_asked_through_its_own_template_where_the_list_of_formats_will_not_do) {
+    using crucible::detail::goes_by_its_template;
+    // On llama.cpp's list, with no thinking or with the markers every filter
+    // knows: asked as they always have been.
+    CHECK(!goes_by_its_template(kPlain));
+    CHECK(!goes_by_its_template(kQwen));
+    CHECK(!goes_by_its_template(kHarmony));
+    // Not on it: Gemma 4 was asked "user: Hello", and so were Muse, Inkling
+    // and MiniMax.
+    CHECK(goes_by_its_template(kUnlisted));
+    CHECK(goes_by_its_template(kOpens));
+    // On it, with thinking that was shown as part of the answer.
+    CHECK(goes_by_its_template(kSeed));
+    // One nothing here can read is left to the last resort.
+    CHECK(!goes_by_its_template("{% for message in messages %}{{ message.content }}"));
+    CHECK(!goes_by_its_template(""));
+}
+
+MODEL_TEST(a_model_whose_format_is_not_on_the_list_is_asked_in_it) {
+    ScriptedModel script;
+    script.says          = {"Lost", "</s>", "<say>", "Found"};
+    script.marks         = {"<say>"};
+    script.chat_template = kUnlisted;
+    const Scripted scripted(script, 2);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    CHECK(scripted.model->by_its_template());
+    const std::vector<crucible::ChatMessage> messages{{"system", "Be brief."}, {"user", "Hello"}};
+    // As it is measured, and as a delegator is scored on it.
+    CHECK_EQ(scripted.model->format_chat(messages, true),
+             std::string("<|turn>system\nBe brief.<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\n<say>"));
+    std::string        said;
+    crucible::ChatSink sink;
+    sink.on_text = [&said](std::string_view text) { said += text; };
+    CHECK_EQ(scripted.model->chat(crucible::ChatRequest{messages, scripted.params, {}}, sink).error, std::string());
+    CHECK_EQ(said, std::string("Found"));
+
+    // And in a batch, whose replies its own reader sorts once they are over.
+    said.clear();
+    BatchChat                batch(*scripted.model, 2);
+    const crucible::ChatResult result = batch.chat(messages, scripted.params, sink);
+    CHECK_EQ(result.error, std::string());
+    CHECK_EQ(said, std::string("Found"));
+}
+
+MODEL_TEST(thinking_between_a_models_own_markers_is_told_from_its_answer) {
+    // Special tokens, as Seed's and Cohere's are, which a reply is written
+    // without: the thought ran straight on into the answer.
+    ScriptedModel script;
+    script.says          = {"<seed:think>", "Hm", "</seed:think>", "Paris"};
+    script.special       = {"<seed:think>", "</seed:think>"};
+    script.chat_template = kSeed;
+    const Scripted scripted(script, 2);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    const std::vector<crucible::ChatMessage> messages{{"user", "The capital of France?"}};
+    std::string        said;
+    std::string        thought;
+    crucible::ChatSink sink;
+    sink.on_text      = [&said](std::string_view text) { said += text; };
+    sink.on_reasoning = [&thought](std::string_view text) { thought += text; };
+    CHECK_EQ(scripted.model->chat(crucible::ChatRequest{messages, scripted.params, {}}, sink).error, std::string());
+    CHECK_EQ(said, std::string("Paris"));
+    CHECK_EQ(thought, std::string("Hm"));
+
+    said.clear();
+    thought.clear();
+    {
+        BatchChat batch(*scripted.model, 2);
+        CHECK_EQ(batch.chat(messages, scripted.params, sink).error, std::string());
+    }
+    CHECK_EQ(said, std::string("Paris"));
+    CHECK_EQ(thought, std::string("<seed:think>Hm</seed:think>Paris"));
+
+    // Cut off while it thinks, it has not answered.
+    said.clear();
+    crucible::ModelParams two = scripted.params;
+    two.max_tokens            = 2;
+    {
+        BatchChat batch(*scripted.model, 2);
+        CHECK(batch.chat(messages, two, sink).stats.hit_limit);
+    }
+    CHECK_EQ(said, std::string());
+}
+
+MODEL_TEST(an_effort_reaches_a_model_here_through_its_own_template) {
+    const Scripted scripted(says_its_level(), 2);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    crucible::ChatResult result;
+    const auto asked = [&](std::string_view effort, const std::string& prompt = "Hello") {
+        std::string                              said;
+        const std::vector<crucible::ChatMessage> messages{{"user", prompt}};
+        crucible::ChatSink                       sink;
+        sink.on_text = [&said](std::string_view text) { said += text; };
+        result = scripted.model->chat(crucible::ChatRequest{messages, scripted.params, effort}, sink);
+        CHECK_EQ(result.error, std::string());
+        return said;
+    };
+    CHECK_EQ(asked("low"), std::string("Low"));
+    CHECK_EQ(asked("high"), std::string("High"));
+    CHECK_EQ(asked("max"), std::string("High"));   // the nearest it takes, where "max" is refused
+    CHECK_EQ(asked(""), std::string("Unasked"));
+
+    // The Bench asks many at once, each at the level its run is of.
+    {
+        BatchChat                batch(*scripted.model, 2);
+        std::vector<std::string> said(3);
+        std::vector<BatchChat::Ask> asks;
+        std::mutex              mutex;
+        std::condition_variable ended;
+        std::size_t             done = 0;
+        for (const char* effort : {"low", "max", ""}) {
+            BatchChat::Ask one;
+            one.messages     = {{"user", "Hello"}};
+            one.params       = scripted.params;
+            one.effort       = effort;
+            one.sink.on_text = [into = &said[asks.size()]](std::string_view text) { *into += text; };
+            one.done         = [&](crucible::ChatResult) {
+                const std::lock_guard<std::mutex> lock(mutex);
+                ++done;
+                ended.notify_all();
+            };
+            asks.push_back(std::move(one));
+        }
+        batch.submit(std::move(asks));
+        std::unique_lock<std::mutex> lock(mutex);
+        CHECK(ended.wait_for(lock, std::chrono::seconds(60), [&] { return done == said.size(); }));
+        CHECK_EQ(said[0], std::string("Low"));
+        CHECK_EQ(said[1], std::string("High"));
+        CHECK_EQ(said[2], std::string("Unasked"));
+    }
+
+    // A conversation its template will not write is put to it the chat's own
+    // way, and the effort goes where gpt-oss would look for it.
+    CHECK_EQ(asked("high", "Here is a riddle"), std::string("Unasked"));
+    const std::vector<crucible::ChatMessage> riddle{{"user", "Here is a riddle"}};
+    CHECK_EQ(result.stats.prompt_tokens,
+             scripted.model->count_tokens(scripted.model->format_chat(crucible::detail::with_effort(riddle, "high"), true)));
+    CHECK(result.stats.prompt_tokens > scripted.model->prompt_tokens(riddle));
+}
+
+MODEL_TEST(a_reply_that_begins_inside_a_thinking_block_is_still_told_from_its_thinking) {
+    // DeepSeek V4's way: the prompt opens the block, so the reply begins in
+    // the middle of a thought and the first marker in it is the one that
+    // closes it.
+    std::string source = kOpens;
+    const std::string ends = "{{- '<|Assistant|><think>\\n' -}}";
+    CHECK(source.find(ends) != std::string::npos);
+    source.replace(source.find(ends), ends.size(),
+                   "{%- if reasoning_effort is defined and reasoning_effort == 'high' -%}{{- 'Think at length.' -}}{%- endif -%}"
+                   "{{- '<|Assistant|><think>' -}}");
+    // In DeepSeek's own markers, which llama.cpp's list of formats has.
+    for (const auto& [plain, own] : {std::pair<std::string, std::string>{"<|User|>", "<｜User｜>"},
+                                     {"<|Assistant|>", "<｜Assistant｜>"},
+                                     {"<|end|>", "<｜end▁of▁sentence｜>"}}) {
+        for (std::size_t at = source.find(plain); at != std::string::npos; at = source.find(plain, at + own.size())) {
+            source.replace(at, plain.size(), own);
+        }
+    }
+    CHECK(!crucible::detail::goes_by_its_template(source));
+    ScriptedModel script;
+    script.says          = {"Unasked", "</s>", "<think>", "Hm", "</think>", "Paris"};
+    script.marks         = {"<think>", "</think>"};
+    script.chat_template = source;
+    const Scripted scripted(script, 2);
+    if (scripted.model == nullptr) {
+        return;
+    }
+    const std::vector<crucible::ChatMessage> messages{{"user", "The capital of France?"}};
+    const auto asked = [&](std::string_view effort, std::string_view thinking) {
+        std::string        said;
+        std::string        thought;
+        crucible::ChatSink sink;
+        sink.on_text      = [&said](std::string_view text) { said += text; };
+        sink.on_reasoning = [&thought](std::string_view text) { thought += text; };
+        CHECK(scripted.model->chat(crucible::ChatRequest{messages, scripted.params, effort, thinking}, sink).error.empty());
+        return thought + "|" + said;
+    };
+    CHECK_EQ(asked("high", ""), std::string("Hm|Paris"));
+    CHECK_EQ(asked("high", "off"), std::string("|Paris"));
+
+    // From a batch the whole of it is one text, sorted by whoever asked.
+    std::string        said;
+    BatchChat::Ask     one;
+    std::promise<void> ended;
+    one.messages     = messages;
+    one.params       = scripted.params;
+    one.effort       = "high";
+    one.sink.on_text = [&said](std::string_view text) { said += text; };
+    one.done         = [&ended](crucible::ChatResult) { ended.set_value(); };
+    BatchChat batch(*scripted.model, 1);
+    batch.submit(std::move(one));
+    CHECK(ended.get_future().wait_for(std::chrono::seconds(60)) == std::future_status::ready);
+    CHECK_EQ(said, std::string("<think>Hm</think>Paris"));
 }

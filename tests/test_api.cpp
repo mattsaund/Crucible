@@ -8,15 +8,18 @@
 // pinning down without a running engine is all of that contract except the
 // part that moves models: the reply always has the same shape, enums cross as
 // words, and a mistake comes back as a sentence rather than a crash.
+#include "runner_stand_in.hpp"
 #include "test_helpers.hpp"
 
 #include <ctime>
 #include <fstream>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
 #include "crucible/api/surface.hpp"
 #include "crucible/config/config.hpp"
+#include "crucible/lab/pyenv.hpp"
 #include "crucible/lab/recipe.hpp"
 #include "crucible/routing/expert.hpp"
 
@@ -165,9 +168,12 @@ TEST(the_surface_lists_what_it_understands) {
     // that drifts from the implementation is worse than no list, because an
     // interface believes it. Asked in a data folder of its own: trainer.remove
     // takes no parameters, and asked here it took away the training
-    // environment of whoever ran the suite.
+    // environment of whoever ran the suite. And with nobody to ask what is
+    // newest: GitHub answers an address sixty times an hour.
     const TempDir        temp;
     const ScopedDataHome scoped(temp.path());
+    const ScopedSetting  runners("CRUCIBLE_RUNNERS_URL", "file://" + (temp.path() / "nobody").generic_string());
+    const ScopedSetting  llama("CRUCIBLE_RELEASES_URL", "file://" + (temp.path() / "nobody").generic_string());
     for (const std::string& method : listed) {
         const json one = ask(surface, json{{"id", 1}, {"method", method}}.dump());
         const std::string error = one.value("error", std::string{});
@@ -191,6 +197,198 @@ TEST(a_surface_with_no_window_does_not_update_itself) {
     CHECK(reply["ok"] == false);
     CHECK(reply.value("error", std::string{}).find("cannot update itself") != std::string::npos);
     CHECK(ask(surface, R"({"id":1,"method":"update.progress"})")["result"]["phase"] == "idle");
+}
+
+TEST(an_action_with_something_slow_in_it_leaves_that_for_another_thread) {
+    // Deleting the training environment is tens of thousands of files. What
+    // the window's thread does is decide; the rest is handed back to it, and
+    // the answer with it.
+    const TempDir        temp;
+    const ScopedDataHome scoped(temp.path());
+    const std::filesystem::path kept = lab::pyenv::root() / "venv" / "lib";
+    std::filesystem::create_directories(kept);
+    std::ofstream(kept / "torch.so") << "gigabytes";
+
+    api::Surface        surface = bare();
+    const api::Prepared asked   = surface.prepare(R"({"id":7,"method":"trainer.remove"})");
+    CHECK(!asked.background);
+    api::Surface::Started started = surface.start(asked);
+    CHECK(started.text.empty());
+    CHECK(static_cast<bool>(started.rest));
+    CHECK(std::filesystem::exists(kept / "torch.so"));
+
+    std::string answer;
+    std::thread([&] { answer = started.rest(); }).join();
+    const json reply = json::parse(answer, nullptr, false);
+    CHECK_EQ(reply["id"].get<int>(), 7);
+    CHECK(reply["ok"] == true);
+    CHECK(reply["result"]["removed"] == true);
+    CHECK(!std::filesystem::exists(lab::pyenv::root()));
+
+    // Asked in one piece, it is done in one piece; and an action with nothing
+    // slow in it has nothing left over.
+    CHECK(ask(surface, R"({"id":8,"method":"trainer.remove"})")["ok"] == true);
+    started = surface.start(surface.prepare(R"({"id":9,"method":"runtime.progress"})"));
+    CHECK(!started.text.empty());
+    CHECK(!started.rest);
+
+    // What waits on the network is a lookup, which never has the window's
+    // thread at all.
+    for (const char* const method : {"llama.check", "mlx.check", "runners.check", "llama.remove", "shelf.archive"}) {
+        CHECK(surface.prepare(json{{"id", 1}, {"method", method}}.dump()).background);
+    }
+}
+
+TEST(which_runtime_runs_what_is_chosen_through_the_api) {
+    const TempDir        temp;
+    const ScopedDataHome scoped(temp.path() / "data");
+    const ScopedSetting  nobody("CRUCIBLE_RUNNERS_URL", "file://" + (temp.path() / "nobody").generic_string());
+    RosterHost           host;
+    host.config_.models_dir = (temp.path() / "models").string();
+    std::string error;
+    Expert      seat;
+    seat.id = "writing", seat.name = "Writing", seat.blurb = "stories, letters, essays";
+    CHECK(host.config_.roster.add(std::move(seat), error));
+    std::filesystem::create_directories(temp.path() / "models" / "folder");
+    std::ofstream(temp.path() / "models" / "a.gguf", std::ios::binary) << "GGUF";
+    std::ofstream(temp.path() / "models" / "folder" / "config.json") << "{}";
+    std::ofstream(temp.path() / "models" / "folder" / "model.safetensors", std::ios::binary)
+        << std::string("\x02\0\0\0\0\0\0\0{}", 10);
+    host.config_.experts["writing"].path = (temp.path() / "models" / "a.gguf").string();
+
+    api::Surface surface(host);
+    const auto   call = [&surface](const char* method, json params) {
+        return ask(surface, json{{"id", 1}, {"method", method}, {"params", std::move(params)}}.dump());
+    };
+    const auto row = [&call](const char* id) {
+        const json listed = call("runners.list", {});
+        for (const json& one : listed["result"]["runners"]) {
+            if (one["id"] == id) {
+                return one;
+            }
+        }
+        return json{};
+    };
+    const auto refused = [&call](const char* method, json params) {
+        const json reply = call(method, std::move(params));
+        CHECK(reply["ok"] == false);
+        return reply.value("error", std::string());
+    };
+
+    // Before there is one: llama.cpp runs its own, and a folder nothing.
+    json here = call("models", {})["result"];
+    CHECK_EQ(here["models"].size(), std::size_t{2});
+    CHECK_EQ(here["runtimes"].size(), std::size_t{1});
+    CHECK(here["runtimes"][0] == json({{"id", "llama.cpp"}, {"name", "llama.cpp"}, {"formats", {"gguf"}}}));
+    CHECK(!here["cannot"].contains("gguf"));
+    CHECK(here["cannot"]["safetensors"].get<std::string>().find("Settings, Runtimes") != std::string::npos);
+    CHECK(row("llama.cpp")["runs"] == json({"gguf"}));
+    CHECK(row("llama.cpp")["built_in"] == true);
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string());
+    CHECK_EQ(refused("runners.use", {{"format", "gguf"}, {"id", "smallm"}}), std::string("SmaLLM is not installed"));
+    CHECK(refused("runners.remove", {{"id", "smallm"}}).find("smallm") != std::string::npos);
+
+    // With one, a format runs on it, and an expert may still have its own.
+    bring_stand_in("0.8.3");
+    here = call("models", {})["result"];
+    CHECK_EQ(here["runtimes"].size(), std::size_t{2});
+    CHECK(here["runtimes"][1]["id"] == "smallm");
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string("0.8.3"));
+    CHECK(call("runners.use", {{"format", "gguf"}, {"id", "smallm"}})["ok"] == true);
+    CHECK_EQ(host.config_.runtimes["gguf"], std::string("smallm"));
+    CHECK(row("smallm")["runs"] == json({"gguf"}));
+    CHECK(row("llama.cpp")["runs"] == json::array());
+    CHECK(call("expert.runtime", {{"id", "writing"}, {"runtime", "llama.cpp"}})["ok"] == true);
+    CHECK_EQ(host.config_.experts["writing"].runtime, std::string("llama.cpp"));
+    CHECK(call("expert.runtime", {{"id", "writing"}, {"runtime", ""}})["ok"] == true);
+    CHECK_EQ(host.config_.experts["writing"].runtime, std::string());
+    CHECK(call("runners.use", {{"format", "gguf"}, {"id", ""}})["ok"] == true);
+    CHECK(host.config_.runtimes.empty());
+    CHECK(row("llama.cpp")["runs"] == json({"gguf"}));
+
+    // What makes no sense is refused in words.
+    CHECK_EQ(refused("runners.use", {{"format", "png"}, {"id", "smallm"}}), std::string("no such format: \"png\""));
+    CHECK_EQ(refused("runners.use", {{"format", "safetensors"}, {"id", "smallm"}}),
+             std::string("\"smallm\" does not run Safetensors models"));
+    CHECK_EQ(refused("expert.runtime", {{"id", "nobody"}, {"runtime", "smallm"}}),
+             std::string("there is no expert called \"nobody\""));
+    CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "vllm"}}),
+             std::string("vLLM does not run GGUF models"));
+    CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "nothing"}}),
+             std::string("there is no runtime called \"nothing\""));
+    host.config_.experts["writing"].path = (temp.path() / "models" / "folder").string();
+    CHECK_EQ(refused("expert.runtime", {{"id", "writing"}, {"runtime", "smallm"}}),
+             std::string("SmaLLM does not run Safetensors models"));
+
+    // Asked what is newest with nobody there to say, what is here stays, and
+    // the row says why there is no answer.
+    const json checked = call("runners.check", {{"ids", {"smallm"}}});
+    CHECK(checked["ok"] == true);
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string("0.8.3"));
+    CHECK(!row("smallm")["error"].get<std::string>().empty());
+    CHECK(call("runners.remove", {{"id", "smallm"}})["ok"] == true);
+    CHECK_EQ(row("smallm")["installed"].get<std::string>(), std::string());
+}
+
+TEST(a_model_says_which_runtimes_do_not_read_it_and_a_format_what_it_takes) {
+    const TempDir        temp;
+    const ScopedDataHome scoped(temp.path() / "data");
+    const ScopedSetting  nobody("CRUCIBLE_RUNNERS_URL", "file://" + (temp.path() / "nobody").generic_string());
+    RosterHost           host;
+    host.config_.models_dir = (temp.path() / "models").string();
+    std::string error;
+    Expert      seat;
+    seat.id = "writing", seat.name = "Writing", seat.blurb = "stories, letters, essays";
+    CHECK(host.config_.roster.add(std::move(seat), error));
+    for (const char* name : {"plain", "awq"}) {
+        const std::filesystem::path folder = temp.path() / "models" / name;
+        std::filesystem::create_directories(folder);
+        std::ofstream(folder / "config.json")
+            << (std::string(name) == "awq" ? R"({"quantization_config": {"quant_method": "awq", "bits": 4}})" : "{}");
+        std::ofstream(folder / "model.safetensors", std::ios::binary) << std::string("\x02\0\0\0\0\0\0\0{}", 10);
+    }
+    api::Surface surface(host);
+    const auto   call = [&surface](const char* method, json params) {
+        return ask(surface, json{{"id", 1}, {"method", method}, {"params", std::move(params)}}.dump());
+    };
+    const auto named = [](const json& list, const char* key, const std::string& name) {
+        for (const json& one : list) {
+            if (one[key] == name) {
+                return one;
+            }
+        }
+        return json{};
+    };
+
+    // What there is to search in, and what each takes that nothing runs yet.
+    json formats = call("market.formats", {})["result"]["formats"];
+    CHECK_EQ(formats.size(), std::size_t{6});
+    CHECK(named(formats, "id", "gguf") == json({{"id", "gguf"}, {"name", "GGUF"}, {"lacks", ""}, {"installable", false}}));
+    CHECK_EQ(named(formats, "id", "safetensors")["lacks"].get<std::string>(), std::string("Needs a runtime"));
+    CHECK(named(formats, "id", "safetensors")["installable"] == true);
+    CHECK(!named(formats, "id", "exl3")["lacks"].get<std::string>().empty());
+    // Where one alone would do, it is named.
+    CHECK_EQ(named(formats, "id", "litert")["lacks"].get<std::string>(), std::string("Needs LiteRT-LM"));
+    CHECK(named(formats, "id", "litert")["installable"] == true);
+
+    // One runtime reads the plain one, and says it does not read the other,
+    // which takes another, by name.
+    bring_stand_in("5.27.1", false, "transformers");
+    CHECK(named(call("market.formats", {})["result"]["formats"], "id", "safetensors")["lacks"] == "");
+    const json here = call("models", {})["result"];
+    CHECK(!here["cannot"].contains("safetensors"));
+    CHECK(!named(here["models"], "name", "plain").contains("refused"));
+    CHECK(!named(here["models"], "name", "plain").contains("cannot"));
+    const json awq = named(here["models"], "name", "awq");
+    CHECK(awq["refused"] == json({"mistralrs", "transformers", "max"}));
+    const std::string why = awq["cannot"].get<std::string>();
+    CHECK(why.rfind("Needs ", 0) == 0 || why == "Nothing here runs AWQ models");
+    host.config_.experts["writing"].path = (temp.path() / "models" / "awq").string();
+    json reply = call("expert.runtime", {{"id", "writing"}, {"runtime", "transformers"}});
+    CHECK(reply["ok"] == false);
+    CHECK_EQ(reply.value("error", std::string()), std::string("Transformers does not run AWQ models"));
+    host.config_.experts["writing"].path = (temp.path() / "models" / "plain").string();
+    CHECK(call("expert.runtime", {{"id", "writing"}, {"runtime", "transformers"}})["ok"] == true);
 }
 
 TEST(an_unknown_method_names_itself_in_the_refusal) {
@@ -666,9 +864,64 @@ class StateHost : public api::Host {
 public:
     AppState* state() override { return &state_; }
     AppState  state_;
+
+    /// And who a turn was asked again of.
+    bool retry_turn(std::size_t, std::optional<ExpertId> expert) override {
+        asked_ = expert.value_or("the delegator");
+        return true;
+    }
+    std::string asked_;
 };
 
 }  // namespace
+
+TEST(a_prompt_asked_again_goes_to_the_expert_it_was_for) {
+    // Asking again always went to the delegator, so an answer from an expert
+    // chosen by name came back from another.
+    StateHost   host;
+    Config      config;
+    std::string error;
+    config.roster = Roster::bare();
+    for (const char* const name : {"Physics", "Writing", "Empty"}) {
+        Expert seat;
+        seat.name  = name;
+        seat.blurb = "what it is for";
+        CHECK(config.roster.add(seat, error));
+    }
+    config.experts["physics"].model = "physics.gguf";
+    config.experts["writing"].model = "writing.gguf";
+    host.state_.configure_seats(config);
+    // Sent by name, chosen by the delegator, not routed at all, and by name
+    // to a seat that has no model now and to one that is gone.
+    const auto sent = [&](const char* expert, RouteSource source) {
+        const std::size_t at = host.state_.begin_turn("is 7 prime?", {});
+        host.state_.set_route(at, RouteDecision{expert, 1.0F, source, ""});
+    };
+    sent("physics", RouteSource::Forced);
+    sent("physics", RouteSource::Model);
+    host.state_.begin_turn("is 9 prime?", {});
+    sent("empty", RouteSource::Forced);
+    sent("mathematics", RouteSource::Forced);
+    api::Surface surface(host);
+    const auto   again = [&](int turn, const std::string& expert) {
+        host.asked_ = "";
+        const json reply = ask(surface, json{{"method", "turn.retry"}, {"params", {{"index", turn}, {"expert", expert}}}}.dump());
+        CHECK(reply["ok"] == true);
+        return host.asked_;
+    };
+    CHECK_EQ(again(0, ""), "physics");
+    CHECK_EQ(again(1, ""), "the delegator");
+    CHECK_EQ(again(2, ""), "the delegator");
+    CHECK_EQ(again(3, ""), "the delegator");
+    CHECK_EQ(again(4, ""), "the delegator");
+    // The one in the box now answers it, whoever did before.
+    CHECK_EQ(again(0, "writing"), "writing");
+    CHECK_EQ(again(1, "writing"), "writing");
+    // As an older page asks, without a word about who.
+    CHECK(ask(surface, R"({"method":"turn.retry","params":{"index":0}})")["ok"] == true);
+    CHECK_EQ(host.asked_, "physics");
+    CHECK(ask(surface, R"({"method":"turn.retry","params":{"index":9}})")["ok"] == false);
+}
 
 TEST(the_window_keeps_numbers_of_the_turns_it_sent_and_not_the_turns) {
     // The turn still arriving, held by the window from one push to the next,

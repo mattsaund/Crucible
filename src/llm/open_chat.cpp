@@ -19,21 +19,30 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
 #include <optional>
 #include <random>
 #include <set>
+#include <stdexcept>
+#include <utility>
 
 #include <common/chat.h>
+#include <common/json-schema-to-grammar.h>
+#include <common/peg-parser.h>
 #include <llama.h>
 
 #if defined(CRUCIBLE_HAS_MTMD)
 #include <mtmd.h>
 #endif
 
+#include "crucible/llm/bare_calls.hpp"
+#include "crucible/llm/decode.hpp"
+#include "crucible/llm/harmony.hpp"
 #include "crucible/llm/response_filter.hpp"
 #include "crucible/llm/sampling.hpp"
+#include "crucible/llm/turn_end.hpp"
 #include "crucible/util/format.hpp"
 #include "crucible/util/text.hpp"
 
@@ -69,6 +78,35 @@ std::string piece_of(const llama_vocab* vocab, llama_token token, bool special) 
     return piece;
 }
 
+/// The grammar gpt-oss's whole reply is held to, with `opening` written
+/// already. Empty when there is none that takes it, which leaves the reply to
+/// what the session hands out.
+std::string whole_reply(const common_chat_session& session, const llama_vocab* vocab, const std::string& opening) {
+    try {
+        std::string grammar = harmony_grammar(build_grammar(
+            [&session](const common_grammar_builder& builder) { session.parser().build_grammar(builder, /*lazy=*/false); }));
+        llama_sampler* reads = grammar.empty() ? nullptr : llama_sampler_init_grammar(vocab, grammar.c_str(), "root");
+        if (reads == nullptr) {
+            return {};
+        }
+        bool taken = true;
+        for (const llama_token token : common_tokenize(vocab, opening, false, true)) {
+            llama_token_data       one{token, 1.0F, 0.0F};
+            llama_token_data_array asked{&one, 1, -1, false};
+            llama_sampler_apply(reads, &asked);
+            taken = std::isfinite(one.logit);
+            if (!taken) {
+                break;
+            }
+            llama_sampler_accept(reads, token);
+        }
+        llama_sampler_free(reads);
+        return taken ? grammar : std::string();
+    } catch (const std::exception&) {
+        return {};
+    }
+}
+
 /// `text` with every character a regular expression reads as more than
 /// itself escaped: a trigger word, matched as the words it is.
 std::string regex_escaped(const std::string& text) {
@@ -98,17 +136,6 @@ bool arrived(const std::string& text, std::size_t added, const std::string& tag)
     return text.find(tag, from) != std::string::npos;
 }
 
-/// A tool call's id as OpenAI writes them: "call_" and 24 letters.
-std::string new_call_id() {
-    static constexpr char kLetters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    thread_local std::mt19937_64 dice{std::random_device{}()};
-    std::string id = "call_";
-    for (int i = 0; i < 24; ++i) {
-        id += kLetters[dice() % (sizeof(kLetters) - 1)];
-    }
-    return id;
-}
-
 /// What has been handed on of an answer, given the answer as the parser
 /// reads it each time more of it comes: llama-server's deltas, worked out
 /// the way it works them out.
@@ -133,7 +160,7 @@ public:
         if (trimming_) {
             now.content.erase(0, std::min(now.content.find_first_not_of(" \t\r\n"), now.content.size()));
         }
-        now.set_tool_call_ids(ids_, new_call_id);
+        now.set_tool_call_ids(ids_, detail::new_call_id);
         std::vector<common_chat_msg_diff> diffs;
         try {
             diffs = common_chat_msg_diff::compute_diffs(shown_, now);
@@ -282,13 +309,34 @@ bool inside_thinking(const std::string& opening, const std::string& open, const 
 
 namespace {
 
-/// `messages` as `templates` writes them for a reply without thinking, told
-/// as open_chat tells it: enable_thinking off, "none" as the effort where
-/// that is how the template hears it (`off_is_none`), and a thinking block it
-/// opens all the same shut after the prompt. Empty when it will not render
-/// them.
-std::string unthinking(const common_chat_templates* templates, const std::vector<ChatMessage>& messages,
-                       bool off_is_none) {
+/// Tell a template how hard to think, in the variables it reads: the level
+/// `profile` takes nearest `effort`, since a template can refuse the rest
+/// outright (Qwen 3.8's takes low, medium and xhigh, and raises on max), or to
+/// leave its thinking out, for "none" and for `thinking` "off". True when it
+/// is to be left out.
+bool tell(common_chat_templates_inputs& inputs, const reasoning::Profile& profile, std::string_view effort,
+          std::string_view thinking) {
+    const bool none = effort == "none" || thinking == "off";
+    if (none && profile.thinking != reasoning::Thinking::Always) {
+        // Read by a template that can leave its thinking out (Qwen3's writes
+        // an empty block), and by one that takes "none" as its effort
+        // (Inkling 2 Mini's). One that opens a block whatever it is told has
+        // it shut after the prompt instead: see `closing` in open_chat.
+        inputs.enable_thinking = false;
+        if (profile.off_is_none) {
+            inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json("none").dump();
+        }
+    } else if (const std::string level = reasoning::nearest(profile.levels, effort); !level.empty()) {
+        // The template's own variable, which gpt-oss's writes into its
+        // system message.
+        inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json(level).dump();
+    }
+    return none;
+}
+
+/// `messages`, of words alone, as a template is given them, and a reply opened
+/// at the end or not.
+common_chat_templates_inputs conversation(const std::vector<ChatMessage>& messages, bool opening = true) {
     common_chat_templates_inputs inputs;
     for (const ChatMessage& message : messages) {
         common_chat_msg one;
@@ -296,18 +344,29 @@ std::string unthinking(const common_chat_templates* templates, const std::vector
         one.content = message.content;
         inputs.messages.push_back(std::move(one));
     }
-    inputs.add_generation_prompt = true;
-    inputs.enable_thinking       = false;
+    inputs.add_generation_prompt = opening;
     inputs.reasoning_format      = COMMON_REASONING_FORMAT_AUTO;
-    if (off_is_none) {
-        inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json("none").dump();
-    }
+    return inputs;
+}
+
+/// `messages` as `templates` writes them, told as `tell` says. See
+/// detail::told_prompt.
+std::string told(const common_chat_templates* templates, const reasoning::Profile& profile,
+                 const std::vector<ChatMessage>& messages, std::string_view effort, std::string_view thinking,
+                 std::string& opened, bool opening = true) {
+    opened.clear();
+    common_chat_templates_inputs inputs = conversation(messages, opening);
+    const bool                   none   = tell(inputs, profile, effort, thinking);
     try {
         const common_chat_params made   = common_chat_templates_apply(templates, inputs);
         std::string              prompt = made.prompt.str();
-        if (!made.thinking_end_tags.empty()
+        if (opening && !made.thinking_end_tags.empty()
             && detail::inside_thinking(made.generation_prompt, made.thinking_start_tag, made.thinking_end_tags)) {
-            prompt += made.thinking_end_tags.front();
+            if (none) {
+                prompt += made.thinking_end_tags.front();
+            } else {
+                opened = made.thinking_start_tag;
+            }
         }
         return prompt;
     } catch (const std::exception&) {
@@ -315,38 +374,227 @@ std::string unthinking(const common_chat_templates* templates, const std::vector
     }
 }
 
+/// Whether only `templates` can write a conversation for the model they are
+/// of, or only their reader can tell its thinking from its answer. `listed`
+/// when llama.cpp's list of formats has the one they write. See
+/// LoadedModel::by_its_template.
+bool only_theirs(const common_chat_templates* templates, bool listed) {
+    if (templates == nullptr) {
+        return false;
+    }
+    try {
+        const common_chat_params made = common_chat_templates_apply(templates, conversation({{"user", "Hello"}}));
+        const std::string        mark = format::trim(made.thinking_start_tag);
+        return !listed || (!mark.empty() && !ResponseFilter::knows(mark));
+    } catch (const std::exception&) {
+        return false;   // not even that much of a conversation, so neither can they
+    }
+}
+
+/// `reply`, all of one, as `session` reads it: its thinking and its answer.
+ResponseFilter::Piece read_whole(common_chat_session& session, const llama_vocab* vocab, const std::string& reply) {
+    ResponseFilter::Piece piece;
+    const auto            take = [&piece](const common_chat_msg& read) {
+        piece.reasoning = read.reasoning_content;
+        piece.answer    = read.content;
+    };
+    try {
+        take(session.feed(common_chat_input_tokenize(vocab, reply)));
+        take(session.finish());
+    } catch (const std::exception&) {
+        // One cut off by its limit ends in no shape the reader knows as a
+        // whole reply. What it made of it as one still being written stands.
+    }
+    if (piece.reasoning.empty() && piece.answer.empty()) {
+        ResponseFilter filter;
+        piece = filter.feed(reply);
+        const ResponseFilter::Piece rest = filter.flush();
+        piece.reasoning += rest.reasoning;
+        piece.answer += rest.answer;
+    }
+    return piece;
+}
+
 }  // namespace
 
 namespace detail {
 
-std::string unthinking_prompt(const std::string& source, const std::vector<ChatMessage>& messages) {
+bool goes_by_its_template(const std::string& source) {
+    if (source.empty() || is_harmony(source)) {
+        return false;   // llama.cpp takes no text to mean the model's own, and there is no model here
+    }
+    try {
+        return only_theirs(common_chat_templates_init(nullptr, source, "", "").get(), listed_format(source.c_str()));
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::string told_prompt(const std::string& source, const std::vector<ChatMessage>& messages, std::string_view effort,
+                        std::string_view thinking, std::string* opened) {
     common_chat_templates_ptr templates;
     try {
         templates = common_chat_templates_init(nullptr, source, "", "");
     } catch (const std::exception&) {
         return {};
     }
-    return templates ? unthinking(templates.get(), messages, reasoning::from_template(source).off_is_none)
-                     : std::string();
+    std::string       tag;
+    const std::string prompt = templates ? told(templates.get(), reasoning::from_template(source), messages, effort,
+                                                thinking, tag)
+                                         : std::string();
+    if (opened != nullptr) {
+        *opened = tag;
+    }
+    return prompt;
 }
 
 }  // namespace detail
 
-std::string LoadedModel::chat_prompt(const ChatRequest& request, const std::vector<ChatMessage>& messages) {
-    const std::lock_guard<std::recursive_mutex> lock(use_);
-    if ((request.thinking == "off" || request.effort == "none") && reasoning().can_switch()) {
-        std::string                  why;
-        const common_chat_templates* templates = chat_templates(why);
-        if (templates != nullptr) {
-            if (std::string prompt = unthinking(templates, messages, reasoning().off_is_none); !prompt.empty()) {
-                return prompt;
-            }
-        }
+nlohmann::json open_message(const ChatMessage& message, std::vector<ChatImage>& images) {
+    if (message.images.empty()) {
+        return nlohmann::json{{"role", message.role}, {"content", message.content}};
     }
-    return format_chat(messages, /*add_assistant_prefix=*/true);
+    nlohmann::json parts = nlohmann::json::array();
+    for (const ChatImage& image : message.images) {
+        parts.push_back(nlohmann::json{{"type", "media_marker"}});
+        images.push_back(image);
+    }
+    parts.push_back(nlohmann::json{{"type", "text"}, {"text", message.content}});
+    return nlohmann::json{{"role", message.role}, {"content", std::move(parts)}};
 }
 
-const common_chat_templates* LoadedModel::chat_templates(std::string& error) {
+std::optional<ChatResult> LoadedModel::chat_as_told(const ChatRequest& request, const ChatSink& sink) {
+    OpenChat asked;
+    for (const ChatMessage& message : request.messages) {
+        // A model that reads no pictures is asked in the words alone, which
+        // say what they were.
+        asked.messages.push_back(sees_images() ? open_message(message, asked.images)
+                                               : nlohmann::json{{"role", message.role}, {"content", message.content}});
+    }
+    asked.effort      = std::string(request.effort);
+    asked.thinking    = std::string(request.thinking);
+    asked.reads_lines = true;
+    asked.passing     = request.passing;
+    asked.params      = request.params;
+    OpenChatSink to;
+    to.cancel     = sink.cancel;
+    to.on_reading = sink.on_reading;
+    to.on_delta   = [&sink](const OpenChatDelta& delta) {
+        if (!delta.reasoning.empty() && sink.on_reasoning) {
+            sink.on_reasoning(delta.reasoning);
+        }
+        if (!delta.content.empty() && sink.on_text) {
+            sink.on_text(delta.content);
+        }
+    };
+    const OpenChatResult answered = open_chat(asked, to);
+    if (answered.refused || answered.untemplated) {
+        return std::nullopt;
+    }
+    ChatResult result;
+    result.stats    = answered.stats;
+    result.error    = answered.error;
+    result.too_long = answered.too_long;
+    return result;
+}
+
+LoadedModel::Question LoadedModel::question(const std::vector<ChatMessage>& messages, const std::string& effort) {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    Question                     made;
+    std::string                  why;
+    const reasoning::Profile     profile   = reasoning();
+    const std::string            level     = reasoning::nearest(profile.levels, effort);
+    const common_chat_templates* templates = chat_templates(why);
+    if (by_its_template()) {
+        common_chat_templates_inputs inputs = conversation(messages);
+        const bool                   none   = tell(inputs, profile, effort, {});
+        try {
+            const llama_vocab* vocab   = llama_model_get_vocab(model_);
+            const auto         session = std::make_shared<common_chat_session>(templates, vocab, inputs);
+            // A thinking block it opens whatever it is told is shut after the
+            // prompt, and read as though the model had shut it: see `closing`
+            // in open_chat.
+            std::string closing;
+            if (none && !session->thinking_end_tags().empty()
+                && detail::inside_thinking(session->generation_prompt(), session->thinking_start_tag(),
+                                           session->thinking_end_tags())) {
+                closing = session->thinking_end_tags().front();
+            }
+            common_params_sampling sampling;
+            session->apply_sampling(sampling);
+            made.shown.assign(sampling.preserved_tokens.begin(), sampling.preserved_tokens.end());
+            made.prompt = session->prompt().str() + closing;
+            made.read   = [session, vocab, closing](const std::string& reply) {
+                return read_whole(*session, vocab, closing + reply);
+            };
+            return made;
+        } catch (const std::exception&) {
+            made = Question{};   // it will not write this one
+        }
+    }
+    if (level.empty()) {
+        made.prompt = format_chat(messages, /*add_assistant_prefix=*/true);
+        return made;
+    }
+    // gpt-oss reads its effort from the system message as well, and has been
+    // asked there for as long as the Bench's board has had results: written
+    // its own way now, a new result could not stand beside an old one. No
+    // other template reads the line, so those are told in their own variable.
+    const char* source = llama_model_chat_template(model_, nullptr);
+    if (templates != nullptr && source != nullptr && !detail::is_harmony(source)) {
+        made.prompt = told(templates, profile, messages, level, {}, made.opened);
+    }
+    if (made.prompt.empty()) {
+        made.prompt = format_chat(detail::with_effort(messages, level), /*add_assistant_prefix=*/true);
+    }
+    return made;
+}
+
+bool LoadedModel::by_its_template() const {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    if (!by_its_template_) {
+        std::string why;
+        const char* source = llama_model_chat_template(model_, nullptr);
+        by_its_template_   = source != nullptr && *source != '\0' && !detail::is_harmony(source)
+                          && only_theirs(chat_templates(why), detail::listed_format(source));
+    }
+    return *by_its_template_;
+}
+
+std::string LoadedModel::in_its_template(const std::vector<ChatMessage>& messages, bool opening) const {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    const llama_vocab* vocab   = llama_model_get_vocab(model_);
+    const auto         spelled = [vocab](llama_token token) {
+        return token == LLAMA_TOKEN_NULL ? std::string() : piece_of(vocab, token, true);
+    };
+    const std::string first = spelled(llama_vocab_bos(vocab));
+    if (!writer_tried_) {
+        writer_tried_ = true;
+        try {
+            // No text would be taken to mean the model's own, and none is given.
+            if (const char* source = llama_model_chat_template(model_, nullptr); source != nullptr && *source != '\0') {
+                common_chat_templates_ptr made =
+                    common_chat_templates_init(nullptr, source, first, spelled(llama_vocab_eos(vocab)));
+                writer_ = std::shared_ptr<common_chat_templates>(made.release(), common_chat_templates_free);
+            }
+        } catch (const std::exception&) {
+            // One that cannot be read writes nothing.
+        }
+    }
+    if (writer_ == nullptr) {
+        return {};
+    }
+    std::string opened;
+    std::string written = told(writer_.get(), reasoning(), messages, {}, "off", opened, opening);
+    // Where the vocabulary puts the first token of a text there itself, a
+    // template that writes it too would have it twice.
+    if (llama_vocab_get_add_bos(vocab) && !first.empty() && written.compare(0, first.size(), first) == 0) {
+        written.erase(0, first.size());
+    }
+    return written;
+}
+
+const common_chat_templates* LoadedModel::chat_templates(std::string& error) const {
     if (!templates_tried_) {
         templates_tried_ = true;
         try {
@@ -369,6 +617,23 @@ const common_chat_templates* LoadedModel::chat_templates(std::string& error) {
 
 namespace {
 
+/// "auto", "none" or "required", the three a request comes down to by here
+/// (see serve/server.cpp). Read here and not by llama.cpp's function for it,
+/// which takes other things from one version to the next, where these values
+/// stay: a runtime with a newer llama.cpp is built from this same source.
+common_chat_tool_choice tool_choice_of(const std::string& said) {
+    if (said == "required") {
+        return COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+    }
+    if (said == "none") {
+        return COMMON_CHAT_TOOL_CHOICE_NONE;
+    }
+    if (said != "auto") {
+        throw std::invalid_argument("Invalid tool_choice: " + said);
+    }
+    return COMMON_CHAT_TOOL_CHOICE_AUTO;
+}
+
 /// Whether a chat template says it can do `what`, one of the capabilities
 /// llama.cpp reads off it ("supports_tools" and the like).
 bool template_can(const common_chat_templates* templates, const char* what) {
@@ -376,7 +641,134 @@ bool template_can(const common_chat_templates* templates, const char* what) {
     return caps.contains(what) && caps.at(what).is_boolean() && caps.at(what).get<bool>();
 }
 
+/// Whether a chat template writes a tool, and a call made to one, into what it
+/// makes of a conversation that has both.
+bool writes_tools(const common_chat_templates* templates) {
+    common_chat_msg ask;
+    ask.role    = "user";
+    ask.content = "Hello";
+    common_chat_msg call;
+    call.role = "assistant";
+    call.tool_calls.push_back({"the_call", R"({"path":"a.txt"})", "call00001"});
+    common_chat_templates_inputs inputs;
+    inputs.messages = {ask, call, ask};
+    inputs.tools.push_back({"the_tool", "What it does",
+                            R"({"type":"object","properties":{"path":{"type":"string","description":"A file"}},"required":["path"]})"});
+    const std::string written = common_chat_templates_apply(templates, inputs).prompt.str();
+    return written.find("the_tool") != std::string::npos && written.find("the_call") != std::string::npos;
+}
+
 }  // namespace
+
+std::string detail::does_not_fit(int context, int asked) {
+    return "This model's context is " + std::to_string(context) + " tokens, and the request is " + std::to_string(asked);
+}
+
+bool detail::speaks_tools(const std::string& source) {
+    if (source.empty()) {
+        return false;   // llama.cpp takes no text to mean the model's own, and there is no model here
+    }
+    try {
+        const common_chat_templates_ptr templates = common_chat_templates_init(nullptr, source, "", "");
+        if (templates == nullptr) {
+            return false;
+        }
+        if (template_can(templates.get(), "supports_tools")
+            && (template_can(templates.get(), "supports_tool_calls") || leaves_calls_out(source))) {
+            return true;
+        }
+        // llama.cpp finds that out with messages that are strings. A template
+        // that reads a message as a list of parts and nothing else, as those
+        // in LiteRT's files do, fails there whatever it writes.
+        return template_can(templates.get(), "supports_typed_content")
+            && !template_can(templates.get(), "supports_string_content") && writes_tools(templates.get());
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool detail::turns_questions_down(std::string_view source) {
+    return source.find("List of tools: [") != std::string_view::npos;
+}
+
+bool detail::leaves_calls_out(std::string_view source) {
+    return source.find("List of tools: [") != std::string_view::npos && source.find("tool_calls") == std::string_view::npos;
+}
+
+namespace {
+
+/// A value of a call's arguments as Python writes it, which is how LFM does.
+std::string in_python(const nlohmann::ordered_json& value) {
+    if (value.is_boolean()) {
+        return value.get<bool>() ? "True" : "False";
+    }
+    if (value.is_null()) {
+        return "None";
+    }
+    if (!value.is_string()) {
+        return value.dump();
+    }
+    std::string out = "'";
+    for (const char c : value.get_ref<const std::string&>()) {
+        if (c == '\n' || c == '\r') {
+            out += c == '\n' ? "\\n" : "\\r";
+        } else {
+            out += c == '\\' || c == '\'' ? "\\" : "";
+            out += c;
+        }
+    }
+    return out + "'";
+}
+
+}  // namespace
+
+nlohmann::json detail::with_calls_in_words(nlohmann::json messages) {
+    for (nlohmann::json& message : messages) {
+        const auto calls = message.find("tool_calls");
+        if (calls == message.end() || !calls->is_array() || calls->empty()) {
+            continue;
+        }
+        std::string written;
+        for (const nlohmann::json& call : *calls) {
+            const nlohmann::json function  = call.value("function", nlohmann::json::object());
+            const std::string    arguments = function.value("arguments", std::string());
+            const auto           given     = nlohmann::ordered_json::parse(arguments, nullptr, /*allow_exceptions=*/false);
+            written += (written.empty() ? "" : ", ") + function.value("name", std::string()) + "(";
+            if (given.is_object()) {
+                for (auto at = given.begin(); at != given.end(); ++at) {
+                    written += (at == given.begin() ? "" : ", ") + at.key() + "=" + in_python(at.value());
+                }
+            }
+            written += ")";
+        }
+        written = "<|tool_call_start|>[" + written + "]<|tool_call_end|>";
+        nlohmann::json& content = message["content"];
+        if (content.is_array()) {
+            content.push_back({{"type", "text"}, {"text", written}});
+        } else {
+            content = (content.is_string() ? content.get<std::string>() : std::string()) + written;
+        }
+        message.erase("tool_calls");
+    }
+    return messages;
+}
+
+std::string detail::new_call_id() {
+    static constexpr char kLetters[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    thread_local std::mt19937_64 dice{std::random_device{}()};
+    std::string id = "call_";
+    for (int i = 0; i < 24; ++i) {
+        id += kLetters[dice() % (sizeof(kLetters) - 1)];
+    }
+    return id;
+}
+
+OpenChatResult ChatModel::open_chat(const OpenChat&, const OpenChatSink&) {
+    OpenChatResult result;
+    result.refused = true;
+    result.error   = "This model takes no tools";
+    return result;
+}
 
 bool LoadedModel::speaks_tools() {
     const std::lock_guard<std::recursive_mutex> lock(use_);
@@ -385,7 +777,15 @@ bool LoadedModel::speaks_tools() {
     if (templates == nullptr) {
         return false;
     }
-    return template_can(templates, "supports_tools") && template_can(templates, "supports_tool_calls");
+    const char* source = llama_model_chat_template(model_, nullptr);
+    return template_can(templates, "supports_tools")
+        && (template_can(templates, "supports_tool_calls") || (source != nullptr && detail::leaves_calls_out(source)));
+}
+
+bool LoadedModel::tools_for_work_only() {
+    const std::lock_guard<std::recursive_mutex> lock(use_);
+    const char* source = llama_model_chat_template(model_, nullptr);
+    return source != nullptr && detail::turns_questions_down(source);
 }
 
 OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSink& sink) {
@@ -418,7 +818,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
             inputs.tools = common_chat_tools_parse_oaicompat(
                 common_json::parse(request.tools_text.empty() ? request.tools.dump() : request.tools_text));
         }
-        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(request.tool_choice);
+        inputs.tool_choice = tool_choice_of(request.tool_choice);
         inputs.parallel_tool_calls = request.parallel_tool_calls.value_or(
             template_can(templates, "supports_parallel_tool_calls"));
     } catch (const std::exception& e) {
@@ -426,26 +826,13 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     }
     inputs.json_schema      = request.schema;
     inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
-    // What this template takes: the levels it reads and how its thinking is
-    // switched. A level it does not take is the nearest one it does, since a
-    // template can refuse the rest outright (Qwen 3.8's takes low, medium
-    // and xhigh, and raises on max).
-    const reasoning::Profile profile  = reasoning();
-    const bool               no_think = request.effort == "none" || request.thinking == "off";
-    if (no_think && profile.thinking != reasoning::Thinking::Always) {
-        // Read by a template that can leave its thinking out (Qwen3's writes
-        // an empty block), and by one that takes "none" as its effort
-        // (Inkling 2 Mini's). One that opens a block whatever it is told is
-        // shut below instead: see `closing`.
-        inputs.enable_thinking = false;
-        if (profile.off_is_none) {
-            inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json("none").dump();
-        }
-    } else if (const std::string level = reasoning::nearest(profile.levels, request.effort); !level.empty()) {
-        // The template's own variable, which gpt-oss's writes into its
-        // system message.
-        inputs.chat_template_kwargs["reasoning_effort"] = nlohmann::json(level).dump();
+    const bool no_think     = tell(inputs, reasoning(), request.effort, request.thinking);
+    const char*            own    = llama_model_chat_template(model_, nullptr);
+    const std::string_view source = own != nullptr ? own : "";
+    if (source.find(detail::kToolsInQuestion) != std::string_view::npos) {
+        inputs.chat_template_kwargs[detail::kToolsInQuestion] = "false";
     }
+    const bool in_words = detail::leaves_calls_out(source);
 
     // The pictures' bytes, and which message each came with: a picture's
     // place is its part of the message, in the order the parts come.
@@ -493,7 +880,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     // nothing to close.
     std::string closing;
     const auto render = [&](std::size_t first) -> std::string {
-        nlohmann::json messages = request.messages;
+        nlohmann::json messages = in_words ? detail::with_calls_in_words(request.messages) : request.messages;
         std::size_t    picture  = 0;
         for (nlohmann::json& message : messages) {
             const auto content = message.find("content");
@@ -559,15 +946,16 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
         const int                asked  = static_cast<int>(tokens.size());
         if (asked >= context) {
             result.too_long = asked;
-            result.error    = "This model's context is " + std::to_string(context) + " tokens, and the request is "
-                            + std::to_string(asked);
+            result.error    = detail::does_not_fit(context, asked);
             return result;
         }
         if (sink.on_start) {
             sink.on_start();
         }
+        passing_ = request.passing;
         if (!read_tokens(std::move(tokens), request.params, sink.cancel, result.stats, sink.on_reading)) {
-            if (!result.stats.canceled) {
+            result.error = this->failed();   // a card that gave up, if one did
+            if (result.error.empty() && !result.stats.canceled) {
                 result.error = "the model could not read the prompt";
             }
             return result;
@@ -595,7 +983,8 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     }
 
     // How the answer is held and read, from the template's plan.
-    Shaping shaping;
+    Shaping                  shaping;
+    std::optional<BareCalls> bare;   ///< for one whose calls have no mark
     {
         common_params_sampling sampling;
         session->apply_sampling(sampling);
@@ -608,6 +997,13 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
                 break;
             case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
                 shaping.patterns.push_back(trigger.value);
+                if (std::string field = BareCalls::field_in(trigger.value); !field.empty()) {
+                    std::vector<std::string> functions;
+                    for (const common_chat_tool& tool : inputs.tools) {
+                        functions.push_back(tool.name);
+                    }
+                    bare.emplace(std::move(field), functions);
+                }
                 break;
             case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL:
                 shaping.patterns.push_back((trigger.value.empty() || trigger.value.front() != '^' ? "^" : "")
@@ -619,11 +1015,29 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
                 break;
             }
         }
+        if (bare) {
+            shaping.patterns = {bare->pattern()};
+        }
         shaping.shown.assign(sampling.preserved_tokens.begin(), sampling.preserved_tokens.end());
     }
     // The reply as far as the prompt wrote it: the template's opening, and
     // the end of the thinking block it opened when that was closed for it.
     const std::string opening = session->generation_prompt() + closing;
+    // gpt-oss writes its reply in messages (harmony.hpp), and one dialect of
+    // the format has its calls in XML and its headers another way, which is
+    // left to its own parser.
+    const bool harmony = turn_end().harmony && !source.empty() && source.find("rfl:parameter") == std::string_view::npos;
+    if (harmony) {
+        // Held to the format from the first token on. The grammar llama.cpp
+        // hands out waits for a call, and none is handed out where no
+        // function is offered.
+        if (std::string whole = whole_reply(*session, vocab, opening); !whole.empty()) {
+            shaping.grammar = std::move(whole);
+            shaping.lazy    = false;
+            shaping.patterns.clear();
+            shaping.triggers.clear();
+        }
+    }
     if (!shaping.grammar.empty() && !shaping.lazy) {
         // A grammar from the first token describes the reply from its
         // opening, which the template has already written: the grammar reads
@@ -644,60 +1058,127 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
     shaping.thinking = detail::inside_thinking(opening, shaping.think_open, shaping.think_close);
 
     // The answer, read as it comes. A piece is read once it ends on a whole
-    // character; the template's own stops end the answer before them.
+    // character; the template's own stops end the answer before them, and so
+    // does its end of turn where the vocabulary has no token for that (see
+    // turn_end.hpp). What may be the start of one waits for the next piece,
+    // or half of it had been shown by the time the rest came.
     Handing                        handing(sink);
     const std::vector<std::string> stops = session->additional_stops();
-    common_chat_input              pending;
-    std::string                    said;   ///< all of the answer, as the model wrote it
+    std::vector<std::string>       ends  = turn_end().texts;
+    ends.insert(ends.end(), stops.begin(), stops.end());
+    shaping.stops = turn_end().tokens;
+    // The end of turn is text like any other in a call the model is still
+    // writing, a file about chat templates say, and in an answer that must be
+    // JSON. Those end where their grammar says they do.
+    const auto ends_now = [&]() -> const std::vector<std::string>& {
+        const std::vector<common_chat_tool_call>& calls = handing.shown().tool_calls;
+        const bool writing_one = !calls.empty() && !nlohmann::json::accept(calls.back().arguments);
+        return writing_one || !request.schema.empty() ? stops : ends;
+    };
+    // Its headers are read before the parser reads them: it takes nothing
+    // after one it cannot.
+    std::optional<HarmonyMessages> messages;
+    if (harmony) {
+        constexpr std::string_view kOpened = "<|start|>assistant";
+        HarmonyReader              parser;
+        parser.parser = true;
+        parser.lines  = request.reads_lines;
+        for (const common_chat_tool& tool : inputs.tools) {
+            if (request.must_call.empty() || tool.name == request.must_call) {
+                parser.functions.push_back(tool.name);
+            }
+        }
+        messages.emplace(std::move(parser), opening.size() >= kOpened.size()
+                                                && opening.compare(opening.size() - kOpened.size(), kOpened.size(), kOpened) == 0);
+    }
+    const auto read = [&bare](common_chat_msg now) {
+        if (bare) {
+            now.content           = BareCalls::put_back(std::move(now.content));
+            now.reasoning_content = BareCalls::put_back(std::move(now.reasoning_content));
+        }
+        return now;
+    };
+    common_chat_input pending;   ///< what has come and not been read yet
+    std::string       said;      ///< all of the answer that was read, as the model wrote it
     if (!closing.empty()) {
         // The parser reads the reply from the template's opening, which
         // leaves the block open: the end the prompt gave it is read first,
         // as though the model had written it.
         handing.thought();
         try {
-            handing.update(session->feed(common_chat_input_tokenize(vocab, closing)), false);
+            handing.update(read(session->feed(common_chat_input_tokenize(vocab, closing))), false);
         } catch (const std::exception&) {
             // Read with what the model writes next.
         }
     }
     bool ended_thinking = false;   ///< a thinking block of the model's own has closed
     shaping.on_piece = [&](std::string_view piece, llama_token token) {
-        pending.append(std::string(piece), token);
-        if (!whole_characters(pending.text)) {
-            return true;
+        bool more = true;
+        if (messages) {
+            const std::string text = messages->feed(piece);
+            more = !messages->over();
+            if (text == piece) {
+                pending.append(text, token);
+            } else if (!text.empty()) {
+                pending.append(common_chat_input_tokenize(vocab, text));   // a header, its markers tokens again
+            }
+        } else if (bare) {
+            const std::string text = bare->feed(piece);
+            if (text == piece) {
+                pending.append(text, token);
+            } else if (!text.empty()) {
+                pending.append(common_chat_input(text));
+            }
+        } else {
+            pending.append(std::string(piece), token);
         }
-        bool              more   = true;
-        const std::size_t before = said.size();
-        said += pending.text;
+        if (!whole_characters(pending.text)) {
+            return more;
+        }
+        std::size_t ready = pending.text.size();
+        if (!ends.empty()) {   // for nearly every model there is nothing to watch for
+            const std::vector<std::string>& watched = ends_now();
+            const std::size_t               first   = detail::first_of(pending.text, watched);
+            if (first == std::string::npos) {
+                ready = detail::sure_of(pending.text, watched);
+            } else {
+                ready = first;
+                more  = false;
+            }
+        }
+        const common_chat_input now = pending.substr(0, ready);
+        pending = more ? pending.substr(ready) : common_chat_input();
+        if (now.empty()) {
+            return more;
+        }
+        said += now.text;
         for (const std::string& close : shaping.think_close) {
-            if (!ended_thinking && arrived(said, pending.text.size(), close)) {
+            if (!ended_thinking && arrived(said, now.text.size(), close)) {
                 ended_thinking = true;
                 handing.thought();   // an empty block's end too, which leaves no reasoning
             }
         }
-        std::size_t first = std::string::npos;
-        for (const std::string& stop : stops) {
-            if (!stop.empty()) {
-                first = std::min(first, said.find(stop, before > stop.size() ? before - stop.size() : 0));
-            }
-        }
-        if (first != std::string::npos) {
-            more = false;
-            pending.truncate(first > before ? first - before : 0);
-            said.resize(std::max(first, before));
-        }
         try {
-            handing.update(session->feed(pending), false);
+            handing.update(read(session->feed(now)), false);
         } catch (const std::exception&) {
             // Not readable yet: read again with what comes next.
         }
-        pending = common_chat_input();
         return more;
     };
     const std::string ended = sample_shaped(request.params, shaping, sink.cancel, result.stats);
+    if (messages) {
+        if (const std::string left = messages->flush(); !left.empty()) {
+            pending.append(common_chat_input_tokenize(vocab, left));
+        }
+    }
+    if (bare) {
+        if (const std::string left = bare->flush(); !left.empty()) {
+            pending.append(common_chat_input(left));
+        }
+    }
     said += pending.text;
     try {
-        handing.update(session->finish(pending), true);
+        handing.update(read(session->finish(pending)), true);
     } catch (const std::exception& finished) {
         // The end of it is in no shape the parser knows -- cut off by
         // max_tokens partway through a call, say. What was handed on stands,
@@ -711,8 +1192,10 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
                                    + finished.what() + "\n";
             log(GGML_LOG_LEVEL_WARN, line.c_str(), user);
         }
+        // So is one that broke off at a call with no mark, whose words then go
+        // on with what was to be the call.
         const common_chat_msg& shown = handing.shown();
-        if (shown.content.empty() && shown.reasoning_content.empty() && shown.tool_calls.empty()) {
+        if (shown.tool_calls.empty() && (bare || (shown.content.empty() && shown.reasoning_content.empty()))) {
             ResponseFilter          filter;
             ResponseFilter::Piece   sorted = filter.feed(said);
             const ResponseFilter::Piece rest   = filter.flush();
@@ -720,7 +1203,7 @@ OpenChatResult LoadedModel::open_chat(const OpenChat& request, const OpenChatSin
             whole.role              = "assistant";
             whole.reasoning_content = sorted.reasoning + rest.reasoning;
             whole.content           = sorted.answer + rest.answer;
-            handing.update(whole, true);
+            handing.update(read(std::move(whole)), true);
         } else {
             handing.update(shown, true);
         }
@@ -774,6 +1257,7 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
     const auto  output_start = Clock::now();
     const int   limit        = params.max_tokens > 0 ? params.max_tokens : context_size;
     std::string ended;
+    Batch       batch(ctx_);
     for (int produced = 0; produced < limit; ++produced) {
         if (cancel && cancel()) {
             stats.canceled = true;
@@ -829,7 +1313,8 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
                 token = choice.data[choice.selected].id;
             }
         }
-        if (llama_vocab_is_eog(vocab, token)) {
+        if (llama_vocab_is_eog(vocab, token)
+            || std::find(shaping.stops.begin(), shaping.stops.end(), token) != shaping.stops.end()) {
             break;
         }
         llama_sampler_accept(chain.sampler, token);
@@ -873,20 +1358,21 @@ std::string LoadedModel::sample_shaped(const ModelParams& params, const Shaping&
         }
 
         ++stats.output_tokens;
-        if (produced + 1 >= limit) {
-            stats.hit_limit = true;
-        }
         if (shaping.on_piece && !shaping.on_piece(piece, token)) {
             break;   // a stop: the token is not read into the cache
         }
-        llama_token next  = token;
-        llama_batch batch = llama_batch_get_one(&next, 1);
-        if (llama_decode(ctx_, batch) != 0) {
-            stats.canceled = cancel && cancel();
+        if (produced + 1 >= limit) {
+            stats.hit_limit = true;
+        }
+        batch.follow(&token, 1);
+        if (const int went = batch.read(); went != 0) {
+            ended           = failed();
+            stats.canceled  = ended.empty() && cancel && cancel();
+            stats.hit_limit = stats.hit_limit || went == kContextFull;
             keep_what_was_read();
             break;
         }
-        cached_.push_back(next);
+        cached_.push_back(token);
     }
     stats.output_ms = ms_since(output_start);
     return ended;
@@ -929,10 +1415,7 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
     // only for a longer one. A whole text in one batch: a model that reads
     // both ways reads all of it at once or not at all.
     if (embedder_ == nullptr || embedder_ctx_ < static_cast<int>(longest)) {
-        if (embedder_ != nullptr) {
-            llama_free(embedder_);
-            embedder_ = nullptr;
-        }
+        free_context(std::exchange(embedder_, nullptr));
         int n_ctx = 512;
         while (n_ctx < static_cast<int>(longest)) {
             n_ctx *= 2;
@@ -953,7 +1436,7 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
         if (embedder_ != nullptr && llama_pooling_type(embedder_) == LLAMA_POOLING_TYPE_NONE) {
             // A model that names no pooling -- a chat model, not an
             // embedding model -- has its hidden states averaged over the text.
-            llama_free(embedder_);
+            free_context(embedder_);
             made.pooling_type = LLAMA_POOLING_TYPE_MEAN;
             embedder_         = llama_init_from_model(model_, made);
         }
@@ -970,11 +1453,7 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
 
     const int n_embd = llama_model_n_embd_out(model_) > 0 ? llama_model_n_embd_out(model_) : llama_model_n_embd(model_);
     const std::size_t at_once = std::max<std::size_t>(1, llama_n_seq_max(embedder_));
-    llama_batch batch = llama_batch_init(embedder_ctx_, 0, 1);
-    struct BatchGuard {
-        llama_batch& batch;
-        ~BatchGuard() { llama_batch_free(batch); }
-    } batch_guard{batch};
+    Batch                  batch(embedder_, embedder_ctx_);   // every token of every text is an output
     const detail::Aborting aborting(embedder_, cancel);
 
     out.vectors.resize(texts.size());
@@ -986,27 +1465,23 @@ Embedded LoadedModel::embed(const std::vector<std::string>& texts, const CancelC
             return out;
         }
         // As many texts as fit in one batch, each a sequence of its own.
-        batch.n_tokens          = 0;
+        batch.clear();
         const std::size_t first = next;
         while (next < tokens.size() && next - first < at_once
-               && batch.n_tokens + static_cast<int>(tokens[next].size()) <= embedder_ctx_) {
+               && batch.size() + static_cast<int>(tokens[next].size()) <= embedder_ctx_) {
             const auto sequence = static_cast<llama_seq_id>(next - first);
             for (std::size_t t = 0; t < tokens[next].size(); ++t) {
-                const int at        = batch.n_tokens++;
-                batch.token[at]     = tokens[next][t];
-                batch.pos[at]       = static_cast<llama_pos>(t);
-                batch.n_seq_id[at]  = 1;
-                batch.seq_id[at][0] = sequence;
-                batch.logits[at]    = 1;
+                batch.add(tokens[next][t], t, sequence, true);
             }
             ++next;
         }
         if (llama_memory_t memory = llama_get_memory(embedder_); memory != nullptr) {
             llama_memory_clear(memory, true);
         }
-        if (llama_decode(embedder_, batch) != 0) {
+        if (batch.read() != 0) {
             out.vectors.clear();
-            out.error = cancel && cancel() ? "stopped" : "The model could not read the input";
+            const std::string why = failed();
+            out.error = !why.empty() ? why : cancel && cancel() ? "stopped" : "The model could not read the input";
             return out;
         }
         for (std::size_t i = first; i < next; ++i) {

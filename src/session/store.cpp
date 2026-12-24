@@ -7,19 +7,20 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
-#include <functional>
-#include <system_error>
-
-#include "crucible/util/platform.hpp"
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
+#include <system_error>
 
 #include <nlohmann/json.hpp>
 
 #include "crucible/config/paths.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/platform.hpp"
 
 namespace crucible {
 namespace {
@@ -126,9 +127,14 @@ json turn_to_json(const Turn& turn) {
         {"output_tokens", turn.output_tokens},
         {"tokens_per_second", turn.tokens_per_second},
         {"load_ms", turn.load_ms},
-        {"canceled", turn.canceled},
+        // One still running is one that was cut off, if this is the last that
+        // is heard of it: see save.
+        {"canceled", turn.canceled || turn.streaming},
         {"failed", turn.failed},
     };
+    if (turn.interrupted || turn.streaming) {
+        entry["interrupted"] = true;
+    }
     // Kept for the transcript, so a reopened conversation's thinking can be
     // opened again. Never sent back to the model: see Turn::reasoning.
     if (!turn.reasoning.empty()) {
@@ -193,6 +199,7 @@ Turn turn_from_json(const json& entry) {
     turn.load_ms           = entry.value("load_ms", 0L);
     turn.canceled         = entry.value("canceled", false);
     turn.failed            = entry.value("failed", false);
+    turn.interrupted       = entry.value("interrupted", false);
 
     if (const auto attachments = entry.find("attachments");
         attachments != entry.end() && attachments->is_array()) {
@@ -576,22 +583,83 @@ std::filesystem::path SessionStore::totals_file() const {
 
 namespace {
 
-/// The turns worth keeping, as they are written. A reply still arriving is
-/// not resumable, and a failed turn is noise -- its "reply" is the error
-/// that stopped it.
+/// Whether a turn is worth a place in the history. An answer is. So is what
+/// was done on the way to one, however it ended: a turn stopped after it had
+/// written half a project is the only record of what it wrote. A turn that
+/// failed and did nothing is noise -- its "reply" is the error that stopped
+/// it. One still running is kept from its first moment, marked as cut off,
+/// and written over by what it comes to.
+bool worth_keeping(const Turn& turn) {
+    return turn.streaming || !turn.actions.empty() || turn.interrupted || (!turn.failed && !turn.reply.empty());
+}
+
+/// The turns worth keeping, as they are written.
 template <typename Turns>
 json stored_turns_of(const Turns& turns) {
     json stored = json::array();
     for (const Turn& turn : turns) {
-        if (turn.streaming || turn.failed || turn.reply.empty()) {
-            continue;
+        if (worth_keeping(turn)) {
+            stored.push_back(turn_to_json(turn));
         }
-        stored.push_back(turn_to_json(turn));
     }
     return stored;
 }
 
+/// What a reply had said when it was cut off: all of it, up to a call it was
+/// still writing. That one was never made, and half a file under WRITE: reads
+/// as one that was. By the line it opens with: a call with no end is none to
+/// tools::parse_tool_call.
+std::string said_by_then(const std::string& reply) {
+    std::size_t at = 0;
+    while (at < reply.size()) {
+        const std::string_view line = std::string_view(reply).substr(std::min(reply.find_first_not_of(" \t", at), reply.size()));
+        for (const std::string_view call : {"WRITE:", "EDIT:", "RUN:", "RUN bash:", "RUN powershell:", "PYTHON:"}) {
+            if (line.substr(0, call.size()) == call) {
+                return format::trim(reply.substr(0, at));
+            }
+        }
+        const std::size_t end = reply.find('\n', at);
+        at = end == std::string::npos ? reply.size() : end + 1;
+    }
+    return format::trim(reply);
+}
+
+/// A turn Crucible went away in the middle of, as its expert is given it: that
+/// it was cut off, what it had done, and what it had said, which comes last
+/// because that is where it goes on from.
+std::string cut_off(const Turn& turn) {
+    const std::string said = said_by_then(turn.reply);
+    if (turn.actions.empty()) {
+        return said.empty() ? "(Cut off before it was answered.)" : "(Cut off before it was finished.)\n\n" + said;
+    }
+    // The last of them: where it had got to is what matters.
+    constexpr std::size_t kMost = 30;
+    const std::size_t     from  = turn.actions.size() > kMost ? turn.actions.size() - kMost : 0;
+    std::string           out   = "(Cut off before it was finished. Done by then:";
+    if (from > 0) {
+        out += "\n- " + std::to_string(from) + " steps before these";
+    }
+    for (std::size_t i = from; i < turn.actions.size(); ++i) {
+        out += "\n- " + turn.actions[i].summary;
+    }
+    out += ")";
+    return said.empty() ? out : out + "\n\n" + said;
+}
+
 }  // namespace
+
+std::vector<ChatMessage> history_of(const TurnList& turns) {
+    std::vector<ChatMessage> history;
+    for (const Turn& turn : turns) {
+        const bool answered = !turn.failed && !turn.canceled && !turn.reply.empty();
+        if (!answered && !turn.interrupted) {
+            continue;
+        }
+        history.push_back({"user", attach::recalled(turn.attachments) + turn.prompt});
+        history.push_back({"assistant", answered ? turn.reply : cut_off(turn)});
+    }
+    return history;
+}
 
 bool SessionStore::save(const std::vector<Turn>& turns, const TokenUsage& usage,
                         std::string& error) {

@@ -16,6 +16,7 @@
 #include "crucible/market/downloads.hpp"
 #include "crucible/runtime/registry.hpp"
 #include "crucible/util/format.hpp"
+#include "crucible/util/log.hpp"
 
 namespace crucible {
 namespace {
@@ -89,11 +90,38 @@ void Setup::start() {
         if (running_) {
             return;
         }
+        running_ = true;
     }
     if (worker_.joinable()) {
         worker_.join();
     }
+    stop_.store(false);
+    canceled_.store(false);
+    // The looking too: it reads every runtime and asks after every program,
+    // a quarter of a second on a machine just started, and the window waited
+    // for it before it opened.
+    worker_ = std::thread([this] {
+        bool       missing = false;
+        const long began   = log::since_start();
+        try {
+            missing = look();
+        } catch (...) {
+            // Nothing could be found out, so nothing is fetched.
+        }
+        log::note("start: looked for what is missing in " + std::to_string(log::since_start() - began) + " ms");
+        if (!missing) {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            running_ = false;
+            return;
+        }
+        if (on_change_) {
+            on_change_();
+        }
+        run();
+    });
+}
 
+bool Setup::look() {
     // What is missing, in the order it is needed.
     std::vector<Item>        items;
     std::vector<BackendKind> kinds;
@@ -103,8 +131,7 @@ void Setup::start() {
                              "routing and the chat run on it", -1.0F, build->bytes});
         }
     }
-    // One look at the runtimes folder for all of them: this runs before the
-    // window is up.
+    // One look at the runtimes folder for all of them.
     const std::vector<RuntimeStatus> scanned = RuntimeRegistry::scan();
     for (const BackendKind kind : runtimes_wanted_here()) {
         if (!runtime_installed(kind, scanned)) {
@@ -138,21 +165,10 @@ void Setup::start() {
                          -1.0F, lab::pyenv::download_bytes(flavor)});
     }
 
-    {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        items_   = std::move(items);
-        kinds_   = std::move(kinds);
-        running_ = !items_.empty();
-        if (!running_) {
-            return;
-        }
-    }
-    stop_.store(false);
-    canceled_.store(false);
-    worker_ = std::thread([this] { run(); });
-    if (on_change_) {
-        on_change_();
-    }
+    const std::lock_guard<std::mutex> lock(mutex_);
+    items_ = std::move(items);
+    kinds_ = std::move(kinds);
+    return !items_.empty();
 }
 
 void Setup::update(std::size_t index, Item::State state, std::string detail, float progress) {

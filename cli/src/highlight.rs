@@ -54,9 +54,26 @@ struct Live {
 
 struct Colors {
     syntaxes: SyntaxSet,
-    dark: sh::Theme,
-    light: sh::Theme,
+    theme: sh::Theme,
     live: Vec<Live>,
+}
+
+impl Colors {
+    fn load() -> Colors {
+        Colors { syntaxes: SyntaxSet::load_defaults_newlines(), theme: theme_now(), live: Vec::new() }
+    }
+}
+
+fn theme_now() -> sh::Theme {
+    let comment = match theme::p().comment {
+        Color::Rgb(r, g, b) => u32::from_be_bytes([0, r, g, b]),
+        _ => 0x6E6E76,
+    };
+    if theme::is_light() {
+        theme_of([comment, 0x8A6D00, 0xC85A00, 0x2F6F99, 0x7B3FA0, 0x1E7A45, 0x1C1C20])
+    } else {
+        theme_of([comment, 0xC9A227, 0xFF8700, 0x7FA7C4, 0xB07FC4, 0x7EC699, 0xECECEC])
+    }
 }
 
 thread_local! {
@@ -81,8 +98,8 @@ fn spans_of(line: &str, parse: &mut ParseState, high: &mut sh::HighlightState, s
     out
 }
 
-fn plain(text: &str) -> Vec<Vec<Span<'static>>> {
-    text.split('\n').map(|l| vec![Span::styled(l.to_string(), theme::text())]).collect()
+fn plain(text: &str, from: usize) -> Vec<Vec<Span<'static>>> {
+    text.split('\n').skip(from).map(|l| vec![Span::styled(l.to_string(), theme::text())]).collect()
 }
 
 /// The language a file's name says it is in, for coloring.
@@ -97,33 +114,64 @@ pub fn language_of(path: &str) -> String {
     name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default()
 }
 
+/// The name syntect knows a language by.
+fn alias(lang: &str) -> &str {
+    match lang {
+        "ts" | "tsx" | "typescript" | "jsx" | "mjs" | "cjs" => "js",
+        "shell" | "zsh" | "fish" | "console" => "bash",
+        "cxx" | "hpp" | "hxx" | "cc" => "cpp",
+        "yml" => "yaml",
+        "py3" => "py",
+        other => other,
+    }
+}
+
+/// The same as `code` for a piece that will not be seen again, the last few
+/// lines of a file being written: nothing of it is kept, so it does not push
+/// out what is.
+pub fn once(code: &str, lang: &str) -> Vec<Vec<Span<'static>>> {
+    let lang = lang.trim().to_lowercase();
+    COLORS.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let colors = slot.get_or_insert_with(Colors::load);
+        let Some(syntax) = colors.syntaxes.find_syntax_by_token(alias(&lang)) else { return plain(code, 0) };
+        let theme = &colors.theme;
+        let mut parse = ParseState::new(syntax);
+        let mut high = sh::HighlightState::new(&sh::Highlighter::new(theme), ScopeStack::new());
+        code.split('\n').map(|line| spans_of(&format!("{line}\n"), &mut parse, &mut high, &colors.syntaxes, theme)).collect()
+    })
+}
+
+/// Let go of what has been colored: the colors are another theme's now.
+pub fn forget() {
+    COLORS.with(|cell| {
+        if let Some(colors) = cell.borrow_mut().as_mut() {
+            colors.live.clear();
+            colors.theme = theme_now();
+        }
+    });
+}
+
 /// One row of colored spans for each line of `code`.
 pub fn code(code: &str, lang: &str) -> Vec<Vec<Span<'static>>> {
+    code_from(code, lang, 0)
+}
+
+/// The rows from line `from` on, for one who has those before it.
+pub fn code_from(code: &str, lang: &str, from: usize) -> Vec<Vec<Span<'static>>> {
+    let first = from;
     let lang = lang.trim().split([' ', ',', '{']).next().unwrap_or("").to_lowercase();
     if lang.is_empty() || code.len() > 400_000 {
-        return plain(code);
+        return plain(code, first);
     }
     COLORS.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let colors = slot.get_or_insert_with(|| Colors {
-            syntaxes: SyntaxSet::load_defaults_newlines(),
-            dark: theme_of([0x6E6E76, 0xC9A227, 0xFF8700, 0x7FA7C4, 0xB07FC4, 0x7EC699, 0xECECEC]),
-            light: theme_of([0x7A7A82, 0x8A6D00, 0xC85A00, 0x2F6F99, 0x7B3FA0, 0x1E7A45, 0x1C1C20]),
-            live: Vec::new(),
-        });
-        let alias = match lang.as_str() {
-            "ts" | "tsx" | "typescript" | "jsx" | "mjs" | "cjs" => "js",
-            "shell" | "zsh" | "fish" | "console" => "bash",
-            "cxx" | "hpp" | "hxx" | "cc" => "cpp",
-            "yml" => "yaml",
-            "py3" => "py",
-            other => other,
+        let colors = slot.get_or_insert_with(Colors::load);
+        let Some(syntax) = colors.syntaxes.find_syntax_by_token(alias(&lang)).cloned() else {
+            return plain(code, first);
         };
-        let Some(syntax) = colors.syntaxes.find_syntax_by_token(alias).cloned() else {
-            return plain(code);
-        };
-        let Colors { syntaxes, dark, light, live } = colors;
-        let theme = if theme::is_light() { &*light } else { &*dark };
+        let Colors { syntaxes, theme, live } = colors;
+        let theme = &*theme;
 
         let found = live
             .iter()
@@ -154,7 +202,7 @@ pub fn code(code: &str, lang: &str) -> Vec<Vec<Span<'static>>> {
             from += end + 1;
         }
         entry.text.push_str(&code[entry.text.len()..from]);
-        let mut out = entry.lines.clone();
+        let mut out = entry.lines.get(first..).unwrap_or_default().to_vec();
         if from < code.len() {
             let mut parse = entry.parse.clone();
             let mut high = entry.high.clone();

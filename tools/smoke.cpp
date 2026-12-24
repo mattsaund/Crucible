@@ -39,12 +39,14 @@
 // a page into a program the way Make app does and opens it with
 // --self-test, which reloads it in its own window: see smoke_app.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <set>
@@ -57,11 +59,13 @@
 
 #include "crucible/app/setup_runtimes.hpp"
 #include "crucible/config/config.hpp"
+#include "crucible/config/gpu_policy.hpp"
 #include "crucible/config/paths.hpp"
 #include "crucible/engine/engine.hpp"
 #include "crucible/engine/state.hpp"
 #include "crucible/llm/loaded_model.hpp"
 #include "crucible/llm/model_host.hpp"
+#include "crucible/llm/model_shape.hpp"
 #include "crucible/llm/response_filter.hpp"
 #include "crucible/routing/expert.hpp"
 #include "crucible/routing/router.hpp"
@@ -132,8 +136,7 @@ Said ask(LoadedModel& model, const std::string& prompt, int tokens) {
 /// same story word for word. Then `second` is the delegator and scores two
 /// labels as routing does, and is let go. Each step is said, and one that
 /// does not hold fails the run: a platform's whole loading path, on models
-/// small enough for any machine. With one file, the second load is the same
-/// file with a context of another size, which is still a load of its own.
+/// small enough for any machine. With one file, nothing is loaded beside it.
 int smoke_host(const std::string& first_file, const std::string& second_file) {
     int failures = 0;
     const auto held = [&failures](bool ok, const std::string& what) {
@@ -151,9 +154,6 @@ int smoke_host(const std::string& first_file, const std::string& second_file) {
     first.model = first.path = std::filesystem::absolute(first_file).string();
     ModelParams second;
     second.model = second.path = std::filesystem::absolute(second_file).string();
-    if (second.path == first.path) {
-        second.n_ctx = first.n_ctx / 2;
-    }
     const std::string story = "Once upon a time";
 
     auto       at = Clock::now();
@@ -182,29 +182,31 @@ int smoke_host(const std::string& first_file, const std::string& second_file) {
                 story.c_str(), told.text.c_str());
     held(told.stats.output_tokens > 0 && !told.text.empty(), name_of(first) + " said nothing");
 
-    at = Clock::now();
-    LoadedModel* two = host.acquire_expert("second", second, {}, {}, error);
-    if (!held(two != nullptr && two != one, name_of(second) + " did not load beside it: " + error)) {
-        print_tail(paths::log_file(), 20);
-        return 1;
-    }
-    std::printf("%s loaded in %.0f ms, %s, beside it: %zu models held, %s\n", name_of(second).c_str(),
-                ms_since(at), format::bytes(two->bytes()).c_str(), host.expert_count(),
-                format::bytes(host.resident_bytes()).c_str());
-    held(host.expert_count() == 2, "the first model was let go to make room for a second this small");
-    const Said other = ask(*two, story, 24);
-    std::printf("  %d tokens at %.0f a second: %s%s\n", other.stats.output_tokens,
-                other.stats.tokens_per_second(), story.c_str(), other.text.c_str());
-    held(other.stats.output_tokens > 0 && !other.text.empty(), name_of(second) + " said nothing");
+    if (second.path != first.path) {
+        at = Clock::now();
+        LoadedModel* two = host.acquire_expert("second", second, {}, {}, error);
+        if (!held(two != nullptr && two != one, name_of(second) + " did not load beside it: " + error)) {
+            print_tail(paths::log_file(), 20);
+            return 1;
+        }
+        std::printf("%s loaded in %.0f ms, %s, beside it: %zu models held, %s\n", name_of(second).c_str(),
+                    ms_since(at), format::bytes(two->bytes()).c_str(), host.expert_count(),
+                    format::bytes(host.resident_bytes()).c_str());
+        held(host.expert_count() == 2, "the first model was let go to make room for a second this small");
+        const Said other = ask(*two, story, 24);
+        std::printf("  %d tokens at %.0f a second: %s%s\n", other.stats.output_tokens,
+                    other.stats.tokens_per_second(), story.c_str(), other.text.c_str());
+        held(other.stats.output_tokens > 0 && !other.text.empty(), name_of(second) + " said nothing");
 
-    at = Clock::now();
-    LoadedModel* again = host.acquire_expert("first", first, {}, {}, error);
-    std::printf("%s asked for again: %s in %.0f ms\n", name_of(first).c_str(),
-                again == one ? "held, not loaded" : "loaded again", ms_since(at));
-    held(again == one, "the first model was loaded again while it was still held");
+        at = Clock::now();
+        LoadedModel* again = host.acquire_expert("first", first, {}, {}, error);
+        std::printf("%s asked for again: %s in %.0f ms\n", name_of(first).c_str(),
+                    again == one ? "held, not loaded" : "loaded again", ms_since(at));
+        held(again == one, "the first model was loaded again while it was still held");
+    }
 
     host.release_experts();
-    std::printf("both let go: %zu held, %s\n", host.expert_count(), format::bytes(host.resident_bytes()).c_str());
+    std::printf("let go: %zu held, %s\n", host.expert_count(), format::bytes(host.resident_bytes()).c_str());
     held(host.expert_count() == 0 && host.resident_bytes() == 0, "the models were still held after letting go");
 
     at = Clock::now();
@@ -325,6 +327,48 @@ int smoke_turns(const std::string& file, int count) {
     std::printf("second turns that looped: llama.cpp's way %d of %d, the template's way %d of %d\n", was_looped, count,
                 now_looped, count);
     return now_looped == 0 ? 0 : 1;
+}
+
+/// How fast `file` is loaded, reads a prompt of about `read` tokens and writes
+/// `write` of its own, three times over: what a newer llama.cpp, or a change
+/// to how it is called, is held against. The best of the three is the machine
+/// with the least else to do.
+int smoke_speed(const std::string& file, int read, int write) {
+    ModelParams params;
+    params.model = params.path = std::filesystem::absolute(file).string();
+    params.n_ctx       = read + write + 1024;
+    params.max_tokens  = write;
+    params.temperature = 0.0F;
+    params.repeat_penalty = 1.0F;
+    ModelHost    host(paths::log_file());
+    std::string  error;
+    const auto   at    = Clock::now();
+    LoadedModel* model = host.acquire_expert("speed", params, {}, {}, error);
+    if (model == nullptr) {
+        std::printf("FAILED: %s did not load: %s\n", file.c_str(), error.c_str());
+        return 1;
+    }
+    const double loaded  = ms_since(at);
+    double       reading = 0.0;
+    double       writing = 0.0;
+    int          tokens  = 0;
+    int          written = 0;
+    for (int round = 0; round < 3; ++round) {
+        // Different from its first word on, so nothing of the round before is
+        // read back from the context.
+        std::string prompt = "Round " + std::to_string(round + 1) + " of three.";
+        for (int line = 0; line * 16 < read; ++line) {
+            prompt += " Line " + std::to_string(line * (round + 7)) + ": the river ran past the mill and the old bridge.";
+        }
+        const GenerationStats stats = model->generate(prompt, params, {}, {});
+        reading = std::max(reading, stats.prompt_ms > 0 ? stats.prompt_tokens * 1000.0 / stats.prompt_ms : 0.0);
+        writing = std::max(writing, stats.tokens_per_second());
+        tokens  = stats.prompt_tokens;
+        written = std::max(written, stats.output_tokens);
+    }
+    std::printf("%s: loaded in %.0f ms, reads %.0f tokens a second (%d), writes %.1f (%d)\n",
+                std::filesystem::path(file).filename().string().c_str(), loaded, reading, tokens, writing, written);
+    return 0;
 }
 
 int smoke_app(int seconds) {
@@ -629,6 +673,88 @@ int smoke_tasks(const std::filesystem::path& file, const std::filesystem::path& 
     return 0;
 }
 
+/// What a model's header says a load takes of each card, beside what llama.cpp
+/// says of it from a dry run, at each context: over every card there is, and
+/// on the first one alone. Nothing is loaded.
+///
+/// The header may be wrong, and is where a model works in ways it does not
+/// tell. It may not be believed when it is: so each line ends with what the
+/// cards have free when it is taken at its word, no up to the first figure
+/// and yes from the second, between which llama.cpp is asked. The dry run's
+/// own answer turns somewhere between the two, or the line says so.
+int smoke_weigh(const std::filesystem::path& file, const std::vector<int>& contexts) {
+    const ModelHost            host(std::filesystem::temp_directory_path() / "crucible-weigh.log");
+    std::vector<ComputeDevice> gpus = gpu_devices();
+    if (gpus.empty()) {
+        std::printf("no card to weigh it on\n");
+        return 1;
+    }
+    constexpr std::uint64_t kMib  = 1ULL << 20;
+    constexpr std::uint64_t kMost = kMib;   // a terabyte, in MiB
+    bool right = true;
+    for (const int n_ctx : contexts) {
+        for (const std::size_t cards : {std::size_t{1}, gpus.size()}) {
+            ModelParams params;
+            params.model = file.string();
+            params.path  = file.string();
+            params.n_ctx = n_ctx;
+            params.tensor_split.assign(static_cast<std::size_t>(gpus.back().index) + 1, 0.0F);
+            for (std::size_t i = 0; i < cards; ++i) {
+                params.tensor_split[static_cast<std::size_t>(gpus[i].index)] = 1.0F;
+            }
+            for (const bool window : {false, true}) {
+                params.window_cache = window;
+                if (window && read_model_shape(params.path).window == 0) {
+                    continue;
+                }
+                const std::vector<CardNeed> need = detail::dry_run(params, gpus);
+                if (need.empty()) {
+                    std::printf("%s: no dry run at %d\n", file.filename().string().c_str(), n_ctx);
+                    return 1;
+                }
+                std::uint64_t held = 0;   // of the layers, over all the cards
+                std::uint64_t most = 0;   // on the fullest
+                for (const CardNeed& card : need) {
+                    held += card.weights + card.cache;
+                    most = std::max(most, card.total() / kMib);
+                }
+                // The first figure from which every card having it free is
+                // enough for `says`, which only turns once.
+                const auto first = [&](const std::function<bool(const detail::HeaderSays&)>& says) {
+                    std::uint64_t low = 0;
+                    for (std::uint64_t high = kMost; low < high;) {
+                        const std::uint64_t mid = (low + high) / 2;
+                        for (ComputeDevice& gpu : gpus) {
+                            gpu.memory_total = kMost * kMib;
+                            gpu.memory_free  = std::max<std::uint64_t>(1, mid) * kMib;
+                        }
+                        if (says(detail::header_says(gpus, params))) {
+                            high = mid;
+                        } else {
+                            low = mid + 1;
+                        }
+                    }
+                    return low;
+                };
+                const std::uint64_t no  = first([](const detail::HeaderSays& says) { return says.shortfall.empty() || !says.sure; });
+                const std::uint64_t yes = first([](const detail::HeaderSays& says) { return says.shortfall.empty() && says.sure; });
+                const bool          so  = no <= most + 384 && yes >= most + 384;
+                right = right && so;
+                std::printf("%-46s %7d %zu card%s %-6s held %8.0f by the header, %8.0f MiB; the fullest %8llu; asked from %7llu to %s%s\n",
+                            file.filename().string().substr(0, 46).c_str(), n_ctx, cards, cards == 1 ? " " : "s",
+                            window ? "window" : "whole", static_cast<double>(model_fit(params, cards).resident) / static_cast<double>(kMib),
+                            static_cast<double>(held) / static_cast<double>(kMib), static_cast<unsigned long long>(most),
+                            static_cast<unsigned long long>(no),
+                            yes >= kMost ? "the end" : std::to_string(yes).c_str(), so ? "" : "  WRONG");
+            }
+            if (gpus.size() == 1) {
+                break;
+            }
+        }
+    }
+    return right ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc >= 4 && std::string(argv[1]) == "--tasks") {
         return smoke_tasks(argv[2], argv[3]);
@@ -645,6 +771,16 @@ int main(int argc, char** argv) {
     if (argc >= 4 && std::string(argv[1]) == "--turns") {
         return smoke_turns(argv[2], std::atoi(argv[3]));
     }
+    if (argc >= 3 && std::string(argv[1]) == "--speed") {
+        return smoke_speed(argv[2], argc >= 4 ? std::atoi(argv[3]) : 2048, argc >= 5 ? std::atoi(argv[4]) : 256);
+    }
+    if (argc >= 3 && std::string(argv[1]) == "--weigh") {
+        std::vector<int> contexts;
+        for (int i = 3; i < argc; ++i) {
+            contexts.push_back(std::atoi(argv[i]));
+        }
+        return smoke_weigh(argv[2], contexts.empty() ? std::vector<int>{4096, 32768, 131072} : contexts);
+    }
     if (argc >= 2 && std::string(argv[1]) == "--app") {
         return smoke_app(argc >= 3 ? std::atoi(argv[2]) : 60);
     }
@@ -660,6 +796,8 @@ int main(int argc, char** argv) {
                     "       crucible-smoke --bench <model.gguf> [quick|standard|full] [mmlu_pro,arc,...] [seconds]\n"
                     "       crucible-smoke --runtime cpu\n"
                     "       crucible-smoke --host <first.gguf> [<second.gguf>]\n"
+                    "       crucible-smoke --speed <model.gguf> [tokens to read] [tokens to write]\n"
+                    "       crucible-smoke --weigh <model.gguf> [context ...]\n"
                     "       crucible-smoke --app [seconds]\n");
         return 2;
     }

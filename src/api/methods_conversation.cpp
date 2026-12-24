@@ -9,6 +9,7 @@
 #include "crucible/util/format.hpp"
 
 #include <algorithm>
+#include <optional>
 
 namespace crucible::api {
 namespace {
@@ -67,6 +68,16 @@ bool read_attachments(const json& params, std::vector<attach::Attachment>& out, 
     return true;
 }
 
+/// What the box is set to send to, said with every prompt: the engine keeps
+/// that expert loaded between prompts. See Engine::choose.
+void choose_route(const json& params, Host& host) {
+    const auto route = params.find("route");
+    if (route != params.end() && route->is_string() && host.engine() != nullptr) {
+        const std::string id = route->get<std::string>();
+        host.engine()->choose(id.empty() ? std::nullopt : std::optional<ExpertId>(id), false);
+    }
+}
+
 Reply submit(const json& params, Host& host) {
     if (host.engine() == nullptr) {
         return no_engine();
@@ -93,13 +104,7 @@ Reply submit(const json& params, Host& host) {
             return bad(refused);
         }
     }
-    // What the box is set to send to, said with every prompt: the engine
-    // keeps that expert loaded between prompts. See Engine::choose.
-    const auto route = params.find("route");
-    if (route != params.end() && route->is_string()) {
-        const std::string id = route->get<std::string>();
-        host.engine()->choose(id.empty() ? std::nullopt : std::optional<ExpertId>(id), false);
-    }
+    choose_route(params, host);
     // An expert named here skips routing, which is what `/physics ...` does.
     // An empty one is not an error: it is the normal case, and it means "let
     // the delegator decide".
@@ -203,6 +208,22 @@ Reply release(const json& params, Host& host) {
     return good();
 }
 
+/// Who a prompt asked again goes to: the expert the box is set to now, or
+/// the one it was sent to by name, `/physics ...`, as long as that one still
+/// has a model. The delegator picks for every other.
+std::optional<ExpertId> asked_again(const json& params, const Snapshot& now, const Turn& turn) {
+    const auto expert = params.find("expert");
+    if (expert != params.end() && expert->is_string() && !expert->get_ref<const std::string&>().empty()) {
+        return expert->get<std::string>();
+    }
+    if (!turn.route || turn.route->source != RouteSource::Forced || now.roster == nullptr) {
+        return std::nullopt;
+    }
+    const std::optional<std::size_t> seat = now.roster->find(turn.route->expert);
+    const bool answers = seat && *seat < now.seats.size() && now.seats[*seat].phase != SeatPhase::Unconfigured;
+    return answers ? std::optional<ExpertId>(turn.route->expert) : std::nullopt;
+}
+
 /// Ask it again, or take it away. Both are refused while something is
 /// running, by the session rather than here: the buttons are not offered
 /// then either, and this is the belt to that brace.
@@ -213,11 +234,15 @@ Reply change_turn(const json& params, Host& host, bool retry) {
     if (!params.contains("index") || !params["index"].is_number_unsigned()) {
         return bad("which turn?");
     }
-    const auto index = params["index"].get<std::size_t>();
-    if (index >= host.state()->snapshot().turns.size()) {
+    const auto     index = params["index"].get<std::size_t>();
+    const Snapshot now   = host.state()->snapshot();
+    if (index >= now.turns.size()) {
         return bad("there is no turn there");
     }
-    if (!(retry ? host.retry_turn(index) : host.delete_turn(index))) {
+    if (retry) {
+        choose_route(params, host);
+    }
+    if (!(retry ? host.retry_turn(index, asked_again(params, now, now.turns[index])) : host.delete_turn(index))) {
         return bad("the transcript cannot be changed while something is running");
     }
     // Deleting changes the transcript and nothing else: no token arrives to

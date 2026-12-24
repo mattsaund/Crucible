@@ -6,6 +6,262 @@ macOS, Windows and Linux that its commit's checks built. Running Crucible checks
 for a newer release once a day and says so in **Settings, About**, where Update
 now installs it and keeps your config, models and history.
 
+## 1.8.0 (2026-12-23)
+
+Models that load in half the time, a window that starts at once and does not
+freeze, experts that no longer go round in circles, fourteen more runtimes to
+choose from, and the terminal brought up to the app.
+
+- **A model split over several cards loads to all of them at once.** They were
+  filled one after another. gpt-oss 20B over two cards comes off a cold disk in
+  5.5 seconds instead of 11.7, and a small model that was read before is there
+  in a quarter of a second. A card on a single PCIe lane still takes as long as
+  its lane needs.
+- **The expert in the box loads while you type.** Its first word came 0.2
+  seconds after Enter in our test, with a model that fits one card.
+- **The first prompt is routed as fast as the next.** The delegator reads who
+  the experts are when it has loaded, rather than when a prompt is waiting. On
+  a processor that wait was 2.9 seconds, and is 0.3 to 0.6 now.
+- **Crucible starts in about half a second.** Asking every card what it has free
+  held the first window for two seconds. The window is drawn first now, and the
+  cards answer behind it. Looking for a missing part to download happens behind
+  it too.
+- **The window lets go of what it was told once it has it.** It kept every
+  answer the program gave it, each list, file and line of a terminal, for as
+  long as it was open. An app made in Crucible did too.
+- **Memory goes back when a model does, on Linux.** Every load left some sixty
+  megabytes behind. Ten minutes of going from one expert to another had Crucible
+  at 3.7 GB, and the same test holds steady at under one now.
+- **Nothing you press holds the window still.** Checking for updates stopped it
+  for a second, every action of an expert in a folder of 59,000 files for up to
+  47 ms, and opening a long chat for 158 ms. All of it happens elsewhere now, or
+  a piece at a time.
+- **A load no longer stops the window.** A model on the processor held it still
+  for a tenth of a second as it came and again as it went, and one too large for
+  its card for 0.7 seconds at a time. The longest wait for a frame is 22 ms now,
+  and both load as fast as they did.
+- **Drawing takes a fifth of the work it did.** The window filled a second
+  surface behind the page on every frame, which nobody ever saw.
+- **A prompt that was cut off is kept.** When Crucible is closed or stopped in
+  the middle of one, the chat keeps what the expert had said and done, marked
+  as interrupted, and the expert is told so when you go on.
+- **What a reply is doing is never blank.** The line beside the expert's name
+  went empty between one step and the next and once the answer began.
+- **An expert starts with what it needs in front of it.** A prompt that asks for
+  work opens with what is in the project's folder, and a small file the prompt
+  names is read before the expert is asked. It cannot write over a file it has
+  not looked at: it is shown the file first. An edit that did not go in comes
+  back with the file it was meant for.
+- **An expert going round in circles is stopped.** Undoing and redoing one
+  edit, edits that keep failing, and the same lines written over and over are
+  noticed, said, and in the end stopped. A small model once sent the same broken
+  edit 38 times and then said it had been made.
+- **What a small expert writes is read as it means it.** One in seven of the
+  files LFM2 wrote were an edit under the wrong name, and went into the file
+  with its `<<<<<<< SEARCH` markers. That is an edit now. So is one under
+  git's own markers or with only the file's name over it. The line numbers an
+  expert is shown stay out of what it writes back, and "EDIT: Added a note" is
+  its answer rather than a call that fails. A page to draw is drawn whichever
+  way its size and its picture are named, or with neither.
+- **An edit that changes nothing is told so.** Small experts write the line they
+  mean to change into both halves of an edit. They were told that the file had
+  it already, took that for done, and said the bug was fixed. They are shown
+  what the file still says now, and Gemma 4 then put it right in five of six
+  test jobs.
+- **An expert is not left to make up what it asked to see.** A small one can
+  write out a file it has only just asked for, again and again until its time
+  is up. It is stopped at the question and given the file.
+- **A prompt is not over while a file it asked for is missing.** The expert is
+  told which one, or that nothing was changed at all, before it may finish. One
+  that keeps the work is reminded of the next step it named itself.
+- **A poem, a guide or a letter is written once.** Asked for one, gpt-oss was
+  sent back to check its files, wrote all of it again into one, and a line
+  about that file took the place of the text you were reading.
+- **flint's builds do not end with nothing done.** It put its own tags round the
+  line that reads or writes a file, and none of those calls were run.
+- **Two files in one reply are two files.** The second was written into the end
+  of the first.
+- **A new file goes where its path says.** One that an expert named by its whole
+  path, like `/home/you/site/blog/index.html`, was taken for the file of that
+  name at the top of the project, and written over it. A path that starts at the
+  top of a disk that has no such place, like `/project/notes.txt`, is taken as
+  one in the project. Git goes by what is written, so a clone to such a path is
+  refused.
+- **A provider that cannot be asked passes the prompt on** to the next best
+  expert, and the reply says why. A prompt you sent to one expert by name stays
+  with it.
+- **Qwen 3.8, LFM2 and other models that cannot go back in what they have read
+  keep their place.** After every step they read the whole conversation again.
+  Llama 4 did so as well, past its first 8,192 tokens.
+- **A reply ends where its model ends it.** A fine-tune with one family's chat
+  template over another's vocabulary writes its end of turn out in letters.
+  Nothing stopped there, and it went on to ask itself the next question.
+- **A finished job ends with its answer.** An expert looks its work over once
+  before a prompt ends, and that look could take the answer off the screen and
+  leave "(stopped without answering)" in its place. gpt-oss did so in one of four
+  test jobs. The answer stays where it is now, also when you stop that look or
+  something goes wrong in it.
+- **gpt-oss no longer gets lost in a call.** One slip in the first words of one
+  left it nothing to write but junk, for minutes, until it was stopped. It is
+  held to the format it writes from the first word on, and cannot write a call
+  that breaks off.
+- **gpt-oss's thinking stays out of its answer.** So does what it tells itself
+  on the way, like "Just trust. Provide final answer.", which stood at the top
+  of the answer. An answer that comes after it has lost its way is not lost.
+- **Llama 3 answers whole.** With a project open its answer ended at the first
+  brace, so one with code in it stopped there and nothing said so. It reaches
+  for a tool only when it needs one now, where its own chat template told it to
+  answer every question with a call. Llama 3.2 3B got 46 of 48 small jobs right
+  in our test where it had got 33.
+- **LFM2.5 uses its tools the way it was trained to.** LiquidAI's own files of
+  the 1.2B and the 350M leave the calls a model made out of its chat, so it was
+  told another way to work, one it was bad at. Of 240 small jobs and questions
+  the 1.2B got 233 right in our test where it had got 184, and the 350M 154
+  where it had got 81.
+- **A question that needs no tool gets its answer.** A small model takes its
+  tools for all it may talk about, and says to "Tell me a joke" that its
+  functions are about files. It is asked again without them, and what it said
+  first comes off. LFM2.5, the worst at that, is given its functions for work
+  alone.
+- **A file that is not there is not made up.** Asked for the password in a
+  login.txt that did not exist, Llama 3.2 3B wrote one and answered from it, 7
+  times in 16 in our test, and larger models did so now and then. An expert that
+  is only asked about a file cannot make it, and says that it is not there.
+- **A search looks where it is told to.** An expert that searched a folder, a
+  path such as `./notes.txt` or two patterns at once, `*.js, *.css`, was always
+  told that nothing matched, and believed it. It is told now when a file that it
+  searched does not exist, too.
+- **An expert knows its web search as one of its tools.** With Web search on it
+  was told of a line to write besides, and its tool said too little of what it
+  is for. Of 24 questions about today Qwen3 0.6B looked 24 up in our test where
+  it had looked up 16.
+- **An edit that would leave a file empty is not made.** Asked to look over the
+  file it had just written, a small expert could edit its only line away, or
+  put the word DONE there.
+- **A call that a model writes a little wrong is still run.** Quotes it forgot to
+  escape are read where there is one way to read them, and so is a call it
+  spells out as plain text at the end of a reply. When a call cannot be run the
+  reply says why, where it said that the expert stopped without answering.
+- **Every model is asked in its own chat format.** With no project open, in the
+  Bench and as the delegator, a model was asked in a format from a list inside
+  llama.cpp. That list has none for Gemma 4, Muse Glimmer, Inkling 2, MiniMax,
+  ERNIE 4.5 and many other new models, so they read a bare "user: Hello" and
+  made the best of it. Their own templates write it now. In our test Gemma 4 E2B
+  got 46 of 50 grade school math problems right where it had got 10, and
+  Inkling 2 no longer goes on to write your next question. Bench results of
+  these models from before are worth running again.
+- **Thinking stays out of the answer for Seed, Command, Ministral, Kimi K3 and
+  others** that mark it in a way of their own. With no project open it was shown
+  as part of the answer, and in the Bench it was scored as one.
+- **Effort and thinking reach every model on this machine** the way its own
+  chat template asks for them, in a plain chat as well as with the tools.
+- **The newest Claude models are known** by the levels of effort they take, the
+  one they use when none is chosen, whether they can stop thinking, and how
+  much they can read.
+- **A model that will not load says why**, however llama.cpp puts it, and the
+  next expert takes the prompt. It used to leave its seat loading for good.
+- **Crucible says why its own Python does not start**, in Python's words. Every
+  prompt failed with a line about JSON instead.
+- **An answer that breaks off says so.** When a provider's connection dropped in
+  the middle, half an answer passed for a whole one. The reply keeps what came
+  and says why there is no more.
+- **An answer that runs out of room says which setting to raise.** One that came
+  to the end of its longest reply, or of the context, stopped in the middle with
+  nothing said. One that only thought was sent to the longest reply when it was
+  the context that was full.
+- **A page longer than a reply may be is written in parts.** An expert whose page
+  was cut off while it wrote it was told that its call was wrong, and sent the
+  same page again until it gave up. It is told what happened now. When the third
+  try is cut off as well, the reply says which setting to raise.
+- **A prompt that does not fit the context is not answered by halves.** With no
+  project open the model was given only the end of it, and answered that. It
+  says how long the prompt is now, and what to raise.
+- **A long chat goes on when its context is small.** What an expert's tools take
+  was left out of the count, and a chat could come to where every prompt was
+  refused. Now what was said first makes room, and does so for the work under
+  way as well.
+- **Numbers count for what they are.** Crucible has to estimate how long a prompt
+  is for a provider, and it took tables, logs and lock files for a third to a
+  half of their length. A chat full of them could be refused as too long.
+- **A file made on Windows keeps its line ends** when an expert writes it again,
+  as it did when an expert edited it.
+- **What fits a card is asked of llama.cpp.** Where a model's file leaves open
+  how much room it needs, llama.cpp plans the load without loading anything,
+  which takes about 20 ms. Crucible used to guess, and could fill a card to the
+  brim.
+- **Every model takes less of its card.** Room was kept for output nobody asks
+  for, and for cards the model was not on. gpt-oss 20B takes 325 MB less at 8K
+  and 830 MB less at 128K, and the small ones 80 to 500 MB less.
+- **A card that runs out in the middle of an answer ends that answer**, says
+  so, and the next prompt works. It used to end Crucible.
+- **A model sees pictures through its own projector**, and never through one
+  that belongs to another model in the same folder.
+- **"Ask again" goes to the expert you have picked.** With none picked, a prompt
+  that you sent to one expert by name goes back to that expert, and not to the
+  delegator.
+- **Picking an expert leaves the API server's embeddings model loaded.**
+- **Drop-downs, sliders and the Bench chart look like the rest of the app.** The
+  drop-downs were the desktop's gray boxes, the training sliders were blue, and
+  the chart's labels ran past the edge.
+- **An expert's own settings in the config file always count.** One written there
+  with a context of 8192, or any other value Crucible starts out with, was given
+  what Settings, Generation had instead.
+- **Create says a model's size the way people do**, 135M and 1.2B, where it had
+  numbers like 0.134515008B.
+- **The log says where the time went.** Each part of the start, each load with
+  how much went to which card and how fast, and anything that held the window
+  for more than 80 ms. The log of the run before is kept beside it.
+- **A new llama.cpp comes to you as it comes out.** Its newest stable release
+  is built for the latest Crucible every night, held to Crucible's own tests on
+  Linux, macOS and Windows, and offered in Settings, Runtimes. Auto-update
+  fetches it.
+- **A new runtime is on trial until a model has answered on it.** If it takes
+  Crucible down, the next start goes back to the one before and says so. Ones
+  no longer used are deleted.
+- **Fourteen more runtimes to choose from.** Settings, Runtimes has SmaLLM,
+  llama.cpp's own server, KoboldCpp, llamafile, Ollama, mistral.rs,
+  Transformers, vLLM, SGLang, LMDeploy, MAX, ExLlamaV3, LiteRT-LM and OpenVINO
+  beside llama.cpp and MLX. Each has a version of its own and is installed,
+  updated and deleted by itself.
+  None of them waits for a new Crucible. One that does not run on your machine
+  says what it needs.
+- **You say what a model runs on.** One runtime runs every model of a format,
+  and any expert can have another. Several of them compile for your card the
+  first time they start, which takes a minute or two and is said while it goes
+  on.
+- **Models from Hugging Face run as they are.** A folder of Safetensors runs on
+  mistral.rs, Transformers, vLLM, SGLang, LMDeploy or MAX, and an EXL3 model on
+  ExLlamaV3, with nothing to convert first. Google's LiteRT files run on
+  LiteRT-LM, and Intel's OpenVINO models on Intel graphics or any processor.
+- **Experts call their tools the way their model was trained to on every
+  runtime**, MLX too, as they did on llama.cpp. So do programs that ask
+  Crucible's API server. A model or a runtime that has no way of its own is told
+  what to write instead.
+- **The Models tab finds Safetensors, EXL3, LiteRT and OpenVINO models**, beside
+  GGUF and MLX. A model's smaller versions, like FP8, AWQ and GPTQ, are
+  repositories of their own on Hugging Face and are listed with it here. So is
+  every size of an EXL3 model. Each says whether it fits your cards and what it
+  still takes to run it.
+- **A provider's speed counts the thinking it keeps to itself.** OpenAI's
+  reasoning models count what they thought and do not show it, and looked many
+  times faster than they are.
+- **A model goes to a runtime that reads it.** Not every one reads weights that
+  were made smaller by AWQ, GPTQ or bitsandbytes. Some refuse them, and one
+  answers in nonsense. Crucible knows which do, offers an expert only those,
+  and names what a model needs when none of them is installed.
+- **`cruciblecli` does what the app does.** Every page of Settings, Create with
+  its recipes, Bench with its board and charts, files, git and a preview.
+  `/shelf` lists what the experts made in a chat, to read there or to download.
+- **The terminal says who has your prompt and what they are doing**, above the
+  reply and from the moment it is sent. A command shows its last lines while it
+  runs. The turn says when it was interrupted.
+- **`/expert` loads the one you pick right away**, and it goes on loading while
+  you type. `/effort` offers the levels its model takes.
+- **The terminal reads well on any background**, and on a slow line. A reply is
+  sent as what it adds, where every new word used to send all of it again.
+- **The terminal's download carries the license notices** of what it is built
+  from.
+
 ## 1.7.1 (2026-11-29)
 
 What a reply is doing, beside the expert's name from the moment it is sent,

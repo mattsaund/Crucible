@@ -112,6 +112,12 @@ std::string curl_config(const Request& request, const std::filesystem::path& bod
     if (request.timeout_seconds > 0) {
         line("max-time = " + std::to_string(request.timeout_seconds));
     }
+    // This machine is never on the other side of a proxy: one set for the web
+    // would be asked for a model served right here.
+    if (const std::string host = host_of(request.url);
+        host.rfind("127.", 0) == 0 || host == "localhost" || host.rfind("localhost:", 0) == 0) {
+        line("noproxy = \"*\"");
+    }
     for (const Header& header : request.headers) {
         line("header = " + config_string(header.name + ": " + header.value));
     }

@@ -113,7 +113,9 @@ constexpr std::array<std::string_view, 26> kVerbs{{
     "CLICK", "MOVE", "TYPE", "KEY", "SCROLL",
 }};
 
-bool starts_with_verb(std::string_view text) {
+}  // namespace
+
+bool detail::starts_with_verb(std::string_view text) {
     for (const std::string_view verb : kVerbs) {
         if (text.size() > verb.size() && text.substr(0, verb.size()) == verb
             && text[verb.size()] == ':') {
@@ -123,14 +125,12 @@ bool starts_with_verb(std::string_view text) {
     return false;
 }
 
-}  // namespace
-
 std::string harmony_call_line(std::string_view recipient, std::string_view raw_body) {
     using json = nlohmann::json;
     const std::string body = format::trim(std::string(raw_body));
 
     // Already the protocol, addressed to something for form's sake.
-    if (starts_with_verb(body)) {
+    if (detail::starts_with_verb(body)) {
         return body;
     }
 
@@ -394,6 +394,10 @@ void ResponseFilter::drain(Piece& piece, bool final_chunk) {
     }
 
     buffer_.erase(0, at);
+}
+
+bool ResponseFilter::knows(std::string_view marker) {
+    return std::find(kMarkers.begin(), kMarkers.end(), marker) != kMarkers.end();
 }
 
 ResponseFilter::Piece ResponseFilter::feed(std::string_view chunk) {

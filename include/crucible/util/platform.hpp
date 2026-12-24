@@ -67,6 +67,22 @@ bool stdout_is_a_terminal();
 /// Called once, at the top of main, before anything is printed.
 void use_utf8_console();
 
+/// Have the C library give back the memory this program is done with. Called
+/// once, at the top of main, before anything starts a thread.
+///
+/// glibc gives threads memory of their own to allocate from, up to eight lots
+/// a core, and each lot keeps what is freed in it. A model is loaded on
+/// whichever thread asked for it, so every load left some sixty megabytes
+/// more behind, and ten minutes of going from one expert to another ended at
+/// three gigabytes with nothing loaded. A few lots shared by every thread are
+/// enough: nothing here allocates so fast that it waits for one. Does nothing
+/// where the C library is another.
+void keep_memory_small();
+
+/// Give back what has been freed so far. A millisecond or two, so for when
+/// there was a lot of it: a model let go, or one that has just loaded.
+void give_back_memory();
+
 /// Make `folder` hidden, the way this system hides one.
 ///
 /// On Linux and macOS a name that starts with a dot is already hidden, and

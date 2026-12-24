@@ -7,32 +7,45 @@ use crate::theme::{self, p};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::rc::Rc;
+
+/// The band of color that a block of code is on, `room` wide.
+struct Band<'a> {
+    room: usize,
+    indent: &'a [Span<'static>],
+}
+
+impl Band<'_> {
+    fn row(&self, spans: Vec<Span<'static>>) -> Line<'static> {
+        let mut all = self.indent.to_vec();
+        all.extend(band(spans, self.room, p().code_bg).spans);
+        Line::from(all)
+    }
+
+    /// Over the code, with its language in the corner.
+    fn head(&self, lang: &str) -> Line<'static> {
+        let label = lang.trim().split([' ', ',', '{']).next().unwrap_or("");
+        if label.is_empty() {
+            return self.row(Vec::new());
+        }
+        let shift = self.room.saturating_sub(text::width(label) + 1);
+        self.row(vec![Span::raw(" ".repeat(shift)), Span::styled(label.to_string(), theme::faint())])
+    }
+
+    fn line(&self, colored: &[Span<'static>], out: &mut Vec<Line<'static>>) {
+        let lead = [Span::raw(" ")];
+        out.extend(wrap(colored, self.room.saturating_sub(1).max(1), &lead, &lead).into_iter().map(|piece| self.row(piece.spans)));
+    }
+}
 
 /// A block of code on its own band of color, its language in the corner.
 pub fn code_block(code: &str, lang: &str, cols: usize, indent: &[Span<'static>]) -> Vec<Line<'static>> {
-    let body = code.strip_suffix('\n').unwrap_or(code);
-    let room = cols.saturating_sub(line_width(indent)).max(4);
-    let bg = p().code_bg;
-    let mut out = Vec::new();
-    let with_indent = |line: Line<'static>| -> Line<'static> {
-        let mut spans = indent.to_vec();
-        spans.extend(line.spans);
-        Line::from(spans)
-    };
-    let label = lang.trim().split([' ', ',', '{']).next().unwrap_or("");
-    if !label.is_empty() {
-        let shift = room.saturating_sub(text::width(label) + 1);
-        out.push(with_indent(band(vec![Span::raw(" ".repeat(shift)), Span::styled(label.to_string(), theme::faint())], room, bg)));
-    } else {
-        out.push(with_indent(band(Vec::new(), room, bg)));
+    let on = Band { room: cols.saturating_sub(line_width(indent)).max(4), indent };
+    let mut out = vec![on.head(lang)];
+    for row in highlight::code(code.strip_suffix('\n').unwrap_or(code), lang) {
+        on.line(&row, &mut out);
     }
-    let lead = [Span::raw(" ")];
-    for row in highlight::code(body, lang) {
-        for piece in wrap(&row, room.saturating_sub(1).max(1), &lead, &lead) {
-            out.push(with_indent(band(piece.spans, room, bg)));
-        }
-    }
-    out.push(with_indent(band(Vec::new(), room, bg)));
+    out.push(on.row(Vec::new()));
     out
 }
 
@@ -57,9 +70,29 @@ struct Writer {
     table: Option<Table>,
     links: Vec<String>,
     gap: bool,
+    /// Whether there is something above this already, drawn before it.
+    under: bool,
 }
 
 impl Writer {
+    fn new(cols: usize, gap: bool, under: bool) -> Writer {
+        Writer {
+            out: Vec::new(),
+            cols: cols.max(8),
+            spans: Vec::new(),
+            styles: vec![theme::text()],
+            lists: Vec::new(),
+            indents: Vec::new(),
+            bullet: None,
+            quote: 0,
+            code: None,
+            table: None,
+            links: Vec::new(),
+            gap,
+            under,
+        }
+    }
+
     fn style(&self) -> Style {
         *self.styles.last().unwrap_or(&theme::text())
     }
@@ -81,7 +114,7 @@ impl Writer {
     }
 
     fn before_block(&mut self) {
-        if self.gap && !self.out.is_empty() {
+        if self.gap && (self.under || !self.out.is_empty()) {
             let margin = if self.quote > 0 {
                 vec![Span::styled("▎ ".repeat(self.quote), theme::flame())]
             } else {
@@ -161,10 +194,12 @@ impl Writer {
             let mid: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
             format!("{l}{}{r}", mid.join(m))
         };
+        // Columns past what the narrowest of each leaves room for are cut at
+        // the edge, where the ellipsis says so.
         let with_margin = |spans: Vec<Span<'static>>| {
             let mut all = margin.clone();
             all.extend(spans);
-            Line::from(all)
+            Line::from(text::fit_spans(all, self.cols))
         };
         self.out.push(with_margin(vec![Span::styled(rule("┌", "┬", "┐"), edge)]));
         for (n, row) in t.rows.iter().enumerate() {
@@ -223,7 +258,7 @@ impl Writer {
                 self.cell_text(text::clean(&content), style);
             }
             Event::Html(content) | Event::InlineHtml(content) => {
-                self.cell_text(text::clean(content.trim_end_matches('\n')), theme::dim());
+                self.cell_text(text::clean(&content), theme::dim());
             }
             Event::SoftBreak => {
                 let style = self.style();
@@ -255,7 +290,7 @@ impl Writer {
 
     fn open(&mut self, tag: Tag<'_>) {
         match tag {
-            Tag::Paragraph => {
+            Tag::Paragraph | Tag::HtmlBlock => {
                 self.flush_if_loose();
             }
             Tag::Heading { level, .. } => {
@@ -341,6 +376,14 @@ impl Writer {
                 self.flush();
                 self.gap = true;
             }
+            TagEnd::HtmlBlock => {
+                // It is told a line at a time, each with its end.
+                if let Some(last) = self.spans.last_mut() {
+                    last.content = last.content.trim_end_matches('\n').to_string().into();
+                }
+                self.flush();
+                self.gap = true;
+            }
             TagEnd::Heading(_) => {
                 self.flush();
                 self.styles.pop();
@@ -412,34 +455,171 @@ impl Writer {
     }
 }
 
+fn options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM
+}
+
 /// Markdown as rows for a column `cols` wide.
 pub fn render(source: &str, cols: usize) -> Vec<Line<'static>> {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_GFM;
-    let mut writer = Writer {
-        out: Vec::new(),
-        cols: cols.max(8),
-        spans: Vec::new(),
-        styles: vec![theme::text()],
-        lists: Vec::new(),
-        indents: Vec::new(),
-        bullet: None,
-        quote: 0,
-        code: None,
-        table: None,
-        links: Vec::new(),
-        gap: false,
-    };
     // Whole, before it is parsed: the parser splits text at a bracket, and an
     // escape code cut in two no longer looks like one.
     let source = text::clean(source);
-    for event in Parser::new_ext(&source, options) {
+    let mut writer = Writer::new(cols, false, false);
+    for event in Parser::new_ext(&source, options()) {
         writer.event(event);
     }
     writer.flush();
     writer.out
+}
+
+/// A reply still arriving, drawn a block at a time.
+///
+/// What arrives next can only change the last block, so every one before it
+/// is parsed and drawn once and kept. A long reply was otherwise made again in
+/// full for every few words of it. The last can be a whole program, so the
+/// lines of a block of code are kept as they are finished too.
+#[derive(Default)]
+pub struct Growing {
+    cols: usize,
+    light: bool,
+    /// The source of the finished blocks, and their rows.
+    source: String,
+    done: Rc<Vec<Line<'static>>>,
+    gap: bool,
+    open: Option<Open>,
+}
+
+/// A block of code that has not ended.
+struct Open {
+    lang: String,
+    /// What ends it: as many of these as it started with, or more.
+    mark: char,
+    marks: usize,
+    /// Where the code starts in the source, and how many lines of it are in
+    /// the rows that are kept.
+    at: usize,
+    lines: usize,
+}
+
+impl Open {
+    fn ends_at(&self, line: &str) -> bool {
+        let bare = line.trim_start_matches(' ');
+        let after = bare.trim_start_matches(self.mark);
+        line.len() - bare.len() < 4 && bare.len() - after.len() >= self.marks && after.trim_start_matches(' ').is_empty()
+    }
+}
+
+impl Growing {
+    /// The rows of the finished blocks of `source`, and of the one after them.
+    /// `source` is clean already: a turn's reply is, as it is taken in.
+    pub fn draw(&mut self, source: &str, cols: usize) -> (Rc<Vec<Line<'static>>>, Rc<Vec<Line<'static>>>) {
+        if self.cols != cols || self.light != theme::is_light() || !source.starts_with(self.source.as_str()) {
+            *self = Growing { cols, light: theme::is_light(), ..Default::default() };
+        }
+        if self.open.is_none() {
+            self.settle(source, cols);
+        }
+        while let Some(open) = self.open.take() {
+            if let Some(last) = self.code(open, source, cols) {
+                return (Rc::clone(&self.done), Rc::new(last));
+            }
+            self.settle(source, cols);
+        }
+        let mut writer = Writer::new(cols, self.gap, !self.done.is_empty());
+        for event in Parser::new_ext(&source[self.source.len()..], options()) {
+            writer.event(event);
+        }
+        writer.flush();
+        (Rc::clone(&self.done), Rc::new(writer.out))
+    }
+
+    /// Keep every block that is finished, and the start of a block of code.
+    fn settle(&mut self, source: &str, cols: usize) {
+        // By its whole lines. The one still arriving can yet turn out to be
+        // more of what is above it, as a row of a table does.
+        let rest = &source[self.source.len()..];
+        let whole = &rest[..rest.rfind('\n').map_or(0, |i| i + 1)];
+        let mut depth = 0usize;
+        let mut last = 0;
+        let mut lang = None;
+        for (event, range) in Parser::new_ext(whole, options()).into_offset_iter() {
+            if depth == 0 && !matches!(event, Event::End(_)) {
+                // From the start of its line: what it is indented by says what
+                // belongs to it.
+                last = whole[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                lang = match &event {
+                    Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => Some(info.to_string()),
+                    _ => None,
+                };
+            }
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if last > 0 {
+            let mut writer = Writer::new(cols, self.gap, !self.done.is_empty());
+            for event in Parser::new_ext(&rest[..last], options()) {
+                writer.event(event);
+            }
+            writer.flush();
+            self.gap = writer.gap;
+            Rc::make_mut(&mut self.done).append(&mut writer.out);
+            self.source.push_str(&rest[..last]);
+        }
+        // One that is indented has as much taken off each of its lines, and is
+        // left to the parser.
+        let fence = &whole[last..whole[last..].find('\n').map_or(last, |i| last + i + 1)];
+        if let (Some(lang), Some(mark @ ('`' | '~'))) = (lang, fence.chars().next()) {
+            let mut writer = Writer::new(cols, self.gap, !self.done.is_empty());
+            writer.before_block();
+            writer.out.push(Band { room: writer.cols, indent: &[] }.head(&lang));
+            Rc::make_mut(&mut self.done).append(&mut writer.out);
+            self.source.push_str(fence);
+            self.open = Some(Open { lang, mark, marks: fence.chars().take_while(|c| *c == mark).count(), at: self.source.len(), lines: 0 });
+        }
+    }
+
+    /// As far as a block of code has come: its finished lines are kept, and
+    /// what is after them is returned. None when it has ended.
+    fn code(&mut self, mut open: Open, source: &str, cols: usize) -> Option<Vec<Line<'static>>> {
+        let on = Band { room: cols.max(8), indent: &[] };
+        let mut to = self.source.len();
+        let mut end = None;
+        while let Some(line) = source[to..].find('\n').map(|i| &source[to..=to + i]) {
+            if open.ends_at(line.trim_end_matches('\n')) {
+                end = Some(to + line.len());
+                break;
+            }
+            to += line.len();
+        }
+        // The fence that ends it can be there before the end of its line is.
+        // What could yet be the indent of one is not a line to the parser.
+        let indent = |line: &str| line.len() < 4 && line.bytes().all(|b| b == b' ');
+        let arriving = Some(&source[to..]).filter(|line| end.is_none() && !open.ends_at(line) && !indent(line)).unwrap_or_default();
+        let mut rows = highlight::code_from(&source[open.at..to + arriving.len()], &open.lang, open.lines);
+        let arriving = rows.pop().filter(|_| !arriving.is_empty());
+        open.lines += rows.len();
+        let done = Rc::make_mut(&mut self.done);
+        for row in &rows {
+            on.line(row, done);
+        }
+        // With no line in it, it is drawn with an empty one.
+        let mut last = Vec::new();
+        if let Some(row) = arriving.or_else(|| (open.lines == 0).then(Vec::new)) {
+            on.line(&row, &mut last);
+        }
+        last.push(on.row(Vec::new()));
+        self.source.push_str(&source[self.source.len()..end.unwrap_or(to)]);
+        if end.is_some() {
+            done.append(&mut last);
+            self.gap = true;
+            return None;
+        }
+        self.open = Some(open);
+        Some(last)
+    }
 }
 
 #[cfg(test)]
@@ -493,6 +673,137 @@ mod tests {
         let widths: Vec<usize> = out.iter().map(|l| text::width(l)).collect();
         assert!(widths.windows(2).all(|w| w[0] == w[1]), "{out:?}");
         assert!(out[1].contains("name"));
+    }
+
+    #[test]
+    fn a_table_wider_than_the_page_is_cut_and_says_so() {
+        let head: Vec<String> = (0..14).map(|i| format!("column {i}")).collect();
+        let source = format!("| {} |\n|{}\n| {} |\n", head.join(" | "), "---|".repeat(14), head.join(" | "));
+        for line in rows(&source, 40) {
+            assert!(text::width(&line) <= 40, "{line}");
+        }
+        assert!(rows(&source, 40)[1].ends_with('…'));
+    }
+
+    const LONG: &str = "# One\n\nA paragraph with **bold** in it\nand a second line.\n\n- a\n- b\n\n  more of b\n\n1. x\n2. y\n\n> quoted\n> text\n\n```rust\nfn a() {\n\n    1\n}\n```\n\n| a | b |\n|---|--:|\n| 1 | 2 |\n\nSetext\n===\n\n---\n\n<b>html</b>\n\nThe end, 日本語 👩\u{200d}💻 and `code`.\n";
+
+    #[test]
+    fn a_reply_drawn_as_it_arrives_ends_as_one_drawn_whole() {
+        for step in [1usize, 3, 17] {
+            let mut growing = Growing::default();
+            let mut to = 0;
+            let mut got = Vec::new();
+            while to < LONG.len() {
+                to = (to + step).min(LONG.len());
+                while !LONG.is_char_boundary(to) {
+                    to += 1;
+                }
+                let (done, tail) = growing.draw(&LONG[..to], 30);
+                got = done.iter().chain(tail.iter()).cloned().collect();
+                // At every step, not only the last: what is on screen is
+                // what the text so far would be drawn as.
+                assert_eq!(got, render(&LONG[..to], 30), "after {to} bytes, {step} at a time");
+            }
+            assert_eq!(got, render(LONG, 30));
+        }
+    }
+
+    #[test]
+    fn code_drawn_as_it_arrives_is_the_code_whatever_its_fence() {
+        for source in [
+            "```python\nx = 1\n\n\"\"\"a string\nover lines\"\"\"\ndef f(): pass\n```\nafter\n",
+            "```\n```\n\ntext\n\n```sh\n",
+            "text right above\n~~~js title=\"a b\"\nlet a = `b`;\n```\n~~\n~~~~  \n# Next\n",
+            "````md\n```\ninner\n```\n   ````\n````md\nnot closed\n    ````\n",
+            "```rust\nfn a() { /* a long line that wraps around the edge of it, 日本語 */ }\n``` no\n\t```\n```\t\n```rust\nlet b = 2;\n",
+            "- in a list\n  ```py\n  a = 1\n  ```\n\n  ```py\n  b = 2\n",
+            "> ```py\n> a = 1\n> ```\n\n  ```py\n    b = 2\n  c\n  ```\n",
+            "    indented = 1\n\n    more\n\n```c++,ignore\nint a;\n```\n```nonsense\n\n\n```\n<div>\n```\n</div>\n",
+            "```\n\n\n",
+            "one\n\n```a`b\nnot code\n```\ncode\n",
+            "text\n\n  - one\n  - two\n    - in two\n\n   1. x\n   2. y\n\n   ~~~\n   code\n   ~~~\nthe end\n",
+        ] {
+            let source = &text::clean(source);
+            for (step, cols) in [(1usize, 24), (2, 80), (7, 9)] {
+                let mut growing = Growing::default();
+                let mut to = 0;
+                while to < source.len() {
+                    to = (to + step).min(source.len());
+                    while !source.is_char_boundary(to) {
+                        to += 1;
+                    }
+                    let (done, last) = growing.draw(&source[..to], cols);
+                    let got: Vec<_> = done.iter().chain(last.iter()).cloned().collect();
+                    assert_eq!(got, render(&source[..to], cols), "{:?}, {step} at a time", &source[..to]);
+                }
+            }
+        }
+    }
+
+    /// The same of replies put together from lines that are awkward beside
+    /// one another, but for a link's address given on a line of its own: that
+    /// can come after what it is of. `CRUCIBLE_REPLIES` makes more of them.
+    #[test]
+    fn a_reply_of_any_lines_is_drawn_as_it_arrives() {
+        const LINES: [&str; 40] = [
+            "", "", "", "words that go on for long enough to wrap", "*em* and **bold", "`code", "# Head", "===", "---", "- a", "- b", "  - in b", "    more", "  text", "1. x", "2) y", "   3. z",
+            "> quoted", "> - q", ">", "```", "```", "```py", "  ```", "    ```", "````", "~~~", "~~~ js {a}", "x = [1, 'two']", "| a | b |", "|---|--:|", "| 1 | 2 | 3 |", "<div>", "</div>", "<!-- c", "-->",
+            "[l](http://a.b) here", "- [x] done", "日本語 🎉 ❤\u{fe0f}", "a\\",
+        ];
+        let replies = std::env::var("CRUCIBLE_REPLIES").ok().and_then(|n| n.parse().ok()).unwrap_or(40u64);
+        for seed in 0..replies {
+            let mut dice = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut roll = |n: usize| {
+                dice ^= dice << 13;
+                dice ^= dice >> 7;
+                dice ^= dice << 17;
+                (dice >> 20) as usize % n
+            };
+            let source = text::clean(&(0..12).map(|_| LINES[roll(LINES.len())]).collect::<Vec<_>>().join("\n"));
+            let step = 1 + roll(5);
+            let cols = 10 + roll(40);
+            let mut growing = Growing::default();
+            let mut to = 0;
+            while to < source.len() {
+                to = (to + step).min(source.len());
+                while !source.is_char_boundary(to) {
+                    to += 1;
+                }
+                let (done, last) = growing.draw(&source[..to], cols);
+                let got: Vec<String> = done.iter().chain(last.iter()).map(|l| format!("{l:?}")).collect();
+                let want: Vec<String> = render(&source[..to], cols).iter().map(|l| format!("{l:?}")).collect();
+                assert_eq!(got, want, "reply {seed}, {step} at a time: {:?}", &source[..to]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_block_of_code_keeps_its_finished_lines() {
+        let mut growing = Growing::default();
+        let mut source = "```py\n".to_string();
+        for i in 0..200 {
+            source += &format!("value_{i} = {i}\nhalf a li");
+            let (done, last) = growing.draw(&source, 60);
+            assert_eq!((done.len(), last.len()), (i + 2, 2), "all but the line that is arriving, and the foot");
+            source.truncate(source.len() - "half a li".len());
+        }
+    }
+
+    #[test]
+    fn a_reply_written_over_starts_again() {
+        let mut growing = Growing::default();
+        growing.draw("one\n\ntwo\n\nthree", 30);
+        let (done, tail) = growing.draw("other\n\ntext", 30);
+        let all: Vec<_> = done.iter().chain(tail.iter()).cloned().collect();
+        assert_eq!(all, render("other\n\ntext", 30));
+        let (done, tail) = growing.draw("other\n\ntext", 12);
+        let all: Vec<_> = done.iter().chain(tail.iter()).cloned().collect();
+        assert_eq!(all, render("other\n\ntext", 12));
+    }
+
+    #[test]
+    fn html_keeps_its_lines() {
+        assert_eq!(rows("before\n\n<div>\n  <b>x</b>\n</div>\n\nafter", 40), ["before", "", "<div>", "  <b>x</b>", "</div>", "", "after"]);
     }
 
     #[test]

@@ -64,6 +64,11 @@ std::vector<std::filesystem::path> project_files() {
         if (name == "test_spelling.cpp") {
             continue;
         }
+        // Nor the license notices: they are other people's words, quoted as
+        // they wrote them, which is what the licenses ask for.
+        if (name == "NOTICES.txt") {
+            continue;
+        }
         const std::string extension = path.extension().string();
         const bool wanted =
             std::find(kExtensions.begin(), kExtensions.end(), extension) != kExtensions.end()
@@ -99,10 +104,11 @@ const std::vector<std::string>& british() {
 
 /// Names somebody else spells the British way, which this project has to spell
 /// their way or not work: FTXUI's palette, and cancelled(), the status function
-/// GitHub Actions gives a workflow. Matched before the word list, so the line
-/// they appear on is not reported.
+/// GitHub Actions gives a workflow, with "cancelled", what its API says of a job
+/// that was. Matched before the word list, so the line they appear on is not
+/// reported.
 std::string without_foreign_names(std::string line) {
-    static const std::vector<std::string> theirs{"Color::Grey", "cancelled()"};
+    static const std::vector<std::string> theirs{"Color::Grey", "cancelled()", "\"cancelled\""};
     for (const std::string& name : theirs) {
         for (std::string::size_type at = line.find(name); at != std::string::npos;
              at = line.find(name, at)) {

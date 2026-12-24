@@ -6,7 +6,7 @@
 
 #include "../src/gui/webkit_choice.hpp"
 
-#include "crucible/llm/mlx_server.hpp"
+#include "crucible/llm/mlx_model.hpp"
 
 // ---------------------------------------------------------------------------
 // Config
@@ -35,7 +35,9 @@ TEST(experts_inherit_unset_fields_from_defaults) {
             "physics": { "blurb": "mechanics, relativity, quantum",
                          "model": "/tmp/physics.gguf" },
             "biology": { "blurb": "cells, genetics, physiology",
-                         "model": "/tmp/biology.gguf", "n_ctx": 999 }
+                         "model": "/tmp/biology.gguf", "n_ctx": 999 },
+            "chemistry": { "blurb": "molecules, reactions, bonds",
+                           "model": "/tmp/chemistry.gguf", "n_ctx": 8192, "temperature": 0.7 }
           }
         })";
     }
@@ -53,10 +55,16 @@ TEST(experts_inherit_unset_fields_from_defaults) {
     CHECK_EQ(biology.n_ctx, 999);
     CHECK_EQ(biology.n_gpu_layers, 7);
 
+    // So must one that is what Crucible would have used by itself.
+    const ModelParams& chemistry = config.expert("chemistry");
+    CHECK_EQ(chemistry.n_ctx, ModelParams{}.n_ctx);
+    CHECK(chemistry.temperature == ModelParams{}.temperature);
+    CHECK_EQ(chemistry.n_gpu_layers, 7);
+
     CHECK(config.has_expert("physics"));
     CHECK(config.has_expert("biology"));
-    CHECK(!config.has_expert("chemistry"));
-    CHECK_EQ(config.configured_experts().size(), std::size_t{2});
+    CHECK(!config.has_expert("history"));
+    CHECK_EQ(config.configured_experts().size(), std::size_t{3});
 }
 
 // The app and cruciblecli share one file, and each writes it whole.
@@ -245,6 +253,49 @@ TEST(a_bare_name_moved_into_a_subfolder_is_still_found) {
     CHECK_EQ(resolve_model_ref(dir.path(), "gone.gguf"), dir.path() / "gone.gguf");
 }
 
+TEST(a_model_gets_its_own_projector_and_not_a_neighbors) {
+    // One flat folder of everything, as some people keep it.
+    const std::vector<std::string> folder = {
+        "InternVL3-1B-Instruct-Q8_0.gguf",      "mmproj-InternVL3-1B-Instruct-Q8_0.gguf",
+        "LFM2.5-1.2B-Instruct-Q4_K_M.gguf",     "gemma-3-4b-it-Q4_K_M.gguf",
+        "gemma-3-4b-it-Q8_0.gguf",              "mmproj-gemma-3-4b-it-Q8_0.gguf",
+        "Mage-VL.Q4_K_S.gguf",                  "Mage-VL.mmproj-q8_0.gguf",
+        "MiniCPM-V-4-Q4_K_M.gguf",              "mmproj-MiniCPM-V-4-f16.gguf",
+        "MiniCPM-V-4.6-Q4_K_M.gguf",            "mmproj-MiniCPM-V-4.6-Q8_0.gguf",
+        "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",   "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf",
+        "Qwen2.5-7B-Instruct-Q4_K_M.gguf",      "GLM-ASR-Nano-1.6B-2512-Q4_K.gguf",
+        "mmproj-GLM-ASR-Nano-2512-Q8_0.gguf",   "notes.txt",
+        "gpt-oss-120b-MXFP4-00001-of-00002.gguf"};
+    const auto of = [&](const std::string& model) { return projector_of(model, folder); };
+    CHECK_EQ(of("InternVL3-1B-Instruct-Q8_0.gguf"), std::string("mmproj-InternVL3-1B-Instruct-Q8_0.gguf"));
+    CHECK_EQ(of("Mage-VL.Q4_K_S.gguf"), std::string("Mage-VL.mmproj-q8_0.gguf"));
+    CHECK_EQ(of("MiniCPM-V-4-Q4_K_M.gguf"), std::string("mmproj-MiniCPM-V-4-f16.gguf"));
+    CHECK_EQ(of("MiniCPM-V-4.6-Q4_K_M.gguf"), std::string("mmproj-MiniCPM-V-4.6-Q8_0.gguf"));
+    CHECK_EQ(of("GLM-ASR-Nano-1.6B-2512-Q4_K.gguf"), std::string("mmproj-GLM-ASR-Nano-2512-Q8_0.gguf"));
+    CHECK_EQ(of("Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"), std::string("mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf"));
+    // Every quantization of a model reads through its one projector.
+    CHECK_EQ(of("gemma-3-4b-it-Q4_K_M.gguf"), std::string("mmproj-gemma-3-4b-it-Q8_0.gguf"));
+    CHECK_EQ(of("gemma-3-4b-it-Q8_0.gguf"), std::string("mmproj-gemma-3-4b-it-Q8_0.gguf"));
+    // A text model has none, however alike the names are.
+    CHECK(of("LFM2.5-1.2B-Instruct-Q4_K_M.gguf").empty());
+    CHECK(of("Qwen2.5-7B-Instruct-Q4_K_M.gguf").empty());
+    CHECK(of("gpt-oss-120b-MXFP4-00001-of-00002.gguf").empty());
+
+    // A folder of one model: whatever projector is there is its, by any name.
+    CHECK_EQ(projector_of("gemma-3-4b-it-Q4_K_M.gguf", {"gemma-3-4b-it-Q4_K_M.gguf", "gemma-3-4b-it-Q8_0.gguf",
+                                                        "mmproj-model-f16.gguf"}),
+             std::string("mmproj-model-f16.gguf"));
+    CHECK_EQ(projector_of("pictures.gguf", {"pictures.gguf", "mmproj-Qwen3-VL-8B-Instruct-F16.gguf"}),
+             std::string("mmproj-Qwen3-VL-8B-Instruct-F16.gguf"));
+    // One that names nobody is anyone's, and one that names this model first.
+    CHECK_EQ(projector_of("gemma-3-4b-it-Q4_K_M.gguf", {"gemma-3-4b-it-Q4_K_M.gguf", "llama-3.gguf",
+                                                        "mmproj-f16.gguf", "mmproj-gemma-3-4b-it-f16.gguf"}),
+             std::string("mmproj-gemma-3-4b-it-f16.gguf"));
+    CHECK_EQ(projector_of("llama-3.gguf", {"gemma-3-4b-it-Q4_K_M.gguf", "llama-3.gguf", "mmproj-f16.gguf"}),
+             std::string("mmproj-f16.gguf"));
+    CHECK(projector_of("gemma-3-4b-it-Q4_K_M.gguf", {"gemma-3-4b-it-Q4_K_M.gguf"}).empty());
+}
+
 TEST(is_bare_name_distinguishes_a_file_from_a_path) {
     CHECK(is_bare_name("expert.gguf"));
     CHECK(!is_bare_name("/abs/expert.gguf"));
@@ -304,9 +355,15 @@ TEST(a_model_split_in_parts_is_one_model_named_by_its_first) {
     }
 }
 
+namespace {
+/// What MLX's converter leaves in the config of a model it made smaller.
+constexpr const char* kMlxConfig = "{\"quantization\": {\"group_size\": 64, \"bits\": 4}}";
+}  // namespace
+
 TEST(scanning_finds_mlx_folders_and_models_a_level_or_two_down) {
     // The way LM Studio lays a folder out: publisher/model/, holding either a
     // GGUF or an MLX model -- a config.json and its weights as .safetensors.
+    // Such a folder without MLX's marks is one for the other runtimes.
     TempDir dir;
     const auto write = [](const std::filesystem::path& file, std::size_t bytes) {
         std::filesystem::create_directories(file.parent_path());
@@ -316,8 +373,11 @@ TEST(scanning_finds_mlx_folders_and_models_a_level_or_two_down) {
     write(dir.path() / "top.gguf", 10);
     write(dir.path() / "lmstudio-community" / "Phi-4-GGUF" / "phi-4-Q4_K_M.gguf", 20);
     write(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "config.json", 5);
+    std::ofstream(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "config.json", std::ios::binary) << kMlxConfig;
     write(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "model.safetensors", 300);
     write(dir.path() / "mlx-community" / "Qwen3-4B-4bit" / "tokenizer.json", 7);
+    write(dir.path() / "Qwen" / "Qwen3-4B" / "config.json", 5);
+    write(dir.path() / "Qwen" / "Qwen3-4B" / "model.safetensors", 400);
     // A config with no weights is not a model; a hidden folder is not looked
     // in; five levels down is further than anybody keeps one.
     write(dir.path() / "half" / "config.json", 5);
@@ -329,12 +389,14 @@ TEST(scanning_finds_mlx_folders_and_models_a_level_or_two_down) {
     for (const ModelFile& file : found) {
         names.push_back(file.name + ":" + file.format);
     }
-    CHECK_EQ(names.size(), std::size_t{3});
-    if (names.size() == 3) {
-        CHECK_EQ(names[0], std::string("lmstudio-community/Phi-4-GGUF/phi-4-Q4_K_M.gguf:gguf"));
-        CHECK_EQ(names[1], std::string("mlx-community/Qwen3-4B-4bit:mlx"));
-        CHECK_EQ(names[2], std::string("top.gguf:gguf"));
-        CHECK_EQ(found[1].bytes, std::uintmax_t{300});   // the weights
+    CHECK_EQ(names.size(), std::size_t{4});
+    if (names.size() == 4) {
+        CHECK_EQ(names[0], std::string("Qwen/Qwen3-4B:safetensors"));
+        CHECK_EQ(names[1], std::string("lmstudio-community/Phi-4-GGUF/phi-4-Q4_K_M.gguf:gguf"));
+        CHECK_EQ(names[2], std::string("mlx-community/Qwen3-4B-4bit:mlx"));
+        CHECK_EQ(names[3], std::string("top.gguf:gguf"));
+        CHECK_EQ(found[0].bytes, std::uintmax_t{400});   // the weights
+        CHECK_EQ(found[2].bytes, std::uintmax_t{300});
     }
     // A nested name is a path inside the models directory, and resolves there.
     CHECK_EQ(resolve_model_ref(dir.path(), "mlx-community/Qwen3-4B-4bit"),
@@ -356,6 +418,7 @@ TEST(a_folder_of_mlx_folders_is_found_however_it_is_nested) {
     };
     const auto mlx_model = [&write](const std::filesystem::path& folder) {
         write(folder / "config.json", 5);
+        std::ofstream(folder / "config.json", std::ios::binary) << kMlxConfig;
         write(folder / "model-00001-of-00002.safetensors", 100);
         write(folder / "model-00002-of-00002.safetensors", 100);
         write(folder / "tokenizer.json", 7);
@@ -367,6 +430,7 @@ TEST(a_folder_of_mlx_folders_is_found_however_it_is_nested) {
     const auto snapshot = dir.path() / "hub" / "models--mlx-community--Phi-4-mini-4bit" / "snapshots" / "abc123";
     write(dir.path() / "hub" / "blobs" / "weights", 200);
     write(snapshot / "config.json", 5);
+    std::ofstream(snapshot / "config.json", std::ios::binary) << kMlxConfig;
     std::error_code linked;
     std::filesystem::create_symlink(dir.path() / "hub" / "blobs" / "weights",
                                     snapshot / "model.safetensors", linked);
@@ -543,10 +607,17 @@ TEST(saving_then_loading_round_trips_every_setting) {
     original.ui.check_updates     = false;
     original.ui.prereleases       = true;
     original.tools.auto_edits     = true;
+    for (const char* id : {"physics", "biology"}) {
+        original.experts[id] = original.defaults;   // as an expert is made
+    }
     original.experts["physics"].model = "phys.gguf";
     original.experts["biology"].model = "bio.gguf";
     // One expert deliberately differs from defaults, to prove overrides survive.
     original.experts["biology"].n_ctx = 999;
+    // What runs a format's models, and one expert on a runtime of its own.
+    original.runtimes["gguf"]           = "smallm";
+    original.runtimes["safetensors"]    = "vllm";
+    original.experts["biology"].runtime = "llama.cpp";
 
     CHECK(save_config(original, file));
 
@@ -572,6 +643,9 @@ TEST(saving_then_loading_round_trips_every_setting) {
     CHECK_EQ(reloaded.expert("physics").model,
              std::string("phys.gguf"));
     CHECK_EQ(reloaded.expert("biology").n_ctx, 999);
+    CHECK(reloaded.runtimes == original.runtimes);
+    CHECK_EQ(reloaded.expert("biology").runtime, std::string("llama.cpp"));
+    CHECK_EQ(reloaded.expert("physics").runtime, std::string());
     // An expert that overrode nothing must still inherit the new defaults.
     CHECK_EQ(reloaded.expert("physics").n_ctx, 16384);
     CHECK_EQ(reloaded.configured_experts().size(), std::size_t{2});

@@ -15,6 +15,7 @@
 #include <iterator>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
 #if defined(__linux__)
@@ -464,6 +465,39 @@ TEST(an_orchestrator_that_dies_fails_the_calls_waiting_on_it_and_its_answers_go_
     std::ifstream in(orchestra::Link::log_file());
     const std::string log{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     CHECK(log.find("nobody was waiting for") == std::string::npos);
+
+    if (previous.empty()) {
+        unset_env("CRUCIBLE_PYTHON");
+    } else {
+        set_env("CRUCIBLE_PYTHON", previous);
+    }
+}
+
+TEST(a_python_that_does_not_start_is_said_in_its_own_words) {
+    // One with a part of it missing ends before the orchestrator has said a
+    // word, and what was shown for that was an error of the JSON library's.
+    TempDir dir;
+    ScopedDataHome home(dir.path());
+    const std::filesystem::path broken = dir.path() / "python3";
+    {
+        std::ofstream out(broken);
+        out << "#!/bin/sh\necho \"No module named 'encodings'\" >&2\nexit 1\n";
+    }
+    std::filesystem::permissions(broken, std::filesystem::perms::owner_all);
+    const char* had = std::getenv("CRUCIBLE_PYTHON");
+    const std::string previous = had != nullptr ? had : "";
+    set_env("CRUCIBLE_PYTHON", broken.string());
+
+    orchestra::Link link;
+    for (int time = 0; time < 2; ++time) {   // and the same the next time it is asked
+        std::string said;
+        try {
+            link.call("ping", {{"say", "hi"}});
+        } catch (const std::exception& e) {
+            said = e.what();
+        }
+        CHECK_EQ(said, std::string("the orchestrator stopped during start\nNo module named 'encodings'"));
+    }
 
     if (previous.empty()) {
         unset_env("CRUCIBLE_PYTHON");

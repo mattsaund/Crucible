@@ -18,6 +18,8 @@
 #include "crucible/config/config.hpp"
 #include "crucible/llm/chat_model.hpp"
 #include "crucible/llm/open_chat.hpp"
+#include "crucible/llm/response_filter.hpp"
+#include "crucible/llm/turn_end.hpp"
 
 // llama.cpp's token type, spelled out so this header does not drag llama.h in.
 using llama_token = std::int32_t;
@@ -49,18 +51,36 @@ std::size_t reusable_prefix(const std::vector<llama_token>& cached,
 /// A window cache keeps only the last window of a long sequence, so rewinding
 /// one into the middle and reading on from there is only right while the
 /// window before that point is still in it. Asked one position further back
-/// than the window reaches, which also covers a chunked window: that reaches
-/// back to where its chunk began, never further.
-bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window);
+/// than the window reaches.
+///
+/// A `chunked` window is Llama 4's: a token looks back to where its own chunk
+/// of `window` tokens began, and never further. Asked as the other kind is, a
+/// conversation of 12,000 tokens whose last 700 had changed was read again
+/// from the start, with everything it needed still there.
+bool holds_window(std::int32_t oldest, std::size_t position, std::int32_t window, bool chunked = false);
+
+/// Whether `model`'s window is a chunked one. llama.cpp says how wide a
+/// window is and not which kind, so this goes by the one architecture that
+/// has it.
+bool chunked_window(const llama_model* model);
 
 /// Whether a chat template is OpenAI's Harmony, gpt-oss's: the test llama.cpp
 /// recognizes it by.
 bool is_harmony(std::string_view chat_template);
 
+/// Whether llama.cpp's own list of chat formats, a few dozen it writes with no
+/// Jinja, has the one a chat template writes. Gemma 4's is not on it, nor are
+/// Muse's, Inkling's, MiniMax's and many other new ones.
+bool listed_format(const char* chat_template);
+
 /// A conversation in the Harmony format, as gpt-oss's own template writes one
 /// for a reply: an earlier answer on the final channel, ended with <|end|>.
 /// See LoadedModel::format_chat.
 std::string harmony_chat(const std::vector<ChatMessage>& messages, bool add_assistant_prefix);
+
+/// `messages` with the line gpt-oss reads its effort from at the end of the
+/// system message, for a prompt the model's own template does not write.
+std::vector<ChatMessage> with_effort(std::vector<ChatMessage> messages, const std::string& level);
 
 /// `cancel` asked inside a decode of `ctx` as well as between them, for as
 /// long as this lives. See loaded_model.cpp.
@@ -92,6 +112,12 @@ public:
 
     /// Render the conversation through the model's own template and generate
     /// from it. The whole of what answering means for a model that is here.
+    ///
+    /// An effort, or thinking switched off, is asked for through open_chat,
+    /// since only the template itself can be told either and only its parser
+    /// knows how the reply it asks for is laid out. So is anything of a model
+    /// that goes by_its_template. The thinking then comes on `on_reasoning`,
+    /// already apart from the answer.
     ChatResult chat(const ChatRequest& request, const ChatSink& sink) override;
 
     /// Measured through this model's tokenizer and its chat template, which is
@@ -102,10 +128,8 @@ public:
 
     bool reasons_inline() const override { return true; }
 
-    /// A template that reads an effort: gpt-oss's harmony format, which
-    /// reads `Reasoning: <level>` from the system message, and those that
-    /// take `reasoning_effort` as a variable (Qwen 3.8, Inkling 2 Mini). See
-    /// Config::reasoning_effort.
+    /// A template that takes `reasoning_effort` as a variable (gpt-oss, Qwen
+    /// 3.8, Inkling 2 Mini). See Config::reasoning_effort.
     bool takes_effort() const override;
 
     /// What this model's chat template takes, found by rendering it the
@@ -122,12 +146,35 @@ public:
 
     // --- and what only a local model can do --------------------------------
 
-    /// Render `messages` through the model's own chat template, falling back to
-    /// ChatML for GGUFs that ship without one.
+    /// Why a card gave up in the middle of what this model was doing, or
+    /// nothing. Such a model answers nothing more, with this as the reason,
+    /// and ModelHost reads its file again for the next one who asks. See
+    /// on_card in llm/decode.hpp.
+    std::string failed() const;
+
+    /// `messages` in the model's own chat format, or ChatML for GGUFs that
+    /// ship without a template. Written by llama.cpp's list of formats where
+    /// that has this one (detail::listed_format), and by the template itself
+    /// where it does not, with a reply opened so that the next word is the
+    /// answer's and not the start of a thought.
     std::string format_chat(const std::vector<ChatMessage>& messages,
                             bool add_assistant_prefix) const;
 
+    /// Whether everything asked of this model is asked through its own chat
+    /// template and read back by the template's own reader, as a chat with
+    /// tools is and the API server's. Any model could be. Most are asked for
+    /// a reply that is only words the way llama.cpp's list of formats writes
+    /// it, and a ResponseFilter tells their thinking from their answer, as
+    /// they always were. These are the ones that way does not serve: a format
+    /// that is not on the list, which was asked as "user: Hello", and
+    /// thinking between markers no filter knows, which was shown as part of
+    /// the answer.
+    bool by_its_template() const;
+
     /// Generate from `prompt`, streaming complete UTF-8 chunks to `on_token`.
+    /// The prompt is text and no turn of anybody's, so what ends the reply is
+    /// what the vocabulary says does and nothing else: a turn is asked for
+    /// with chat(), which also stops where the model's template ends one.
     ///
     /// `grammar` (GBNF) is optional; when given, the sampler cannot leave it.
     /// That is what makes the delegator incapable of naming a subject that does
@@ -166,6 +213,10 @@ public:
                                     const CancelCallback& cancel,
                                     const std::string& prefix = {});
 
+    /// Whether any such prefix is kept: just loaded, what a delegator let go
+    /// before it had read (see ModelHost::release_router).
+    bool has_read() const { return !kept_.empty(); }
+
     /// Answer a conversation in OpenAI's shape, for the API server: rendered
     /// through the model's own chat template, tools and all, and its answer
     /// read back as it comes into reasoning, content and tool calls, which
@@ -173,11 +224,12 @@ public:
     /// the request requires, holds the answer to a grammar from the first
     /// token; tools the model may call or not, from where a call starts.
     /// See open_chat.hpp.
-    OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink);
+    OpenChatResult open_chat(const OpenChat& request, const OpenChatSink& sink) override;
 
     /// Whether this model's chat template can write tools and the calls made
     /// to them, so that open_chat can offer it tools in its own format.
-    bool speaks_tools();
+    bool speaks_tools() override;
+    bool tools_for_work_only() override;
 
     /// Each of `texts` as an embedding: the model's hidden state pooled over
     /// the text the way the model says to -- an embedding model's file names
@@ -222,12 +274,38 @@ private:
     /// compare against.
     ChatResult chat_with_pictures(const ChatRequest& request, const ChatSink& sink);
 
-    /// The prompt `request` is answered from, for `messages`: the chat's own
-    /// way of writing a conversation (format_chat), which has no word for
-    /// thinking, or, when thinking is switched off on a model whose thinking
-    /// switches, the model's own template told so, as open_chat tells it.
-    /// The chat's own way still where the template will not render them.
-    std::string chat_prompt(const ChatRequest& request, const std::vector<ChatMessage>& messages);
+    /// `request`, which says something only the model's own template can be
+    /// told, answered through it. None when the template will not write this
+    /// conversation, or writes it longer than the context: nothing has been
+    /// said then, and the chat's own way of asking is left.
+    std::optional<ChatResult> chat_as_told(const ChatRequest& request, const ChatSink& sink);
+
+    /// That way: the conversation as format_chat writes it, with nothing said
+    /// of an effort, and the reply handed on as it comes for a ResponseFilter
+    /// to sort.
+    ChatResult chat_as_listed(const ChatRequest& request, const ChatSink& sink);
+
+    /// A question as BatchChat puts it, which reads many replies at once and
+    /// so none of them through open_chat.
+    struct Question {
+        std::string prompt;
+
+        /// The start tag of a thinking block the prompt leaves the reply
+        /// inside of, and empty when there is none.
+        std::string opened;
+
+        /// Of a model that goes by_its_template: its reader, given the whole
+        /// of the reply, and the special tokens that reader goes by, written
+        /// out in the reply where any other model's are left out. The rest
+        /// have none, and what they write is for whoever asked to sort.
+        std::function<ResponseFilter::Piece(const std::string& reply)> read;
+        std::vector<llama_token>                                       shown;
+    };
+    Question question(const std::vector<ChatMessage>& messages, const std::string& effort);
+
+    /// `messages` as this model's own template writes them with no thinking
+    /// asked for, a reply opened at the end or not. Empty when it cannot.
+    std::string in_its_template(const std::vector<ChatMessage>& messages, bool opening) const;
 
     /// chat_with_pictures' first half, which open_chat shares: the pictures'
     /// bytes, `blobs`, decoded and read through the projector into a context
@@ -241,10 +319,16 @@ private:
                               const std::function<std::string(std::size_t first)>& render,
                               const ModelParams& params, const CancelCallback& cancel, GenerationStats& stats);
 
-    /// The answer, sampled from whatever the context holds now: the second
-    /// half of generate(), shared with chat_with_pictures.
-    void sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
-                const std::string& grammar, GenerationStats& stats);
+    /// What ends this model's turns besides the tokens its vocabulary ends a
+    /// reply at, found the first time a turn is asked for and kept. See
+    /// turn_end.hpp.
+    const TurnEnd& turn_end() const;
+
+    /// The answer, sampled from whatever the context holds now, up to `end`:
+    /// the second half of generate(), shared with the chats. Why a card gave
+    /// up in the middle of it, or nothing.
+    std::string sample(const ModelParams& params, const TokenCallback& on_token, const CancelCallback& cancel,
+                       const std::string& grammar, const TurnEnd& end, GenerationStats& stats);
 
     /// generate()'s first half: `prompt` read into the cache from where the
     /// cache already holds it. False when there is nothing to sample from --
@@ -290,6 +374,10 @@ private:
         /// reads, where every other special token is written as nothing.
         std::vector<llama_token> shown;
 
+        /// Tokens the answer ends at besides the vocabulary's own. See
+        /// turn_end.hpp; what ends it as text is on_piece's to see.
+        std::vector<llama_token> stops;
+
         /// Each token's text as it comes, which may end partway through a
         /// character. False ends the answer there.
         std::function<bool(std::string_view piece, llama_token token)> on_piece;
@@ -307,7 +395,7 @@ private:
 
     /// The model's chat templates, Jinja, parsed once and kept: see
     /// open_chat. Null, with why, when the model's will not parse.
-    const common_chat_templates* chat_templates(std::string& error);
+    const common_chat_templates* chat_templates(std::string& error) const;
 
     /// Reuse whatever of `tokens` the context already holds, and return how
     /// many tokens that turned out to be. Leaves the cache holding exactly that
@@ -326,9 +414,17 @@ private:
     /// window before it is held. What going on from the end of cached_ takes.
     bool reads_on_from(std::size_t position) const;
 
-    /// Take checkpoint_ where the cache stands now, when it is one a cut
-    /// cannot rewind: a window cache, or a recurrent model's state.
+    /// Whether a cut cannot rewind this model's cache to anywhere: a window
+    /// cache, or a recurrent model's state.
+    bool needs_checkpoints() const;
+
+    /// Take a checkpoint where the cache stands now, when it needs them.
     void keep_checkpoint();
+
+    /// Put the cache back as it was at the newest checkpoint no further than
+    /// `position`, letting go of those that are. How much of cached_ it holds
+    /// then, or 0 with nothing done when there is none to go back to.
+    std::size_t back_to_checkpoint(std::size_t position);
 
     /// Read `tokens` from `from` to `to` into the cache, a batch at a time.
     /// False when a decode failed or `cancel` said stop.
@@ -347,15 +443,15 @@ private:
                     std::vector<float>& scores, const CancelCallback& cancel);
 
     /// The cache's bookkeeping is no longer the truth: cached_ and
-    /// checkpoint_ go, and the next prompt starts from cold.
+    /// checkpoints_ go, and the next prompt starts from cold.
     void forget();
 
     /// After a decode that did not finish, Stop or a round cut short among the
     /// reasons: the cache still holds what cached_ says it does, everything
     /// read before it, and the next round reads on from there rather than from
     /// the start. A long conversation was read again whole after every cut.
-    /// Where the cache cannot be cut back to that, it goes back to
-    /// checkpoint_, or starts over.
+    /// Where the cache cannot be cut back to that, it goes back to the last
+    /// checkpoint, or starts over.
     void keep_what_was_read();
 
     llama_model*   model_ = nullptr;
@@ -401,12 +497,25 @@ private:
     /// is asked: the template's Jinja and the parser worked out from it. A
     /// shared_ptr for the deleter it carries, which only open_chat.cpp,
     /// where the type is whole, can name.
-    std::shared_ptr<common_chat_templates> templates_;
-    std::string                            templates_error_;
-    bool                                   templates_tried_ = false;
+    mutable std::shared_ptr<common_chat_templates> templates_;
+    mutable std::string                            templates_error_;
+    mutable bool                                   templates_tried_ = false;
+
+    /// The same read from the template's text alone, which only writes: what
+    /// in_its_template goes by. A model's own hand every special token of its
+    /// vocabulary round with each conversation they write, a third of a
+    /// second of it for a vocabulary with 150,000 of them.
+    mutable std::shared_ptr<common_chat_templates> writer_;
+    mutable bool                                   writer_tried_ = false;
+
+    /// What by_its_template() found, once it has been asked. Under use_.
+    mutable std::optional<bool> by_its_template_;
 
     /// What reasoning() found, once it has been asked. Under use_.
     mutable std::optional<reasoning::Profile> reasoning_;
+
+    /// What turn_end() found, once it has been asked. Under use_.
+    mutable std::optional<TurnEnd> turn_end_;
 
     /// The context embed() reads in, made the first time it is asked, and
     /// how many tokens it reads at once.
@@ -446,19 +555,31 @@ private:
 
     /// The part of the cache a cut cannot rewind -- a recurrent state, a
     /// sliding window -- as it stood after the first `tokens` of cached_: the
-    /// end of the last prompt, which is where a conversation's next turn
-    /// usually parts from the last one. A reasoning model's history drops the
+    /// end of a prompt, which is where a conversation's next turn usually
+    /// parts from the last one. A reasoning model's history drops the
     /// thinking it did there, and a window cache has long since let go of
-    /// those positions by the time the reply is done. Empty when there is
-    /// nothing a cut cannot put back.
+    /// those positions by the time the reply is done.
     struct Checkpoint {
         std::size_t               tokens = 0;
         std::vector<std::uint8_t> state;
     };
-    Checkpoint checkpoint_;
 
-    /// What the memory holds past checkpoint_ is not to be trusted: a decode
-    /// that did not finish may have half changed a recurrent state, or
+    /// The places the cache can be put back to, each further on than the one
+    /// before. None when there is nothing a cut cannot put back.
+    ///
+    /// More than the last prompt's: with only that one, a question asked in
+    /// passing (ChatRequest::passing) left the next prompt nowhere to go back
+    /// to, and it was read again from its start, every time a next step was
+    /// chosen. The first of them is where one conversation parted from
+    /// another, the end of what every chat with this expert opens with, and
+    /// is let go last. See keep_checkpoint.
+    std::vector<Checkpoint> checkpoints_;
+
+    /// The prompt about to be read ends in a question asked in passing.
+    bool passing_ = false;
+
+    /// What the memory holds past the last checkpoint is not to be trusted: a
+    /// decode that did not finish may have half changed a recurrent state, or
     /// written over a window. cached_ ends at the checkpoint, and the next
     /// prompt is read on from it once it is put back. See keep_what_was_read.
     bool rewind_ = false;

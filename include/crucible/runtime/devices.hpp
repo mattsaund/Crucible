@@ -235,6 +235,16 @@ Link link_of(const char* bus_id);
 
 }  // namespace pci
 
+/// How many copies of what a graph is given llama.cpp keeps on every card: the
+/// attention masks, most of all, which grow with the context.
+///
+/// Four for a model whole on several `cards`, so that one card can start on a
+/// micro-batch while the next still works on the one before it (pipeline
+/// parallelism, llama-context.cpp), and one for any other. Over two cards at
+/// 128K the masks of gpt-oss-20b take a gigabyte of each, and a quarter of
+/// that on one.
+int input_copies(std::size_t cards, bool whole);
+
 /// Room left on every card beyond what the arithmetic accounts for.
 ///
 /// Free video memory is a moving target: a compositor redraws, a browser opens
@@ -254,12 +264,11 @@ inline constexpr std::uint64_t kMeasuredHeadroom = 128ULL * 1024 * 1024;
 ///
 /// Three parts, because they are placed by three different rules. Weights, KV
 /// cache and recurrent state follow the layers, so they are what gets divided.
-/// The activation buffers do not -- every card needs its own regardless of how
-/// little of the model it holds -- so they are set aside from each card's
-/// capacity before anything is placed. The logits buffer is different again: it
-/// is large (300 MB for a 152k vocabulary at a batch of 512) and it lives only
-/// on the card that ends up with the output unit, so charging it to every card
-/// would refuse models that fit.
+/// What a card works in does not -- every card needs its own regardless of how
+/// little of the model it holds -- so it is set aside from each card's
+/// capacity before anything is placed. The scores of the words it might write
+/// are different again: they live only on the card that ends up with the output
+/// unit, so charging them to every card would refuse models that fit.
 ///
 /// `units` is what makes the plan exact. llama.cpp places whole layers, so a
 /// target expressed only in bytes is rounded to the nearest layer boundary --
@@ -273,8 +282,8 @@ inline constexpr std::uint64_t kMeasuredHeadroom = 128ULL * 1024 * 1024;
 /// of it. See llm/model_shape.hpp and calibrated_fit.
 struct ModelFit {
     std::uint64_t resident     = 0;  ///< weights + cache + state, divided between cards
-    std::uint64_t per_card     = 0;  ///< activation buffers, needed on each card
-    std::uint64_t output_extra = 0;  ///< logits, only on the card holding the output
+    std::uint64_t per_card     = 0;  ///< what a card works in, needed on each
+    std::uint64_t output_extra = 0;  ///< the scores, only on the card holding the output
 
     /// Bytes per placeable unit, in llama.cpp's order: layer 0 first, the
     /// output last. See ModelShape::units.
@@ -310,11 +319,11 @@ struct CardNeed {
 
 /// `fit`, corrected by a dry run of the plan it made.
 ///
-/// The header gives the weights and the cache to the byte and nothing about
-/// the compute buffers, so a plan from it sets 512 MiB aside on every card
-/// for them, and the logits besides on the card with the output: 805 MiB
-/// there for flint. A dry run of flint at 8K over two devices put them at 194
-/// MiB on the card without the output and 393 on the one with it.
+/// The header gives the weights, the cache and the masks to the byte and
+/// nothing about the rest of the compute buffers, so a plan from it sets 512
+/// MiB aside on every card for that, and the scores besides on the card with
+/// the output. A dry run of flint at 8K over two devices put all of it at 194
+/// MiB on the card without the output.
 /// Calibrated, each card the dry run measured is planned with its own
 /// buffers (`per_device`) plus `runtime`, what the backend takes beyond the
 /// buffers llama.cpp reports. `output_extra` is what the card with the
