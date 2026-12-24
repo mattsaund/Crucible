@@ -1480,6 +1480,26 @@ TEST(a_model_is_offered_the_tools_the_folder_allows_and_every_one_of_them_can_be
     CHECK(tools::native_instructions(settings).find("The project folder is empty") == std::string::npos);
 }
 
+TEST(an_expert_is_sent_to_the_web_only_when_it_has_one_and_never_told_not_to_use_it) {
+    // Told that it answers a fact with no tool, an expert that may search
+    // would not, and neither would one that sees the screen. An expert that
+    // calls its tools is told of the function, any other of the line.
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    CHECK(tools::native_instructions(settings).find("with no tool") != std::string::npos);
+    CHECK(tools::native_instructions(settings).find("web_search") == std::string::npos);
+    settings.computer_control = true;
+    CHECK(tools::native_instructions(settings).find("with no tool") == std::string::npos);
+    settings.computer_control = false;
+    settings.web              = true;
+    CHECK(tools::native_instructions(settings).find("with no tool") == std::string::npos);
+    CHECK(tools::native_instructions(settings).find("from what web_search finds") != std::string::npos);
+
+    CHECK(tools::tool_instructions().find("\nSEARCH: <what to look up>\n") != std::string::npos);
+    CHECK(tools::tool_instructions(true).find("call web_search.") != std::string::npos);
+    CHECK(tools::tool_instructions(true).find("SEARCH:") == std::string::npos);
+}
+
 TEST(the_instructions_show_the_write_shape_rather_than_only_describing_it) {
     tools::WorkshopSettings settings;
     settings.enabled = true;

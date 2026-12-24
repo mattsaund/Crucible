@@ -442,8 +442,9 @@ def system_prompt(params, seat, tools=True):
         return text
     if params.get("web_search"):
         # Only when the tool is switched on. An expert told it can search when
-        # it cannot will offer to, which is worse than not having the tool.
-        text += params.get("search_tools", "")
+        # it cannot will offer to, which is worse than not having the tool. One
+        # that calls its tools is told of the function, not of a line to write.
+        text += (seat.get("native") and seat.get("native_search")) or params.get("search_tools", "")
     # Every tool the folder allows, in every turn. There used to be a line
     # here: a cook could change the project and a chat could only talk about
     # it. That was never a distinction anybody asked for -- "fix the typo in

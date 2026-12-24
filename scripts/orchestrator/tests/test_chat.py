@@ -1097,6 +1097,15 @@ class OneRound(unittest.TestCase):
         self.assertEqual(core.opened["system"],
                          "You are helpful." + chat.MARKDOWN + "\n\nSEARCH TOOLS\n\nTOOLS")
 
+    def test_an_expert_that_calls_its_tools_is_told_of_the_search_as_one_of_them(self):
+        # And of the line again once its calls are given up on.
+        seat = {"native": True, "native_search": "\n\nCALL IT", "text_tools": "\n\nLINES"}
+        core = run(ScriptedCore([said("", no_native=True), said("Hi.")], seat=seat), web_search=True)
+        self.assertEqual(core.systems, ["You are helpful." + chat.MARKDOWN + "\n\nCALL IT\n\nTOOLS",
+                                        "You are helpful." + chat.MARKDOWN + "\n\nSEARCH TOOLS\n\nLINES"])
+        core = run(ScriptedCore([said("Hi.")], seat=seat))
+        self.assertEqual(core.opened["system"], "You are helpful." + chat.MARKDOWN + "\n\nTOOLS")
+
     def test_how_hard_to_think_is_no_line_of_the_instructions(self):
         # Every model is told by the core, with the round: one here through
         # its own template, where a line in the instructions was read as part

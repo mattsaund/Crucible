@@ -188,7 +188,9 @@ ordered native_tools(const WorkshopSettings& settings, bool search) {
         list.push_back(tool("fetch_url", "Read a web page as text.", {{"url", "string", "The address."}}));
     }
     if (search || settings.web) {
-        list.push_back(tool("web_search", "Search the web. The results come back to you.",
+        list.push_back(tool("web_search",
+                            "Search the web for what is current or what you are not sure of: the weather, the news, "
+                            "a score, a price, the newest version of something. The results come back to you.",
                             {{"query", "string", "What to search for."}}));
     }
     if (settings.computer_control) {
@@ -235,6 +237,8 @@ std::string native_instructions(const WorkshopSettings& settings) {
     if (!settings.enabled) {
         return {};
     }
+    const bool beyond = settings.web || settings.computer_control
+                        || (settings.mcp != nullptr && !settings.mcp->tools().empty());
     std::string text =
         "\n\nYou are working in the person's project, and you can act on it with your tools: look through its "
         "files, read them, write and edit them"
@@ -243,9 +247,15 @@ std::string native_instructions(const WorkshopSettings& settings) {
           "\nWhen you are asked to make or change something, do it with the tools, one step at a time, until all "
           "of what was asked is done. A file changes only through write_file or edit_file: showing its contents "
           "in your reply writes nothing. Read a file before you edit it. Check your work when you can.\n"
-          "\nWhen it is all done, or when you were only asked a question, answer the person in plain words. What "
-          "is not about the project, a fact or a greeting, you answer from what you know, with no tool. If you "
-          "need something from them, just ask.\n";
+          "\nWhen it is all done, or when you were only asked a question, answer the person in plain words. "
+        // A small model takes its tools for all it may talk about. Not said
+        // to one that can look beyond the project: it would not look.
+        + (settings.web ? "What is not about the project, a fact or a greeting, you answer too, from what you know, "
+                          "or from what web_search finds when it may have changed since you learned it. "
+           : beyond     ? ""
+                        : "What is not about the project, a fact or a greeting, you answer from what you know, with "
+                          "no tool. ")
+        + "If you need something from them, just ask.\n";
     std::error_code ec;
     if (std::filesystem::is_directory(settings.root, ec)
         && std::filesystem::directory_iterator(settings.root, ec) == std::filesystem::directory_iterator() && !ec) {

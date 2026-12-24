@@ -641,6 +641,7 @@ json Engine::serve_turn(const std::string& method, const json& params) {
                     {"workshop", chat->workshop.enabled},
                     {"native", chat->native},
                     {"tools", chat->native ? tools::native_instructions(chat->workshop) : lines},
+                    {"native_search", tools::tool_instructions(true)},
                     {"text_tools", lines}};
     }
 

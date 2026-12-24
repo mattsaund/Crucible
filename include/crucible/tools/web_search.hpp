@@ -108,7 +108,9 @@ std::string format_for_model(const std::string& query,
 /// is showing you code, not calling a tool.
 std::string search_request(std::string_view answer, std::string_view reasoning);
 
-/// What to add to an expert's system prompt so it knows the tool is there.
-std::string tool_instructions();
+/// What to add to an expert's system prompt so it knows the tool is there: the
+/// line to write, or the web_search function for one that calls its tools.
+/// Told of the line as well as the function, LFM2.5 did neither.
+std::string tool_instructions(bool as_function = false);
 
 }  // namespace crucible::tools

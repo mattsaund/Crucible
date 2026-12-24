@@ -117,7 +117,12 @@ choose from, and the terminal brought up to the app.
   the 1.2B and the 350M leave the calls a model made out of its chat, so it was
   told another way to work, one it was bad at. Of 120 small jobs with files the
   1.2B got 114 right in our test where it had got 64, and the 350M 77 where it
-  had got 3.
+  had got 3. While a project is open the 1.2B also turns down more questions
+  that have nothing to do with it than it did.
+- **An expert knows its web search as one of its tools.** With Web search on it
+  was told of a line to write besides, and its tool said too little of what it
+  is for. Of 24 questions about today Qwen3 0.6B looked 24 up in our test where
+  it had looked up 16.
 - **An edit that would leave a file empty is not made.** Asked to look over the
   file it had just written, a small expert could edit its only line away, or
   put the word DONE there.

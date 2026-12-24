@@ -454,11 +454,13 @@ std::string search_request(std::string_view answer, std::string_view reasoning) 
     return tool_call_query(reasoning);
 }
 
-std::string tool_instructions() {
-    return "\n\nYou can look things up on the internet. If the question needs current "
-           "information, or facts you are unsure of, reply with a single line and nothing "
-           "else:\nSEARCH: <what to look up>\nThe results will be given to you and you then "
-           "answer normally, citing what you used. Do not search for things you already know.";
+std::string tool_instructions(bool as_function) {
+    return std::string("\n\nYou can look things up on the internet. If the question needs current "
+                       "information, or facts you are unsure of, ")
+           + (as_function ? "call web_search. Its results"
+                          : "reply with a single line and nothing else:\nSEARCH: <what to look up>\nThe results")
+           + " will be given to you and you then answer normally, citing what you used. Do not search for things "
+             "you already know.";
 }
 
 }  // namespace crucible::tools
