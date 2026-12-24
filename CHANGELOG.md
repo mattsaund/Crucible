@@ -127,6 +127,10 @@ choose from, and the terminal brought up to the app.
   login.txt that did not exist, Llama 3.2 3B wrote one and answered from it, 7
   times in 16 in our test, and larger models did so now and then. An expert that
   is only asked about a file cannot make it, and says that it is not there.
+- **A search looks where it is told to.** An expert that searched a folder, a
+  path such as `./notes.txt` or two patterns at once, `*.js, *.css`, was always
+  told that nothing matched, and believed it. It is told now when a file that it
+  searched does not exist, too.
 - **An expert knows its web search as one of its tools.** With Web search on it
   was told of a line to write besides, and its tool said too little of what it
   is for. Of 24 questions about today Qwen3 0.6B looked 24 up in our test where

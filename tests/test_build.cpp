@@ -890,6 +890,84 @@ TEST(find_searches_the_project_and_not_what_it_depends_on) {
     CHECK(tools::run_tool(call, settings, {}, {}).output.find("Nothing in the project") != std::string::npos);
 }
 
+TEST(a_search_looks_where_it_was_told_to_and_says_what_is_not_there) {
+    TempDir dir;
+    std::filesystem::create_directories(dir.path() / "src" / "deep");
+    { std::ofstream(dir.path() / "notes.txt") << "The meeting is on Thursday.\n"; }
+    { std::ofstream(dir.path() / "src" / "app.js") << "// the meeting room\n"; }
+    { std::ofstream(dir.path() / "src" / "deep" / "low.js") << "meeting();\n"; }
+    { std::ofstream(dir.path() / "app.css") << "a { color: red; }\n"; }
+    std::filesystem::create_directories(dir.path() / "node_modules" / "x");
+    { std::ofstream(dir.path() / "node_modules" / "x" / "index.js") << "meeting\n"; }
+    tools::WorkshopSettings settings;
+    settings.enabled = true;
+    settings.root    = dir.path();
+    const auto find = [&](const std::string& argument) {
+        tools::ToolCall call;
+        call.kind     = tools::ToolKind::Find;
+        call.argument = argument;
+        return tools::run_tool(call, settings, tools::SearchSettings{}, {});
+    };
+    const std::string notes = "notes.txt:1: The meeting is on Thursday.\n";
+    const std::string app   = "src/app.js:1: // the meeting room\n";
+    const std::string low   = "src/deep/low.js:1: meeting();\n";
+    // One file, however it is written.
+    for (const std::string& file : {std::string("notes.txt"), std::string("./notes.txt"),
+                                    (dir.path() / "notes.txt").generic_string()}) {
+        CHECK_EQ(find("meeting in " + file).output, notes);
+    }
+    // A file is found by its name wherever it is, and a folder is all that is in it.
+    CHECK_EQ(find("meeting in low.js").output, low);
+    for (const std::string& folder : {std::string("src"), std::string("src/"), std::string("./src"),
+                                      (dir.path() / "src").generic_string()}) {
+        const std::string found = find("meeting in " + folder).output;
+        CHECK(found.find(app) != std::string::npos && found.find(low) != std::string::npos);
+        CHECK(found.find("notes.txt") == std::string::npos);
+    }
+    CHECK_EQ(find("meeting in ./src/*.js").output, app);
+    // The whole project, by its own name.
+    CHECK(find("meeting in ./").output.find(notes) != std::string::npos);
+
+    // Told that nothing matches in a file that is not there, an expert says
+    // that the file has nothing about it.
+    const tools::ToolResult gone = find("meeting in plans.txt");
+    CHECK(!gone.ok);
+    CHECK_EQ(gone.summary, std::string("plans.txt does not exist"));
+    CHECK_EQ(find("meeting in docs/plans.txt").summary, std::string("docs/plans.txt does not exist"));
+    const tools::ToolResult none = find("meeting in *.md");
+    CHECK(none.ok && none.output.find("(no file in the project matches *.md)") != std::string::npos);
+    // Several at once, with commas or without, and what became of each.
+    for (const std::string& list : {std::string("*.txt, *.js"), std::string("*.txt *.js"), std::string("*.{txt,js}"),
+                                    std::string("notes.txt src"), std::string("`notes.txt`, src/app.js, src/deep/low.js")}) {
+        const tools::ToolResult found = find("meeting in " + list);
+        CHECK(found.summary.find(": 3 lines in 3 files") != std::string::npos);
+        CHECK(found.output.find(" does not exist") == std::string::npos);
+    }
+    const tools::ToolResult some = find("meeting in notes.txt, plans.txt, *.md");
+    CHECK(some.ok);
+    CHECK_EQ(some.output, notes + "(plans.txt does not exist)\n(no file in the project matches *.md)\n");
+    CHECK_EQ(find("meeting in plans.txt, tasks.txt").summary, std::string("plans.txt, tasks.txt do not exist"));
+    // The same file fits twice and is counted once.
+    CHECK_EQ(find("meeting in *.txt, notes.txt, ./notes.txt").output, notes);
+    // A file with a space or a comma in its name is one file.
+    { std::ofstream(dir.path() / "to do, now.txt") << "plan the meeting\n"; }
+    CHECK_EQ(find("meeting in to do, now.txt").output, std::string("to do, now.txt:1: plan the meeting\n"));
+    // An "in" that is the text's own.
+    { std::ofstream(dir.path() / "loop.py") << "for x in items:\n"; }
+    CHECK_EQ(find("for x in items").output, std::string("loop.py:1: for x in items:\n"));
+    CHECK_EQ(find("for x in items in loop.py").output, std::string("loop.py:1: for x in items:\n"));
+    // Too large to look in is said, and is not nothing.
+    { std::ofstream(dir.path() / "big.log") << std::string(3U << 20, 'x') << " meeting\n"; }
+    const tools::ToolResult big = find("meeting in big.log");
+    CHECK(big.ok && big.output.find("(big.log was not looked in, being larger than 2 MB)") != std::string::npos);
+    // One that is there and has no such line is told as before, and so is one
+    // that is not looked in: it exists.
+    const tools::ToolResult dry = find("meeting in app.css");
+    CHECK(dry.ok && dry.output.find("Nothing in the project's files matches \"meeting\" in app.css") == 0);
+    CHECK(find("meeting in node_modules/x/index.js").summary.find("does not exist") == std::string::npos);
+    CHECK(find("meeting in node_modules").summary.find("does not exist") == std::string::npos);
+}
+
 TEST(a_glob_matches_names_anywhere_or_paths_from_the_root) {
     CHECK(tools::glob_matches("*.css", "styles/site.css"));
     CHECK(!tools::glob_matches("*.css", "styles/site.scss"));

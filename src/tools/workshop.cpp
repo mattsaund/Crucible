@@ -46,6 +46,7 @@
 #include <mutex>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -1283,13 +1284,220 @@ bool skipped_folder(const std::string& name) {
     return std::any_of(kSkipped.begin(), kSkipped.end(), [&name](const char* skipped) { return name == skipped; });
 }
 
+/// The files a FIND names, each by itself: "*.js, *.css" and "app.js app.css"
+/// are two.
+std::vector<std::string> names_in(const std::filesystem::path& root, const std::string& files) {
+    const auto there = [&root](const std::string& name) {
+        std::error_code ec;
+        const std::optional<std::filesystem::path> path = resolve_in_root(root, name);
+        return path && std::filesystem::exists(*path, ec);
+    };
+    std::vector<std::string> names;
+    const auto put = [&names](std::string name) {
+        name = trim(name);
+        if (name.size() >= 2 && name.front() == name.back()
+            && std::string_view("\"'`").find(name.front()) != std::string_view::npos) {
+            name = name.substr(1, name.size() - 2);
+        }
+        if (!name.empty()) {
+            names.push_back(name);
+        }
+    };
+    if (there(files)) {
+        put(files);   // whatever is in its name
+        return names;
+    }
+    std::string name;
+    int         depth = 0;
+    for (const char c : files + ",") {
+        depth += c == '{' ? 1 : c == '}' ? -1 : 0;
+        if (c != ',' || depth > 0) {
+            name += c;
+            continue;
+        }
+        // With nothing but a space between them, when each is one or looks it.
+        std::istringstream       spaced(name);
+        std::vector<std::string> words{std::istream_iterator<std::string>(spaced), {}};
+        if (words.size() > 1 && !there(trim(name))
+            && std::all_of(words.begin(), words.end(), [&there](const std::string& word) {
+                   return word.find_first_of("*./") != std::string::npos || there(word);
+               })) {
+            std::for_each(words.begin(), words.end(), put);
+        } else {
+            put(name);
+        }
+        name.clear();
+    }
+    return names;
+}
+
+/// Where a FIND looks: in every file, when all of this is empty.
+struct Scope {
+    struct Name {
+        std::string said;
+        Glob        glob;
+        bool        pattern = false;   ///< which may fit no file, where a name is there or is not
+        bool        met     = false;   ///< by a file
+    };
+    std::vector<std::filesystem::path> folders;   ///< with all that is in them
+    std::vector<std::filesystem::path> files;     ///< each given by its path
+    std::vector<Name>                  names;     ///< for any file that has it, wherever it is
+};
+
+/// "in src", "in ./notes.txt" and "in *.js, *.css" found nothing, for no file
+/// has such a name, and an expert took that for what the project says.
+Scope scope_of(const std::filesystem::path& root, const std::string& files) {
+    Scope scope;
+    for (const std::string& name : names_in(root, files)) {
+        const bool pattern = name.find_first_of("*?{") != std::string::npos;
+        if (!pattern) {
+            std::error_code ec;
+            const std::optional<std::filesystem::path> there = resolve_in_root(root, name);
+            if (there && std::filesystem::is_directory(*there, ec)) {
+                scope.folders.push_back(*there);
+                continue;
+            }
+            if (there && name.find_first_of("/\\") != std::string::npos
+                && std::filesystem::is_regular_file(*there, ec)) {
+                scope.files.push_back(*there);
+                continue;
+            }
+        }
+        std::string glob = name;
+        std::replace(glob.begin(), glob.end(), '\\', '/');
+        for (const std::string& front : {root.generic_string() + "/", std::string("./"), std::string("/")}) {
+            while (glob.size() > front.size() && glob.starts_with(front)) {
+                glob.erase(0, front.size());
+            }
+        }
+        scope.names.push_back({name, Glob(glob), pattern, false});
+    }
+    return scope;
+}
+
+/// What a FIND turned up.
+struct Found {
+    std::vector<std::string> lines;             ///< the first of them, as "path:number: line"
+    std::size_t              matches = 0;
+    std::size_t              files   = 0;       ///< with such a line in them
+    bool                     ran_out = false;   ///< of time
+    std::vector<std::string> notes;             ///< on what was asked about and not looked in
+};
+
+/// The lines that `hit` says yes to, in the files of `scope`, whose names it
+/// marks as met.
+Found look_through(const std::filesystem::path& root, Scope& scope,
+                   const std::function<bool(const std::string&)>& hit) {
+    constexpr std::size_t    kShown   = 80;
+    constexpr std::uintmax_t kLargest = 2U << 20;
+
+    // Bounded: a project with a vendored tree in it, or a pattern that takes
+    // its time over every line, is looked through for so long and no longer.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    std::error_code root_ec;
+    const std::filesystem::path base = std::filesystem::weakly_canonical(root, root_ec);
+
+    Found                 found;
+    std::set<std::string> seen;   // a file is looked in once, whatever fits it
+    const auto look_in = [&](const std::filesystem::path& path, const std::string& relative, bool by_name) {
+        std::error_code ec;
+        const std::uintmax_t size = std::filesystem::file_size(path, ec);
+        if (ec || !seen.insert(relative).second) {
+            return;
+        }
+        if (size > kLargest) {
+            if (by_name) {
+                found.notes.push_back(relative + " was not looked in, being larger than 2 MB");
+            }
+            return;
+        }
+        const std::optional<std::string> text = read_file(path);
+        if (!text || text->find('\0') != std::string::npos) {
+            return;   // a picture, a binary: nothing a line of it could say
+        }
+        bool        counted = false;
+        std::size_t number  = 0;
+        for (const std::string& line : split_lines(*text)) {
+            ++number;
+            if (!hit(line)) {
+                continue;
+            }
+            ++found.matches;
+            if (!counted) {
+                counted = true;
+                ++found.files;
+            }
+            if (found.lines.size() < kShown) {
+                std::string shown = trim(line);
+                if (shown.size() > 200) {
+                    shown = shown.substr(0, 200) + "...";
+                }
+                found.lines.push_back(relative + ":" + std::to_string(number) + ": " + shown);
+            }
+        }
+    };
+    const auto walk = [&](const std::filesystem::path& from, std::vector<Scope::Name>& names) {
+        std::error_code ec;
+        std::filesystem::recursive_directory_iterator it(
+            from, std::filesystem::directory_options::skip_permission_denied, ec);
+        for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                found.ran_out = true;
+                return;
+            }
+            const std::filesystem::directory_entry& entry = *it;
+            if (entry.is_directory(ec)) {
+                if (skipped_folder(entry.path().filename().string())) {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            // A link to a file somewhere else is not the project's to read.
+            if (entry.is_symlink(ec)) {
+                const std::filesystem::path real = std::filesystem::canonical(entry.path(), ec);
+                const std::filesystem::path rel  = real.lexically_relative(base);
+                if (ec || rel.empty() || *rel.begin() == "..") {
+                    continue;
+                }
+            }
+            const std::string relative = relative_to_root(root, entry.path());
+            bool              fits     = names.empty();
+            bool              by_name  = false;
+            for (Scope::Name& name : names) {
+                if (name.glob.matches(relative)) {
+                    fits = name.met = true;
+                    by_name         = by_name || !name.pattern;
+                }
+            }
+            if (fits) {
+                look_in(entry.path(), relative, by_name);
+            }
+        }
+    };
+    for (const std::filesystem::path& file : scope.files) {
+        look_in(file, relative_to_root(root, file), true);
+    }
+    std::vector<Scope::Name> all;
+    for (const std::filesystem::path& folder : scope.folders) {
+        walk(folder, all);
+    }
+    if (!scope.names.empty() || (scope.files.empty() && scope.folders.empty())) {
+        walk(root, scope.names);
+    }
+    return found;
+}
+
 /// FIND
 ToolResult do_find(const ToolCall& call, const WorkshopSettings& settings) {
     // FIND: color in *.css -- the text, and optionally which files.
-    std::string wanted = trim(call.argument);
-    std::string glob;
+    const std::string whole  = trim(call.argument);
+    std::string       wanted = whole;
+    std::string       files;
     if (const std::size_t in = wanted.rfind(" in "); in != std::string::npos) {
-        glob   = trim(wanted.substr(in + 4));
+        files  = trim(wanted.substr(in + 4));
         wanted = trim(wanted.substr(0, in));
     }
     if (wanted.size() >= 2 && wanted.front() == '"' && wanted.back() == '"') {
@@ -1309,101 +1517,72 @@ ToolResult do_find(const ToolCall& call, const WorkshopSettings& settings) {
             return failure("that pattern is not a regular expression: " + std::string(e.what()));
         }
     }
-    const std::string needle = format::to_lower(wanted);
-    const Glob        files_wanted(glob);
+    const auto has = [](const std::string& text) {
+        return [needle = format::to_lower(text)](const std::string& line) {
+            return format::to_lower(line).find(needle) != std::string::npos;
+        };
+    };
+    Scope scope = scope_of(settings.root, files);
+    Found found = pattern ? look_through(settings.root, scope, [&pattern](const std::string& line) {
+                                return std::regex_search(line, *pattern);
+                            })
+                          : look_through(settings.root, scope, has(wanted));
 
-    // Bounded: a project with a vendored tree in it, or a pattern that takes
-    // its time over every line, is looked through for so long and no longer.
-    const auto  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    bool        ran_out  = false;
-    std::error_code root_ec;
-    const std::filesystem::path base = std::filesystem::weakly_canonical(settings.root, root_ec);
-
-    constexpr std::size_t kShown = 80;
-    std::vector<std::string> found;
-    std::size_t matches = 0;
-    std::size_t files   = 0;
-    std::error_code ec;
-    std::filesystem::recursive_directory_iterator it(settings.root,
-        std::filesystem::directory_options::skip_permission_denied, ec);
-    for (; !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            ran_out = true;
-            break;
+    // What it was to look in and is not there. Told only that nothing matches
+    // in a notes.txt that did not exist, gpt-oss said that the file had
+    // nothing about a meeting in it.
+    std::string missing, unmatched;
+    std::size_t gone = 0;
+    for (const Scope::Name& name : scope.names) {
+        if (!name.met && !found.ran_out) {
+            std::string& list = name.pattern ? unmatched : missing;
+            list += (list.empty() ? "" : ", ") + name.said;
+            gone += name.pattern ? 0 : 1;
         }
-        const std::filesystem::directory_entry& entry = *it;
-        const std::string name = entry.path().filename().string();
-        if (entry.is_directory(ec)) {
-            if (skipped_folder(name)) {
-                it.disable_recursion_pending();
-            }
-            continue;
+    }
+    if (gone > 0 && gone == scope.names.size() && scope.files.empty() && scope.folders.empty()) {
+        // Or the text has an "in" of its own: "for x in items".
+        Scope everywhere;
+        found = look_through(settings.root, everywhere, has(whole));
+        if (found.lines.empty()) {
+            return failure(missing + (gone == 1 ? " does not exist" : " do not exist"));
         }
-        if (!entry.is_regular_file(ec) || entry.file_size(ec) > (2U << 20)) {
-            continue;
+        wanted = whole;
+        files.clear();
+    } else {
+        if (gone > 0) {
+            found.notes.push_back(missing + (gone == 1 ? " does not exist" : " do not exist"));
         }
-        // A link to a file somewhere else is not the project's to read.
-        if (entry.is_symlink(ec)) {
-            const std::filesystem::path real = std::filesystem::canonical(entry.path(), ec);
-            const std::filesystem::path rel  = real.lexically_relative(base);
-            if (ec || rel.empty() || *rel.begin() == "..") {
-                continue;
-            }
-        }
-        const std::string relative = relative_to_root(settings.root, entry.path());
-        if (!glob.empty() && !files_wanted.matches(relative)) {
-            continue;
-        }
-        const std::optional<std::string> text = read_file(entry.path());
-        if (!text || text->find('\0') != std::string::npos) {
-            continue;   // a picture, a binary: nothing a line of it could say
-        }
-        bool counted = false;
-        std::size_t number = 0;
-        for (const std::string& line : split_lines(*text)) {
-            ++number;
-            const bool hit = pattern ? std::regex_search(line, *pattern)
-                                     : format::to_lower(line).find(needle) != std::string::npos;
-            if (!hit) {
-                continue;
-            }
-            ++matches;
-            if (!counted) {
-                counted = true;
-                ++files;
-            }
-            if (found.size() < kShown) {
-                std::string shown = trim(line);
-                if (shown.size() > 200) {
-                    shown = shown.substr(0, 200) + "...";
-                }
-                found.push_back(relative + ":" + std::to_string(number) + ": " + shown);
-            }
+        if (!unmatched.empty()) {
+            found.notes.push_back("no file in the project matches " + unmatched);
         }
     }
 
     ToolResult result;
     result.ok      = true;
-    const std::string where = glob.empty() ? std::string() : " in " + glob;
-    result.summary = "found \"" + wanted + "\"" + where + ": " + std::to_string(matches)
-                   + (matches == 1 ? " line" : " lines") + " in " + std::to_string(files)
-                   + (files == 1 ? " file" : " files");
-    if (found.empty()) {
-        result.output = "Nothing in the project's files matches \"" + wanted + "\"" + where
-                      + (ran_out ? " in the first 20 seconds of looking: narrow it with \"in <files>\"." : ".");
-        return result;
-    }
-    for (const std::string& line : found) {
+    const std::string where = files.empty() ? std::string() : " in " + files;
+    result.summary = "found \"" + wanted + "\"" + where + ": " + std::to_string(found.matches)
+                   + (found.matches == 1 ? " line" : " lines") + " in " + std::to_string(found.files)
+                   + (found.files == 1 ? " file" : " files");
+    for (const std::string& line : found.lines) {
         result.output += line + "\n";
     }
-    if (matches > found.size()) {
-        result.output += "(" + std::to_string(matches - found.size())
+    if (found.matches > found.lines.size()) {
+        result.output += "(" + std::to_string(found.matches - found.lines.size())
                        + " more not shown: narrow it with \"in <files>\")\n";
     }
-    if (ran_out) {
+    if (found.lines.empty()) {
+        result.output = "Nothing in the project's files matches \"" + wanted + "\"" + where
+                      + (found.ran_out ? " in the first 20 seconds of looking: narrow it with \"in <files>\"." : ".");
+    } else if (found.ran_out) {
         result.output += "(stopped looking after 20 seconds: narrow it with \"in <files>\")\n";
     }
-    result.detail = result.output;
+    for (const std::string& note : found.notes) {
+        result.output += (found.lines.empty() ? "\n(" : "(") + note + ")" + (found.lines.empty() ? "" : "\n");
+    }
+    if (!found.lines.empty()) {
+        result.detail = result.output;
+    }
     return result;
 }
 
